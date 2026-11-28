@@ -1,5 +1,7 @@
 """ui / widgets / inputs."""
 
+import sys
+
 from thermal_toolkit.core.qt import (
     QComboBox,
     QDoubleSpinBox,
@@ -68,6 +70,38 @@ class FocusWheelDoubleSpinBox(FocusWheelGuard, QDoubleSpinBox):
         super().__init__(parent)
         self.setKeyboardTracking(False)
         self._initialize_wheel_guard()
+
+
+def bad_pixel_parameter_fields():
+    for key, label in (
+        ("dc_sigma", "DC threshold (local sigma)"),
+        ("response_percent", "Responsivity deviation (%)"),
+        ("netd_sigma", "NETD threshold (global sigma)"),
+        ("window", "DC neighbourhood (odd width)"),
+    ):
+        if key == "window":
+            spin = FocusWheelSpinBox()
+            spin.setRange(3, 31)
+            spin.setSingleStep(2)
+        else:
+            spin = FocusWheelDoubleSpinBox()
+            spin.setRange(.01, 1000 if key == "response_percent" else 100)
+        yield key, label, spin
+
+
+class BrightWeightSpinBox(FocusWheelDoubleSpinBox):
+    """Direct numeric entry with no application-defined upper bound."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDecimals(6)
+        self.setRange(1.0, sys.float_info.max)
+        self.setSingleStep(0.1)
+        self.setSpecialValueText("1 (Off)")
+        self.setValue(1.0)
+
+    def textFromValue(self, value):
+        return format(value, ".12g")
 
 
 class PathRow(QWidget):

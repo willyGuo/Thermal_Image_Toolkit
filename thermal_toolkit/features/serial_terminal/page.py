@@ -1,0 +1,916 @@
+"""Event-driven console, device controls and framed RAW reception over Qt serial."""
+
+import codecs
+import json
+import time
+from datetime import datetime
+from pathlib import Path
+
+from PyQt5.QtCore import QIODevice, QTimer, pyqtSignal
+from PyQt5.QtGui import QTextCursor
+from PyQt5.QtWidgets import QToolButton
+try:
+    from PyQt5.QtSerialPort import QSerialPort, QSerialPortInfo
+except ImportError:
+    QSerialPort = QSerialPortInfo = None
+
+from thermal_toolkit.core.qt import (
+    QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QScrollArea, QSizePolicy, QTextEdit, QVBoxLayout, QWidget, Qt,
+)
+from thermal_toolkit.core.settings import default_toolkit_settings
+from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
+from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
+from thermal_toolkit.features.serial_terminal.file_transfer import TableTransferPanel
+from .device_panel import DevicePanel
+from .nuc_dialog import NucCalibrationDialog
+from .bpr_dialog import BprCalibrationDialog
+from .firmware_dialog import FirmwareUpdateDialog
+from .firmware_update import DFU_ENTER_COMMAND
+from .protocol import FrameParser, ProtocolFault, RESPONSE, EVENT, RAW_BEGIN, RAW_DATA, RAW_END
+from .raw_receiver import RawWriter
+from .cfg_upload import FileUploadClient
+from .file_download import FileDownloadClient
+
+LINE_ENDING = b"\r\n"
+
+
+class SerialTerminalPage(QWidget):
+    """Connection controls; console_widget is hosted in the right preview stack.
+
+    The port belongs to the GUI event loop: readyRead/errorOccurred deliver
+    events without a polling timer or blocking waitForReadyRead/BytesWritten.
+    """
+
+    MAX_PENDING_BYTES = 64 * 1024
+    MAX_CONSOLE_CHARS = 256 * 1024
+    result_saved = pyqtSignal(str)
+
+    def __init__(self, parent=None, output_root_provider=None, bpr_params=None, save_bpr_params=None,
+                 *, nuc_params=None, save_nuc_params=None, firmware_folder="", save_firmware_folder=None):
+        super().__init__(parent)
+        self.setObjectName("virtualComPage")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.port = QSerialPort(self) if QSerialPort is not None else None
+        self._opening = False
+        self._closing = False
+        self._disconnect_after_nuc = False
+        self._connected = False
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._rx_line_open = False
+        self._skip_lf = False
+        self.output_root_provider = output_root_provider or (lambda: str(Path.cwd() / "Thermal_RAW_Results"))
+        self.parser = FrameParser()
+        self.writer = RawWriter(self)
+        self._request_id = 0
+        self._pending = {}
+        self._protocol_ready = False
+        self._link_session = None
+        self._firmware_version = None
+        self._last_capture_rx = 0
+        self._capture_error = ""
+        self._recording = False
+        self._last_status_sent = 0
+        self._active_transfer = 0
+        self._discard_transfer = 0
+
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        connection = CollapsibleGroupBox("Connection")
+        connection_layout = QVBoxLayout(connection)
+        connection_layout.setSpacing(8)
+        ports = QHBoxLayout()
+        self.port_combo = FocusWheelComboBox()
+        self.port_combo.setAccessibleName("COM Port")
+        self.port_combo.setPlaceholderText("Select COM port")
+        self.port_combo.setMinimumContentsLength(12)
+        self.port_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.refresh_btn = QPushButton("Refresh")
+        ports.addWidget(self.port_combo, 1)
+        ports.addWidget(self.refresh_btn)
+        connection_layout.addLayout(ports)
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setObjectName("primaryButton")
+        controls = QHBoxLayout()
+        controls.addWidget(self.connect_btn, 1)
+        connection_layout.addLayout(controls)
+        self.status_label = QLabel("Disconnected")
+        self.status_label.setWordWrap(True)
+        connection_layout.addWidget(self.status_label)
+
+        details_btn = QToolButton()
+        details_btn.setObjectName("virtualComConnectionDetails")
+        details_btn.setText("Connection Details")
+        details_btn.setCheckable(True)
+        details_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        details_btn.setArrowType(Qt.RightArrow)
+        connection_layout.addWidget(details_btn, alignment=Qt.AlignLeft)
+        details = QWidget()
+        details_form = QFormLayout(details)
+        details_form.setContentsMargins(0, 0, 0, 0)
+        details_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.baud_combo = FocusWheelComboBox()
+        for baud in (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600):
+            self.baud_combo.addItem(str(baud), baud)
+        self.baud_combo.setCurrentIndex(self.baud_combo.findData(115200))
+        details_form.addRow("Baud Rate", self.baud_combo)
+        serial_format = QLabel("8 bits / No parity / 1 stop bit")
+        serial_format.setWordWrap(True)
+        details_form.addRow("Format", serial_format)
+        details_form.addRow("Flow Control", QLabel("None"))
+        connection_layout.addWidget(details)
+        details.hide()
+        details_btn.toggled.connect(lambda expanded: connection.set_body_widget_visible(details, expanded))
+        details_btn.toggled.connect(
+            lambda expanded: details_btn.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        )
+        self.file_transfer = TableTransferPanel(self)
+        self.device = DevicePanel(connection, self.file_transfer)
+        controls.addWidget(self.device.read_status, 1)
+        scroll = QScrollArea()
+        scroll.setObjectName("formScroll")
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.viewport().setObjectName("formViewport")
+        scroll.setWidget(self.device)
+        root.addWidget(scroll)
+
+        defaults = default_toolkit_settings()
+        if bpr_params is None:
+            bpr_params = defaults["terminal_bpr_calibration"]
+        if nuc_params is None:
+            nuc_params = defaults["terminal_nuc_calibration"]
+        self.nuc_dialog = NucCalibrationDialog(
+            self._send_nuc_request, self._send_raw_ack, nuc_params, save_nuc_params, self,
+        )
+        self.nuc_supported = False
+        self.uploader = FileUploadClient(self.send_command, self._file_transfer_changed)
+        self.downloader = FileDownloadClient(self.send_command, self._file_transfer_changed,
+                                             self.output_root_provider, self.result_saved.emit)
+        self.bpr_dimensions = None
+        self.bpr_dialog = BprCalibrationDialog(
+            self._start_bpr_capture, lambda: self.send_command("RECORD STOP"),
+            self._upload_bpr_table, self.uploader.cancel, self.output_root_provider,
+            bpr_params, save_bpr_params, self,
+        )
+        self.dfu_supported = False
+        self.firmware_dialog = FirmwareUpdateDialog(
+            self._request_firmware_dfu, self._firmware_runtime_gone, self.disconnect_port, self,
+            folder=firmware_folder, save_folder=save_firmware_folder,
+        )
+
+        self.console_widget = QWidget()
+        self.console_widget.setObjectName("virtualComConsole")
+        console_layout = QVBoxLayout(self.console_widget)
+        console_layout.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        header.addWidget(QLabel("Serial Terminal — Transmit / Receive"))
+        header.addStretch()
+        self.clear_btn = QPushButton("Clear")
+        header.addWidget(self.clear_btn)
+        console_layout.addLayout(header)
+        self.console = QTextEdit()
+        self.console.setReadOnly(True)
+        self.console.setAcceptRichText(False)
+        self.console.document().setMaximumBlockCount(2000)
+        self.console.setStyleSheet("font-family: Consolas, monospace; font-size: 14px;")
+        console_layout.addWidget(self.console, 1)
+        self.message_edit = QLineEdit()
+        self.message_edit.setMaxLength(4096)
+        self.message_edit.setPlaceholderText("Type a message and press Enter")
+        self.message_edit.setToolTip("Enter or Send transmits UTF-8 text followed by CRLF.")
+        send_row = QHBoxLayout()
+        send_row.addWidget(self.message_edit, 1)
+        self.send_btn = QPushButton("Send")
+        self.send_btn.setObjectName("primaryButton")
+        send_row.addWidget(self.send_btn)
+        console_layout.addLayout(send_row)
+
+        self.refresh_btn.clicked.connect(self.refresh_ports)
+        self.port_combo.currentIndexChanged.connect(
+            lambda _index: self.port_combo.setToolTip(self.port_combo.currentText())
+        )
+        self.connect_btn.clicked.connect(self.toggle_connection)
+        self.send_btn.clicked.connect(self.send_message)
+        self.message_edit.returnPressed.connect(self.send_message)
+        self.clear_btn.clicked.connect(self.clear_console)
+        self.device.command.connect(self.send_command)
+        self.device.nuc_calibration_requested.connect(self.nuc_dialog.open_calibration)
+        self.nuc_dialog.state_changed.connect(self._sync_control_pending)
+        self.device.bpr_calibration_requested.connect(self.open_bpr_calibration)
+        self.bpr_dialog.state_changed.connect(self._sync_control_pending)
+        self.device.firmware_update_requested.connect(self.open_firmware_update)
+        self.firmware_dialog.state_changed.connect(self._firmware_update_changed)
+        self.file_transfer.send_btn.clicked.connect(self.start_file_upload)
+        self.file_transfer.receive_btn.clicked.connect(self.start_file_download)
+        self.file_transfer.cancel_btn.clicked.connect(self.cancel_file_transfer)
+        self.writer.acknowledged.connect(self._writer_acknowledged)
+        self.writer.file_saved.connect(self._file_saved)
+        self.writer.recording_finished.connect(self._recording_finished)
+        self.writer.progress.connect(self._writer_progress)
+        self.writer.failed.connect(self._writer_failed)
+        self.request_timer = QTimer(self)
+        self.request_timer.setInterval(1000)
+        self.request_timer.timeout.connect(self._check_timeouts)
+        self.request_timer.start()
+        if self.port is not None:
+            self.port.setReadBufferSize(self.MAX_PENDING_BYTES)
+            self.port.readyRead.connect(self.read_received)
+            self.port.errorOccurred.connect(self.handle_error)
+        self.refresh_ports()
+        self.update_controls()
+
+    def refresh_ports(self):
+        if self._connected:
+            return
+        selected = self.port_combo.currentData()
+        self.port_combo.clear()
+        if QSerialPortInfo is not None:
+            for info in sorted(QSerialPortInfo.availablePorts(), key=lambda item: item.portName()):
+                name = info.portName()
+                description = info.description()
+                self.port_combo.addItem(f"{name} — {description}" if description else name, name)
+            index = self.port_combo.findData(selected)
+            if self.port_combo.count():
+                self.port_combo.setCurrentIndex(max(index, 0))
+        self.update_controls()
+
+    def update_controls(self):
+        available = self.port is not None
+        self.port_combo.setEnabled(available and not self._connected)
+        self.baud_combo.setEnabled(available and not self._connected)
+        self.refresh_btn.setEnabled(available and not self._connected)
+        self.connect_btn.setText("Disconnect" if self._connected else "Connect")
+        self.connect_btn.setEnabled(available and not self._disconnect_after_nuc
+                                    and (self._connected or self.port_combo.count() > 0))
+        self.send_btn.setEnabled(self._connected)
+        self.message_edit.setEnabled(self._connected)
+        if not available:
+            self.status_label.setText("QtSerialPort is unavailable; reinstall PyQt5 to enable serial ports.")
+        elif not self._connected and self.port_combo.count() == 0:
+            self.status_label.setText("No COM ports found. Connect the device and click Refresh.")
+
+    def toggle_connection(self):
+        if self._connected:
+            if self.nuc_dialog.active or any(command.startswith("NUC ") for command, _, _ in self._pending.values()):
+                if self.send_command("NUC CANCEL"):
+                    self._disconnect_after_nuc = True
+                    self.status_label.setText("Cancelling NUC before disconnecting…")
+                    self.nuc_dialog.cancel_raw()
+                    self.update_controls()
+                    return
+            self.disconnect_port()
+            return
+        if self.port is None or not self.port_combo.currentData():
+            return
+        name = self.port_combo.currentData()
+        self.port.setPortName(name)
+        self.port.setBaudRate(self.baud_combo.currentData())
+        self.port.setDataBits(QSerialPort.Data8)
+        self.port.setParity(QSerialPort.NoParity)
+        self.port.setStopBits(QSerialPort.OneStop)
+        self.port.setFlowControl(QSerialPort.NoFlowControl)
+        self._opening = True
+        opened = self.port.open(QIODevice.ReadWrite)
+        self._opening = False
+        if not opened:
+            message = f"Cannot open {name}: {self.port.errorString()}"
+            self.status_label.setText(message)
+            self.append_record("ERROR", message)
+            self.update_controls()
+            return
+        self._connected = True
+        self._capture_error = ""
+        self.device.reset_capture_status()
+        self.parser.reset()
+        self._decoder.reset()
+        self._skip_lf = False
+        message = f"Connected: {name} / {self.baud_combo.currentText()} / 8N1"
+        self.status_label.setText(message)
+        self.append_record("SYS", message)
+        self.update_controls()
+        self.message_edit.setFocus()
+        self.send_command("HELLO")
+
+    def disconnect_port(self):
+        if self._closing:
+            return
+        self._closing = True
+        self._disconnect_after_nuc = False
+        was_connected = self._connected
+        self._connected = False
+        self._protocol_ready = False
+        self._link_session = None
+        self._firmware_version = None
+        self._recording = False
+        self._pending.clear()
+        self._active_transfer = self._discard_transfer = 0
+        self.writer.abort(self._capture_error or "COM disconnected")
+        self.parser.reset()
+        self.device.set_ready(False)
+        self.nuc_supported = False
+        self.device.set_action_supported("NUC", False)
+        self.nuc_dialog.disconnected()
+        self.bpr_dimensions = None
+        self.device.set_action_supported("BPR", False)
+        self.dfu_supported = False
+        self.device.set_action_supported("FIRMWARE", False)
+        self.firmware_dialog.available = False
+        self.firmware_dialog.com_disconnected()
+        self.firmware_dialog.refresh()
+        self.uploader.disconnected()
+        self.bpr_dialog.disconnected()
+        self.downloader.disconnected()
+        self.file_transfer.set_available(False, False)
+        if self.port is not None and self.port.isOpen():
+            self.port.close()
+        tail = self._decoder.decode(b"", final=True)
+        if tail:
+            self.append_received(tail)
+        self._decoder.reset()
+        self._skip_lf = False
+        self._closing = False
+        if was_connected:
+            self.append_record("SYS", "Disconnected")
+        self.status_label.setText("Disconnected")
+        self.update_controls()
+
+    def handle_error(self, error):
+        if self.port is None or self._opening or self._closing or not self._connected:
+            return
+        if error in (QSerialPort.NoError, QSerialPort.TimeoutError):
+            return
+        message = self.port.errorString()
+        self.append_record("ERROR", message)
+        self.disconnect_port()
+        self.status_label.setText(f"Disconnected: {message}")
+
+    def send_message(self):
+        if not self._connected or not self.port.isOpen():
+            return
+        text = self.message_edit.text()
+        if text.split(" ", 1)[0] in {"LIST", "GET", "SET", "STATUS", "SNAPSHOT", "RECORD", "NUC", "FFC", "SHUTTER", "GAMMA", "LIVEVIEW", "HELP", "FILE"}:
+            if self.send_command(text):
+                self.message_edit.clear()
+            return
+        if any(ch in text for ch in "\r\n\0"):
+            self.append_record("ERROR", "Enter one line of text at a time.")
+            return
+        payload = text.encode("utf-8") + LINE_ENDING
+        if self.port.bytesToWrite() + len(payload) > self.MAX_PENDING_BYTES:
+            self.append_record("ERROR", "Transmit queue is full. Wait for the device before sending again.")
+            return
+        queued = self.port.write(payload)
+        if queued != len(payload):
+            self.append_record("ERROR", f"Only {max(queued, 0)}/{len(payload)} bytes queued; message was not fully sent.")
+            return
+        # TX records bytes accepted by Qt, not an acknowledgement from the device.
+        self.append_record("TX", text)
+        self.message_edit.clear()
+        self.message_edit.setFocus()
+
+    def read_received(self):
+        data = bytes(self.port.readAll())
+        for item in self.parser.feed(data):
+            if isinstance(item, bytes):
+                self.append_received(self._decoder.decode(item))
+                continue
+            if isinstance(item, ProtocolFault):
+                transfer = self.active_file_transfer()
+                if transfer:
+                    transfer.disconnected("File transfer response CRC failed. Reconnect before retrying.")
+                    self.disconnect_port()
+                    break
+                if self.nuc_dialog.receiving_raw:
+                    self.nuc_dialog.raw_failed(item.message, item.transfer_id)
+                else:
+                    self._raw_failed(item.message)
+                continue
+            try:
+                if item.kind == RESPONSE:
+                    self._response(item)
+                elif item.kind == EVENT:
+                    self._event(item.json(), item.request_id)
+                elif item.kind in (RAW_BEGIN, RAW_DATA, RAW_END):
+                    if not self._protocol_ready:
+                        continue
+                    if self.nuc_dialog.receiving_raw and item.request_id == self.nuc_dialog.request_id:
+                        self.nuc_dialog.receive_raw(item, self._link_session)
+                        continue
+                    if item.kind == RAW_BEGIN:
+                        metadata = item.json()
+                        if metadata.get("kind") == "nuc":
+                            self._send_raw_ack(item.transfer_id, False)
+                            continue
+                        if metadata.get("link_session") != self._link_session:
+                            self._acknowledge(item.transfer_id, False)
+                            continue
+                        self._active_transfer = item.transfer_id
+                        self._discard_transfer = 0
+                        self.device.set_capture_active(True)
+                    if item.transfer_id != self._active_transfer or item.transfer_id == self._discard_transfer:
+                        continue
+                    self._last_capture_rx = time.monotonic()
+                    settings = self.device.saved_cfg_settings() if item.kind == RAW_BEGIN else None
+                    if not self.writer.submit(item, self.output_root_provider() if item.kind == RAW_BEGIN else None, settings):
+                        self._raw_failed("PC writer queue is full")
+            except (ValueError, TypeError, KeyError, OSError) as exc:
+                transfer = self.active_file_transfer()
+                if transfer:
+                    transfer.disconnected(f"File transfer response failed: {exc}. Reconnect before retrying.")
+                    self.disconnect_port()
+                    break
+                self._raw_failed(str(exc))
+        self._sync_control_pending()
+
+    def send_command(self, command, *, quiet=False):
+        if not self._connected or not self.port.isOpen():
+            self.device.set_capture_active(False)
+            return False
+        if len(self._pending) >= 8:
+            self.append_record("ERROR", "Device command queue is full; wait for replies.")
+            return False
+        self._request_id = self._request_id % 0xffffffff + 1
+        payload = f"@{self._request_id} {command}".encode("utf-8") + LINE_ENDING
+        if len(payload) > 1026 or b"\n" in payload[:-2] or b"\r" in payload[:-2] or b"\0" in payload or self.port.bytesToWrite() + len(payload) > self.MAX_PENDING_BYTES:
+            self.append_record("ERROR", "Invalid command or transmit queue is full.")
+            return False
+        if self.port.write(payload) != len(payload):
+            self.append_record("ERROR", "Command was not fully queued; reconnect before retrying.")
+            self.disconnect_port()
+            return False
+        sent = time.monotonic()
+        self._pending[self._request_id] = (command, sent, quiet)
+        if command == "STATUS":
+            self._last_status_sent = sent
+        if command.startswith(("SNAPSHOT", "RECORD START")):
+            self._capture_error = ""
+            self.device.progress.setValue(0)
+            self.device.set_capture_active(True)
+            self._last_capture_rx = time.monotonic()
+        self._sync_control_pending()
+        if not quiet and not command.startswith(("FILE DATA ", "FILE READ ")):
+            self.append_record("TX", f"@{self._request_id} {command}")
+        return True
+
+    def _response(self, frame):
+        value = frame.json()
+        pending = self._pending.pop(frame.request_id, None)
+        self._sync_control_pending()
+        if pending is None:
+            if frame.request_id == 0 and not value.get("ok"):
+                self.append_record("ERROR", str(value.get("error", "Device protocol error")))
+            return
+        command, _sent, quiet = pending
+        if command == DFU_ENTER_COMMAND:
+            self.firmware_dialog.acknowledged(frame.request_id, value)
+            self.append_record("RX" if value.get("ok") else "ERROR", f"{command} {json.dumps(value)}")
+            return
+        transfer = self.active_file_transfer()
+        if command.startswith("FILE ") and transfer:
+            if self._disconnect_after_nuc:
+                return
+            if transfer.accept(command, value):
+                self._sync_control_pending()
+                return
+        if command.startswith("NUC "):
+            if self._disconnect_after_nuc:
+                if command == "NUC CANCEL":
+                    self.disconnect_port()
+                return
+            if "nuc_phase" in value:
+                self.nuc_dialog.update_status(value)
+            self.nuc_dialog.reply(frame.request_id, command, value)
+            if not value.get("ok"):
+                self.append_record("ERROR", f"{command}: {value.get('error', 'NUC_FAILED')}")
+                if self.nuc_dialog.pending != "NUC CANCEL":
+                    self.send_command("STATUS", quiet=True)
+            else:
+                if not quiet:
+                    self.append_record("RX", f"@{frame.request_id} {command} {json.dumps(value)}")
+                if command == "NUC CANCEL":
+                    self.send_command("LIST", quiet=True)
+            self._sync_control_pending()
+            return
+        if not value.get("ok"):
+            error = value.get("error", "Device rejected request")
+            self.append_record("ERROR", f"{command}: {error}")
+            if command.startswith(("SNAPSHOT", "RECORD START")):
+                self.device.set_capture_active(False)
+                detail = {
+                    "RAW_AGC_DISABLED": "AGC Output RAW unavailable. Enable Histogram AGC or Weighted Mapping AGC first.",
+                    "RAW_DENOISE_DISABLED": (
+                        "Post Denoise RAW unavailable. Enable Spatial Denoise, "
+                        "Legacy Temporal, or Motion Protection."
+                    ),
+                    "RAW_CAPTURE_BUSY": "Device busy. Wait for the current capture or file transfer to finish.",
+                    "RAW_LIVEVIEW_UNAVAILABLE": "RAW capture unavailable. Check the device Liveview status.",
+                    "CAPTURE_UNAVAILABLE_OR_BUSY": "Snapshot unavailable. Check the selected RAW stage and device status.",
+                    "RECORD_UNAVAILABLE_OR_BUSY": "Recording unavailable. Check the selected RAW stage and device status.",
+                }.get(error, str(error))
+                self.device.capture_status.setText(detail)
+                self.bpr_dialog.capture_failed(frame.request_id, error)
+                self._sync_control_pending()
+            elif command.startswith(("GAMMA ", "SHUTTER ")):
+                self.send_command("STATUS", quiet=True)
+            return
+        if command == "HELLO":
+            if value.get("protocol") != 1 or not value.get("raw_ack"):
+                raise ValueError("Unsupported device protocol")
+            self._link_session = value["link_session"]
+            version = value.get("firmware")
+            self._firmware_version = version if isinstance(version, str) and version else None
+            self._protocol_ready = True
+            self.dfu_supported = value.get("firmware_dfu") is True
+            self.device.set_action_supported("FIRMWARE", self.dfu_supported)
+            self.file_transfer.configure(value)
+            dimensions = (value.get("width"), value.get("height"), value.get("sensor_bits"))
+            self.nuc_supported = (
+                value.get("nuc_raw_calibration") is True
+                and "nuc_kb" in self.file_transfer.targets and dimensions[:2] == (640, 480)
+                and value.get("container_bits") == 16 and 1 <= self.file_transfer.chunk <= 256
+            )
+            self.device.set_action_supported("NUC", self.nuc_supported)
+            if self.nuc_supported:
+                self.nuc_dialog.connected(self.file_transfer.chunk)
+            self.bpr_dimensions = (
+                dimensions if value.get("bpr_capture") is True and "dpc" in self.file_transfer.targets
+                and dimensions[:2] == (640, 480) and type(dimensions[2]) is int and 1 <= dimensions[2] <= 16
+                else None
+            )
+            self.device.set_action_supported("BPR", self.bpr_dimensions is not None)
+            self.device.set_ready(False)
+            device = value.get("device") or "Device"
+            firmware = f" / {self._firmware_version}" if self._firmware_version else ""
+            self.status_label.setText(f"Connected: {self.port_combo.currentData()} / {device}{firmware}")
+            self.send_command("LIST", quiet=True)
+            self.send_command("STATUS", quiet=True)
+        elif command == "LIST":
+            self.device.load_schema(value["settings"])
+            self.device.set_ready(True)
+            if not quiet:
+                settings = self.device.saved_cfg_settings()
+                lines = [f"@{frame.request_id} LIST ({len(settings)} device settings)"]
+                lines.extend(f"  {key} = {setting}" for key, setting in settings.items())
+                self.append_record("RX", "\n".join(lines))
+            return
+        elif command.startswith(("GET ", "SET ")):
+            self.device.update_value(value["key"], value["value"])
+            if command.startswith("SET "):
+                self.send_command("LIST", quiet=True)  # Related settings can change together.
+        elif command.startswith("GAMMA "):
+            self.send_command("STATUS", quiet=True)
+        elif command.startswith("SHUTTER "):
+            self.device.update_shutter("open" if command.split()[-1] == "OPEN" else "closed")
+            self.send_command("STATUS", quiet=True)
+        elif command == "STATUS":
+            self.device.update_gamma(value.get("gamma"))
+            self.device.update_shutter(value.get("shutter"))
+            if "nuc_phase" in value:
+                self.nuc_dialog.update_status(value)
+            recording = bool(value.get("recording"))
+            active = recording or bool(value.get("capture_busy"))
+            paused = recording and value.get("shutter_calibrating") and not self._active_transfer
+            if active and (not self.device.capture_active or paused):
+                self._last_capture_rx = time.monotonic()
+            capture_pending = any(
+                pending_command.startswith(("SNAPSHOT", "RECORD START"))
+                for pending_command, _, _ in self._pending.values()
+            )
+            if active or not capture_pending:
+                if not active and self._active_transfer:
+                    self.writer.abort(value.get("reason") or "Device ended transfer before RAW_END")
+                    self._active_transfer = 0
+                    self.device.progress.setValue(0)
+                self.device.set_capture_active(active)
+                # Idle STATUS retains the device's last recording counters.
+                if recording or (self._recording and not active):
+                    self._record_status(value)
+                    self._recording = recording
+            self._sync_control_pending()
+            if not quiet:
+                status = {"firmware": self._firmware_version, **value} if self._firmware_version else value
+                self.append_record("RX", f"@{frame.request_id} STATUS {json.dumps(status, ensure_ascii=False)}")
+            return
+        elif command.startswith(("SNAPSHOT", "RECORD START")):
+            self._recording = command.startswith("RECORD START")
+            self.device.set_capture_active(True)
+            self._last_capture_rx = time.monotonic()
+        self.append_record("RX", json.dumps(value, ensure_ascii=False))
+        if value.get("reconnect_required"):
+            self.status_label.setText("Restart accepted. Reconnect after the USB COM port reappears.")
+
+    def _event(self, value, request_id=None):
+        if value.get("link_session") != self._link_session:
+            return
+        transfer = self.active_file_transfer()
+        if (value.get("event") == "upload_cancelled" and isinstance(transfer, FileUploadClient)
+            and value.get("upload_id") == transfer.upload_id):
+            transfer.disconnected("Device cancelled the upload. Previous device file preserved.")
+        if (value.get("event") == "download_cancelled" and isinstance(transfer, FileDownloadClient)
+            and value.get("download_id") == transfer.download_id):
+            transfer.disconnected("Device cancelled the download.")
+        if value.get("event") == "firmware_dfu_failed":
+            self.firmware_dialog.command_failed(
+                request_id, "The device could not set the DFU reboot request or restart. No firmware was sent.",
+            )
+        if value.get("event") == "nuc_cancelled":
+            self.nuc_dialog.expired(value.get("reason") or "Device cancelled NUC calibration.")
+            self.send_command("STATUS", quiet=True)
+            self.send_command("LIST", quiet=True)
+        if value.get("event") in ("snapshot_complete", "recording"):
+            bpr_request = self.bpr_dialog.capture_request
+            if bpr_request is not None and request_id != bpr_request:
+                self.writer.event(value)
+                self.append_record("EVENT", json.dumps(value, ensure_ascii=False))
+                return
+            if self._capture_error and not value.get("active"):
+                value = dict(value, pc_error=self._capture_error)
+            queued = self.writer.event(value, request_id)
+            if not queued and not value.get("active") and value.get("saved") == value.get("target"):
+                self.bpr_dialog.capture_failed(request_id, "Could not confirm the saved BPR RAW files.")
+            self._last_capture_rx = time.monotonic()
+            if value["event"] == "snapshot_complete":
+                self._active_transfer = 0
+                self.device.set_capture_active(False)
+                self.device.progress.setValue(100 if value.get("ok") else 0)
+                self.device.capture_status.setText("Snapshot saved on PC." if value.get("ok") else self._capture_error or "Snapshot failed; see console.")
+            else:
+                active = bool(value.get("active"))
+                self._recording = active
+                if not active:
+                    self._active_transfer = 0
+                self.device.set_capture_active(active)
+                self._record_status(value)
+                self.bpr_dialog.recording_event(request_id, value)
+        self.append_record("EVENT", json.dumps(value, ensure_ascii=False))
+
+    def _record_status(self, value):
+        if not value.get("target") and not value.get("recording") and not value.get("capture_busy"):
+            self.device.reset_capture_status()
+            return
+        saved, target = value.get("saved", 0), value.get("target", 0)
+        active = value.get("active") or value.get("recording") or value.get("capture_busy")
+        paused = active and value.get("shutter_calibrating")
+        if not active or paused:
+            self.device.progress.setValue(100 if target and saved == target else 0)
+        reason = self._capture_error or value.get("reason")
+        if paused and not reason:
+            reason = "Paused for shutter calibration. Recording resumes automatically."
+        self.device.capture_status.setText(f"PC confirmed: {saved} / {target} images\nSkipped while transferring: {value.get('skipped', 0)}" + (f"\n{reason}" if reason else ""))
+
+    def _send_raw_ack(self, transfer, ok):
+        if not transfer or not self._connected or not self.port.isOpen():
+            return False
+        payload = f"@0 ACK {transfer} {'OK' if ok else 'ERROR'}".encode("ascii") + LINE_ENDING
+        if self.port.bytesToWrite() + len(payload) > self.MAX_PENDING_BYTES or self.port.write(payload) != len(payload):
+            self.append_record("ERROR", "Cannot acknowledge RAW transfer; disconnecting.")
+            self.disconnect_port()
+            return False
+        return True
+
+    def _acknowledge(self, transfer, ok):
+        if transfer == self._active_transfer and self._send_raw_ack(transfer, ok):
+            self._active_transfer = 0
+            if not ok:
+                self._discard_transfer = transfer
+
+    def _writer_acknowledged(self, generation, transfer, ok):
+        if generation == self.writer.generation:
+            self._acknowledge(transfer, ok)
+
+    def _writer_progress(self, generation, received, total, filename):
+        if generation == self.writer.generation and self.device.capture_active and not self._capture_error:
+            self._raw_progress(received, total, filename)
+
+    def _writer_failed(self, generation, message):
+        if generation == self.writer.generation:
+            self._raw_failed(message)
+
+    def _file_saved(self, directory, filename):
+        self.result_saved.emit(directory)
+        self.append_record("SAVED", filename)
+
+    def _recording_finished(self, generation, request_id, value, directory):
+        if generation == self.writer.generation and value.get("link_session") == self._link_session:
+            self.bpr_dialog.recording_saved(request_id, value, directory)
+
+    def _raw_progress(self, received, total, filename):
+        self.device.progress.setValue(int(received * 100 / max(total, 1)))
+        self.device.capture_status.setText(f"Receiving {filename}\n{received:,} / {total:,} bytes")
+
+    def _raw_failed(self, message):
+        if self._capture_error and self.device.capture_active:
+            return
+        self.append_record("ERROR", message)
+        if not self.device.capture_active and not self._active_transfer:
+            return
+        self._capture_error = message
+        self._acknowledge(self._active_transfer, False)
+        self.writer.abort(message)
+        self.device.progress.setValue(0)
+        self.device.capture_status.setText(f"RAW transfer failed. {message}")
+        if self._protocol_ready:
+            self.send_command("RECORD STOP")
+
+    def _check_timeouts(self):
+        now = time.monotonic()
+        for request, (command, sent, _quiet) in list(self._pending.items()):
+            if command.startswith("NUC CAPTURE "):
+                limit = 20
+            else:
+                limit = 120 if command.startswith(("NUC ", "FFC ", "FILE END ")) else 10
+            if now - sent > limit:
+                self._pending.pop(request, None)
+                transfer = self.active_file_transfer()
+                if command.startswith("FILE ") and transfer:
+                    transfer.disconnected("File transfer timed out. Reconnect before retrying.")
+                    self.disconnect_port()
+                    break
+                self.append_record("ERROR", f"No reply: {command}. Check STATUS before retrying an action.")
+                if command == "HELLO":
+                    self.status_label.setText("Connected in text mode; device did not answer protocol HELLO.")
+                elif command == DFU_ENTER_COMMAND:
+                    self.firmware_dialog.command_failed(
+                        request, "The device did not acknowledge the DFU reboot. No firmware was sent.",
+                    )
+                elif command.startswith("NUC "):
+                    if command == "NUC CANCEL" and self._disconnect_after_nuc:
+                        self.disconnect_port()
+                        break
+                    self.nuc_dialog.reply(request, command, {"ok": False, "error": "No reply. Checking device status."})
+                    if self.nuc_dialog.pending != "NUC CANCEL":
+                        self.send_command("STATUS", quiet=True)
+                elif command.startswith(("SNAPSHOT", "RECORD START")):
+                    if request == self.bpr_dialog.capture_request:
+                        self._raw_failed("BPR capture request timed out")
+                        self.disconnect_port()
+                        break
+                    self.device.set_capture_active(False)
+                elif command.startswith(("GAMMA ", "SHUTTER ")):
+                    self.send_command("STATUS", quiet=True)
+        self._sync_control_pending()
+        capture_pending = self.device.capture_active or self.bpr_dialog.capture_request is not None
+        if self._protocol_ready and capture_pending and now - self._last_capture_rx > 20:
+            self._raw_failed("RAW receive timed out")
+            self.disconnect_port()
+            self.status_label.setText("RAW receive timed out. Reconnect the COM port.")
+        elif self._protocol_ready and self.device.capture_active and now - self._last_status_sent > 2 and not any(command == "STATUS" for command, _sent, _quiet in self._pending.values()):
+            self.send_command("STATUS", quiet=True)
+
+    def _sync_control_pending(self):
+        pending = self.active_file_transfer() is not None or any(command.startswith(("NUC ", "FFC ", "SHUTTER ", "GAMMA ", "LIVEVIEW ", "FILE ")) for command, _sent, _quiet in self._pending.values())
+        blocked = pending or self.nuc_dialog.active or bool(self.bpr_dialog.phase)
+        self.firmware_dialog.available = (
+            self._protocol_ready and self.dfu_supported and self.device.ready
+            and not blocked and not self.device.capture_active
+        )
+        self.firmware_dialog.refresh()
+        blocked = blocked or self.firmware_dialog.active
+        self.device.set_control_pending(blocked)
+        self.nuc_dialog.available = (self.nuc_supported and self.device.ready and not pending and not self.device.capture_active
+                                     and not self.firmware_dialog.active)
+        self.nuc_dialog.refresh()
+        self.bpr_dialog.available = (
+            self._protocol_ready and self.bpr_dimensions is not None and self.device.ready
+            and not pending and not self.device.capture_active and not self.nuc_dialog.active
+            and not self.firmware_dialog.active
+        )
+        self.bpr_dialog.refresh()
+        self.file_transfer.set_available(self._connected and self._protocol_ready,
+                                         self.device.capture_active or blocked)
+
+    def open_firmware_update(self):
+        self._sync_control_pending()
+        if self.firmware_dialog.available and not self.firmware_dialog.active:
+            self.firmware_dialog.open_update(self.port_combo.currentData())
+
+    def _request_firmware_dfu(self):
+        if self._protocol_ready and self.dfu_supported and self.send_command(DFU_ENTER_COMMAND):
+            return self._request_id
+        return None
+
+    @staticmethod
+    def _firmware_runtime_gone(port_name):
+        return bool(port_name and QSerialPortInfo is not None and all(
+            port.portName() != port_name for port in QSerialPortInfo.availablePorts()
+        ))
+
+    def _firmware_update_changed(self):
+        self._sync_control_pending()
+        if not self.firmware_dialog.active:
+            self.append_record("DFU", self.firmware_dialog.status.text())
+            if not self._closing and not self._connected:
+                self.refresh_ports()
+
+    def open_bpr_calibration(self):
+        self._sync_control_pending()
+        if self.bpr_dialog.available and not self.bpr_dialog.phase:
+            self.bpr_dialog.open_calibration(self.bpr_dimensions)
+
+    def _start_bpr_capture(self, count):
+        if self.send_command(f"RECORD START original {count} BPR"):
+            return self._request_id
+        return None
+
+    def _send_nuc_request(self, command, *, quiet=False):
+        if self.send_command(command, quiet=quiet):
+            return self._request_id
+        return None
+
+    def _upload_bpr_table(self, path):
+        panel = self.file_transfer
+        if self._protocol_ready and "dpc" in panel.targets and not self.active_file_transfer():
+            return self.uploader.start(path, "dpc", panel.maximum, panel.chunk)
+        return False
+
+    def start_file_upload(self):
+        panel = self.file_transfer
+        panel.refresh_validation()
+        if not panel.send_btn.isEnabled():
+            return
+        self.uploader.start(panel.upload_source(), panel.type_combo.currentData(), panel.maximum, panel.chunk)
+
+    def start_file_download(self):
+        panel = self.file_transfer
+        if panel.receive_btn.isEnabled():
+            kind = panel.type_combo.currentData()
+            self.downloader.start(kind, panel.targets[kind], panel.maximum)
+
+    def active_file_transfer(self):
+        if self.nuc_dialog.transfer is not None:
+            return self.nuc_dialog.transfer
+        if self.downloader.active:
+            return self.downloader
+        if self.uploader.active:
+            return self.uploader
+        return None
+
+    def cancel_file_transfer(self):
+        transfer = self.active_file_transfer()
+        if transfer:
+            transfer.cancel()
+
+    def _file_transfer_changed(self, message, percent, busy, cancellable):
+        self.file_transfer.transfer_state(message, percent, busy, cancellable)
+        self.bpr_dialog.update_upload(message, busy, cancellable)
+        self._sync_control_pending()
+        if not busy:
+            self.append_record("FILE", message)
+
+    def shutdown(self):
+        firmware_worker = self.firmware_dialog.worker
+        if self.firmware_dialog.active or (firmware_worker is not None and firmware_worker.is_alive()):
+            return False
+        self.request_timer.stop()
+        self.disconnect_port()
+        writer_stopped = self.writer.shutdown()
+        worker = self.bpr_dialog.worker
+        return writer_stopped and (worker is None or not worker.is_alive())
+
+    @staticmethod
+    def record_prefix(direction):
+        return f"[{datetime.now():%H:%M:%S}] {direction}  "
+
+    def insert_console_text(self, text):
+        cursor = self.console.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(text)
+        excess = self.console.document().characterCount() - self.MAX_CONSOLE_CHARS
+        if excess > 0:
+            cursor.movePosition(QTextCursor.Start)
+            cursor.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor, excess)
+            cursor.removeSelectedText()
+        cursor.movePosition(QTextCursor.End)
+        self.console.setTextCursor(cursor)
+        self.console.ensureCursorVisible()
+
+    def append_record(self, direction, text):
+        separator = "\n" if self._rx_line_open else ""
+        self.insert_console_text(separator + self.record_prefix(direction) + text + "\n")
+        self._rx_line_open = False
+
+    def append_received(self, text):
+        parts = []
+        for ch in text:
+            if self._skip_lf and ch == "\n":
+                self._skip_lf = False
+                continue
+            self._skip_lf = ch == "\r"
+            if not self._rx_line_open:
+                parts.append(self.record_prefix("RX"))
+                self._rx_line_open = True
+            if ch in "\r\n":
+                parts.append("\n")
+                self._rx_line_open = False
+            else:
+                parts.append(ch)
+        if parts:
+            self.insert_console_text("".join(parts))
+
+    def clear_console(self):
+        self.console.clear()
+        self._rx_line_open = False
+        # Preserve decoder/CRLF state because Clear is not a transport reset.

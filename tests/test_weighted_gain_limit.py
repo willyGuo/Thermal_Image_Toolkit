@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 
 from thermal_toolkit.algorithms.histogram import histogram_weighted_mapping_native_u8
+from thermal_toolkit.algorithms import weighted_aci
 from thermal_toolkit.algorithms.tone_mapping import apply_tone_mapping, tone_mapping_parameters
 from thermal_toolkit.algorithms.weighted_grid import histogram_weighted_grid_u8, weighted_tiles
 from thermal_toolkit.reports.histogram_weighted import save_histogram_weighted_intervals
@@ -15,13 +16,18 @@ from thermal_toolkit.reports.histogram_weighted import save_histogram_weighted_i
 
 class WeightedGainLimitTests(unittest.TestCase):
     def setUp(self):
+        self.previous_aci = dict(weighted_aci.ACTIVE_WEIGHTED_ACI)
+        weighted_aci.configure_weighted_aci({'enabled': False})
         self.example = np.repeat(
             np.arange(7998, 8003), [100, 300, 500, 300, 100]
         ).reshape(10, 130)
 
+    def tearDown(self):
+        weighted_aci.configure_weighted_aci(self.previous_aci)
+
     def test_blackbody_example_and_brightness_anchor(self):
         expected = {
-            0: [10, 49, 128, 206, 245],
+            0: [0, 42, 128, 212, 255],
             1: [126, 127, 128, 129, 130],
             2: [124, 126, 128, 130, 132],
             4: [120, 124, 128, 132, 136],
@@ -30,7 +36,8 @@ class WeightedGainLimitTests(unittest.TestCase):
             with self.subTest(gain=gain):
                 output, _, info, used = apply_tone_mapping(
                     self.example, "histogram_weighted", 16383,
-                    {"histogram_weighted_gain_limit": gain},
+                    {"histogram_weighted_gain_limit": gain,
+                     "histogram_weighted_bright_weight": 1.0},
                 )
                 self.assertEqual(np.unique(output).tolist(), levels)
                 self.assertEqual(used["histogram_weighted_gain_limit"], gain)
@@ -50,7 +57,7 @@ class WeightedGainLimitTests(unittest.TestCase):
             self.example, "histogram_weighted", 16383, parameters
         )
         self.assertEqual(used["histogram_weighted_gain_limit"], 0)
-        self.assertEqual(np.unique(output).tolist(), [10, 49, 128, 206, 245])
+        self.assertEqual(np.unique(output).tolist(), [0, 42, 128, 212, 255])
 
     def test_full_lut_bound_and_weights_unchanged(self):
         rng = np.random.default_rng(930)
@@ -86,6 +93,45 @@ class WeightedGainLimitTests(unittest.TestCase):
                             if not (clip > 0 and redistribute):
                                 self.assertTrue(np.all(lut[:source.min() + 1] == lut[source.min()]))
                                 self.assertTrue(np.all(lut[source.max():] == lut[source.max()]))
+
+    def test_bright_weight_precedes_gain_limit_with_fixed_numeric_vector(self):
+        data = {}
+        output, info = histogram_weighted_mapping_native_u8(
+            self.example, 16383, gain_limit=2, bright_weight=2,
+            bright_percentile=50, interval_data=data)
+        np.testing.assert_array_equal(data["before_gain_lut"][7998:8003], [0, 28, 85, 198, 255])
+        np.testing.assert_array_equal(data["final_lut"][7998:8003], [81, 83, 85, 87, 89])
+        self.assertEqual(int(np.ptp(output)), 8)
+        self.assertLess(info['processing_order'].index('bright_weight'), info['processing_order'].index('gain_limit'))
+        self.assertLessEqual(int(np.diff(data['final_lut'].astype(int)).max()), 2)
+        for maximum in (255, 16383, 65535):
+            source = self.example - 7900
+            tiled, _ = histogram_weighted_grid_u8(np.tile(source, (2, 2)), maximum,
+                grid=2, gain_limit=2, bright_weight=2, bright_percentile=50)
+            single, _ = histogram_weighted_mapping_native_u8(source, maximum,
+                gain_limit=2, bright_weight=2, bright_percentile=50)
+            np.testing.assert_array_equal(tiled, np.tile(single, (2, 2)))
+
+    def test_csv_exposes_bright_then_gain_values(self):
+        source = self.example - 7900
+        params = tone_mapping_parameters('histogram_weighted', {
+            'histogram_weighted_gain_limit': 2,
+            'histogram_weighted_bright_weight': 2,
+            'histogram_weighted_bright_percentile': 50})
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'bright.csv'
+            save_histogram_weighted_intervals(path, source, 255, params)
+            with path.open(encoding='utf-8-sig', newline='') as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual([int(rows[i]['before_gain_output_start']) for i in range(98, 103)], [0, 28, 85, 198, 255])
+        self.assertEqual([int(rows[i]['final_output_start']) for i in range(98, 103)], [81, 83, 85, 87, 89])
+        self.assertEqual([float(rows[i]['limited_output_span_before_rounding']) for i in range(98, 102)], [2] * 4)
+        self.assertAlmostEqual(sum(float(row['adjusted_ratio']) for row in rows), 1)
+        weighted_aci.configure_weighted_aci(dict(parameter_mode='single', relative_range_thl=1, relative_range_thh=2))
+        source = np.tile(np.arange(100, 110), (10, 1))
+        baseline, _ = histogram_weighted_mapping_native_u8(source, 255, gain_limit=.5)
+        bright, _ = histogram_weighted_mapping_native_u8(source, 255, gain_limit=.5, bright_weight=2)
+        np.testing.assert_array_equal(bright, baseline)
 
     def test_already_small_steps_are_unchanged(self):
         source = np.arange(65536).reshape(256, 256)
@@ -184,7 +230,10 @@ class WeightedGainLimitTests(unittest.TestCase):
                         int(row["tile_y"]) == ty and int(row["tile_x"]) == tx
                     )]
                     data = {}
-                    histogram_weighted_mapping_native_u8(tile, 255, interval_data=data, gain_limit=2)
+                    histogram_weighted_mapping_native_u8(
+                        tile, 255, interval_data=data, gain_limit=2,
+                        bright_weight=params["histogram_weighted_bright_weight"],
+                        bright_percentile=params["histogram_weighted_bright_percentile"])
                     for dn, row in enumerate(selected):
                         self.assertEqual(int(row["final_output_start"]), data["final_lut"][dn])
                         self.assertEqual(int(row["final_output_end"]), data["final_lut"][dn + 1])

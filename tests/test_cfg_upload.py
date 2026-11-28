@@ -1,0 +1,398 @@
+"""File validation and Qt upload handshake/progress/cancel/commit behavior with fake COM."""
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+import zlib
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from thermal_toolkit.core.qt import QApplication
+from thermal_toolkit.features.serial_terminal import page as terminal
+from thermal_toolkit.features.serial_terminal.protocol import encode_frame, RESPONSE
+from thermal_toolkit.features.serial_terminal.cfg_upload import NUC_TABLE_BYTES, read_cfg
+from test_serial_terminal import FakePort, PortInfo
+
+TARGETS = {"app_cfg": "/mnt/userdata/tiffany_thermal.cfg", "isp_cfg": "/mnt/userdata/isp_atto640_0.cfg"}
+DPC_TARGET = "/mnt/userdata/thermal_op/dpc_table.bin"
+NUC_TARGET = "/mnt/userdata/thermal_op"
+SHADING_TARGET = f"{NUC_TARGET}/ffc_shading.bin"
+SHADING_CHECKSUM = (2166136261 * pow(16777619, NUC_TABLE_BYTES, 2**32)) & 0xFFFFFFFF
+SHADING_DATA = struct.pack("<8I", 0x53434646, 1, 0x05330002, 640, 480, 7, 1,
+                           SHADING_CHECKSUM ^ 1) + bytes(NUC_TABLE_BYTES)
+SCHEMA = [dict(key="fps", group="Liveview", value="30", min=1, max=30, step=1, apply="restart"),
+          dict(key="agc_weighted_clip_limit", group="Weighted", value="2.0", min=0, max=100, step=0.1, apply="frame")]
+APP_DATA = b"fps=25\nagc_weighted_clip_limit=2.3\n"
+
+
+class CfgFileTests(unittest.TestCase):
+    def test_file_bounds_and_byte_preservation_without_schema(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "settings.CFG"
+            payload = b"\xef\xbb\xbf" + APP_DATA.replace(b"\n", b"\r\n")
+            path.write_bytes(payload)
+            self.assertEqual(read_cfg(path, "app_cfg"), payload)
+            legacy = b"fps=25\r\nunknown_setting=1\r\n"
+            path.write_bytes(legacy)
+            self.assertEqual(read_cfg(path, "app_cfg"), legacy)
+            path.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                read_cfg(path, "app_cfg")
+            path.write_bytes(b"[INFO]\r\nsensor=atto640\r\n# \xa4\xa4\xa4\xe5\r\n")
+            self.assertEqual(read_cfg(path, "isp_cfg"), path.read_bytes())
+            with self.assertRaises(ValueError):
+                read_cfg(path, "isp_cfg", maximum=8)
+
+
+class CfgQtTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ports = patch.object(terminal.QSerialPortInfo, "availablePorts", return_value=[PortInfo()])
+        self.driver = patch.object(terminal, "QSerialPort", FakePort)
+        self.ports.start()
+        self.driver.start()
+        self.page = terminal.SerialTerminalPage(output_root_provider=lambda: self.tmp.name)
+        self.page.toggle_connection()
+
+    def tearDown(self):
+        self.page.shutdown()
+        self.page.console_widget.deleteLater()
+        self.page.deleteLater()
+        self.app.processEvents()
+        self.driver.stop()
+        self.ports.stop()
+        self.tmp.cleanup()
+
+    def response(self, request, value):
+        self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(value).encode()))
+
+    def handshake(self, supported=True, dpc_supported=False, nuc_supported=False, download_supported=False,
+                  shading_supported=False):
+        tables = {}
+        if dpc_supported:
+            tables["dpc"] = DPC_TARGET
+        if nuc_supported:
+            tables["nuc_kb"] = NUC_TARGET
+        if shading_supported:
+            tables["ffc_shading"] = SHADING_TARGET
+        self.response(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5, device="NT533", cfg_upload=supported,
+                              cfg_chunk=256, cfg_max_bytes=2097152, cfg_targets=TARGETS,
+                              table_upload=bool(tables), table_targets=tables, file_download=download_supported))
+        self.response(2, dict(ok=True, settings=[dict(x) for x in SCHEMA]))
+        self.response(3, dict(ok=True, recording=False, capture_busy=False))
+
+    def select(self, kind="app_cfg", data=APP_DATA):
+        panel = self.page.file_transfer
+        panel.type_combo.setCurrentIndex(panel.type_combo.findData(kind))
+        name = {"dpc": "dpc_table.bin", "ffc_shading": "ffc_shading.bin"}.get(kind, "selected.cfg")
+        path = Path(self.tmp.name) / name
+        path.write_bytes(data)
+        panel.select_file(str(path))
+        return panel, path
+
+    def pending_file(self):
+        values = [(rid, value[0]) for rid, value in self.page._pending.items() if value[0].startswith("FILE ")]
+        self.assertEqual(len(values), 1)
+        return values[0]
+
+    def begin(self, kind, payload):
+        rid, command = self.pending_file()
+        self.assertEqual(command, f"FILE BEGIN {kind} {len(payload)} {zlib.crc32(payload)}")
+        target = {**TARGETS, "dpc": DPC_TARGET, "nuc_kb": NUC_TARGET, "ffc_shading": SHADING_TARGET}[kind]
+        self.response(rid, dict(ok=True, upload_id=89, chunk=256, path=target))
+
+    def transfer_until_end(self, payload):
+        received = bytearray()
+        sequence = 0
+        while True:
+            rid, command = self.pending_file()
+            if command.startswith("FILE END "):
+                self.assertEqual(command, "FILE END 89")
+                self.assertEqual(bytes(received), payload)
+                return rid
+            _, _, token, seq, hex_data = command.split()
+            self.assertEqual((token, int(seq)), ("89", sequence))
+            chunk = bytes.fromhex(hex_data)
+            self.assertLessEqual(len(chunk), 256)
+            received.extend(chunk)
+            sequence += 1
+            self.response(rid, dict(ok=True, upload_id=89, received=len(received), next_sequence=sequence))
+
+    def test_application_commit_leaves_settings_to_normal_reload(self):
+        self.handshake()
+        panel, path = self.select()
+        self.assertTrue(panel.send_btn.isEnabled())
+        panel.send_btn.click()
+        self.assertFalse(self.page.device.snapshot.isEnabled())
+        self.assertFalse(panel.type_combo.isEnabled())
+        self.begin("app_cfg", APP_DATA)
+        rid = self.transfer_until_end(APP_DATA)
+        self.assertLess(panel.progress.value(), 100)
+        self.assertFalse(panel.cancel_btn.isEnabled())
+        self.response(rid, dict(ok=True, completed="cfg_upload", upload_id=89, path=TARGETS["app_cfg"], bytes=len(APP_DATA), crc32=zlib.crc32(APP_DATA), apply="restart"))
+        self.assertEqual(panel.progress.value(), 100)
+        self.assertFalse(self.page.uploader.active)
+        self.assertIn("Restart Liveview", panel.transfer_status.text())
+        self.assertTrue(self.page.device.snapshot.isEnabled())
+        self.assertFalse(self.page._pending)
+        self.assertEqual(self.page.device.schema["fps"]["value"], "30")
+        self.assertEqual(path.read_bytes(), APP_DATA)
+        self.assertFalse(any(b"LIVEVIEW RESTART" in write for write in self.page.port.writes))
+        self.assertFalse((Path(self.tmp.name) / "virtual_com").exists())
+
+    def test_isp_multichunk_uses_isp_target_and_keeps_console_free_of_hex(self):
+        self.handshake()
+        payload = b"\xef\xbb\xbf[INFO]\r\nsensor=atto640\r\n[GAMMA]\r\nenable=0\r\n#" + b"x" * 900 + b"\r\n"
+        panel, _ = self.select("isp_cfg", payload)
+        panel.send_btn.click()
+        self.begin("isp_cfg", payload)
+        rid = self.transfer_until_end(payload)
+        self.response(rid, dict(ok=True, completed="cfg_upload", upload_id=89, path=TARGETS["isp_cfg"], bytes=len(payload), crc32=zlib.crc32(payload), apply="restart"))
+        self.assertIn(TARGETS["isp_cfg"], panel.transfer_status.text())
+        self.assertEqual(panel.progress.value(), 100)
+        self.assertNotIn(payload[:20].hex(), self.page.console.toPlainText())
+        self.assertFalse(self.page._pending)
+
+    def test_cancel_waits_for_begin_then_aborts_without_data(self):
+        self.handshake()
+        panel, _ = self.select()
+        panel.send_btn.click()
+        panel.cancel_btn.click()
+        self.begin("app_cfg", APP_DATA)
+        rid, command = self.pending_file()
+        self.assertEqual(command, "FILE ABORT 89")
+        self.response(rid, dict(ok=True, completed="upload_abort"))
+        self.assertFalse(self.page.uploader.active)
+        self.assertEqual(panel.progress.value(), 0)
+        self.assertFalse(any(b"FILE DATA" in write for write in self.page.port.writes))
+
+    def test_dpc_upload_reloads_liveview(self):
+        self.handshake(dpc_supported=True)
+        payload = bytes.fromhex("04800700ffff0000").ljust(16384, b"\0")
+        panel, _ = self.select("dpc", payload[:-1])
+        self.assertFalse(panel.send_btn.isEnabled())
+        panel, path = self.select("dpc", payload)
+        self.assertTrue(panel.send_btn.isEnabled())
+        self.assertEqual(panel.destination_label.text(), DPC_TARGET)
+        panel.send_btn.click()
+        self.begin("dpc", payload)
+        rid = self.transfer_until_end(payload)
+        self.response(rid, dict(ok=True, completed="dpc_upload", upload_id=89, path=DPC_TARGET,
+                                bytes=len(payload), crc32=zlib.crc32(payload), apply="loaded"))
+        self.assertEqual(panel.progress.value(), 100)
+        self.assertIn("Loaded into Liveview", panel.transfer_status.text())
+        self.assertTrue(self.page.device.snapshot.isEnabled())
+        self.assertEqual(path.read_bytes(), payload)
+
+    def test_dpc_upload_reports_saved_with_reload_status(self):
+        self.handshake(dpc_supported=True)
+        payload = bytes.fromhex("04800700ffff0000").ljust(16384, b"\0")
+        for apply, expected in (
+            ("reload_failed", "Could not confirm Liveview reload"),
+            ("next_liveview", "Will load when Liveview starts"),
+            ("next_nuc_or_restart", "NUC calibration starts"),
+        ):
+            with self.subTest(apply=apply):
+                panel, _ = self.select("dpc", payload)
+                panel.send_btn.click()
+                self.begin("dpc", payload)
+                rid = self.transfer_until_end(payload)
+                self.response(rid, dict(ok=True, completed="dpc_upload", upload_id=89, path=DPC_TARGET,
+                                        bytes=len(payload), crc32=zlib.crc32(payload), apply=apply))
+                self.assertIn(f"Saved: {DPC_TARGET}", panel.transfer_status.text())
+                self.assertIn(expected, panel.transfer_status.text())
+
+    def test_older_firmware_keeps_dpc_unavailable(self):
+        self.handshake()
+        panel, _ = self.select("dpc", b"\0" * 16384)
+        self.assertTrue(panel.size_valid)
+        self.assertFalse(panel.send_btn.isEnabled())
+        self.assertFalse(panel.receive_btn.isEnabled())
+
+    def test_ffc_shading_upload_verifies_format_then_sends_exact_bytes(self):
+        self.handshake(download_supported=True, shading_supported=True)
+        panel, _ = self.select("ffc_shading", SHADING_DATA[:-1] + b"\1")
+        self.assertEqual(panel.destination_label.text(), SHADING_TARGET)
+        self.assertTrue(panel.receive_btn.isEnabled())
+        panel.send_btn.click()
+        self.assertFalse(self.page.uploader.active)
+        self.assertIn("checksum mismatch", panel.transfer_status.text())
+        panel, _ = self.select("ffc_shading", SHADING_DATA)
+        panel.send_btn.click()
+        self.begin("ffc_shading", SHADING_DATA)
+        request = self.transfer_until_end(SHADING_DATA)
+        self.response(request, dict(ok=True, completed="ffc_shading_upload", upload_id=89,
+                                    path=SHADING_TARGET, bytes=len(SHADING_DATA),
+                                    crc32=zlib.crc32(SHADING_DATA), apply="loaded"))
+        self.assertEqual(panel.progress.value(), 100)
+        self.assertIn("Loaded into Liveview", panel.transfer_status.text())
+
+    def test_nuc_sends_k_then_b_as_one_transaction(self):
+        self.handshake(nuc_supported=True)
+        panel = self.page.file_transfer
+        panel.type_combo.setCurrentIndex(panel.type_combo.findData("nuc_kb"))
+        k_path = Path(self.tmp.name) / "K.bin"
+        b_path = Path(self.tmp.name) / "B.bin"
+        k = b"\x80\0" * (NUC_TABLE_BYTES // 2)
+        b = b"\xff\xff" * (NUC_TABLE_BYTES // 2)
+        k_path.write_bytes(k)
+        b_path.write_bytes(b)
+        panel.select_file(k_path)
+        self.assertFalse(panel.send_btn.isEnabled())
+        panel.select_b_file(k_path)
+        self.assertFalse(panel.send_btn.isEnabled())
+        panel.select_b_file(b_path)
+        self.assertTrue(panel.send_btn.isEnabled())
+        k_path.write_bytes(b"\x00\x40" + k[2:])
+        panel.send_btn.click()
+        self.assertFalse(self.page._pending)
+        self.assertIn("NT533 Q7", panel.transfer_status.text())
+        k_path.write_bytes(k)
+        panel.send_btn.click()
+        self.begin("nuc_kb", k + b)
+        rid = self.transfer_until_end(k + b)
+        self.response(rid, dict(ok=True, completed="nuc_kb_upload", upload_id=89, path=NUC_TARGET,
+                                bytes=len(k + b), crc32=zlib.crc32(k + b), apply="loaded"))
+        self.assertEqual(panel.progress.value(), 100)
+        self.assertIn("K.bin and B.bin", panel.transfer_status.text())
+        self.assertIn("Loaded into Liveview", panel.transfer_status.text())
+        self.assertFalse(self.page._pending)
+
+    def receive_until_done(self, kind, target, data):
+        panel = self.page.file_transfer
+        panel.type_combo.setCurrentIndex(panel.type_combo.findData(kind))
+        self.assertTrue(panel.receive_btn.isEnabled())
+        panel.receive_btn.click()
+        self.assertFalse(panel.send_btn.isEnabled())
+        self.assertFalse(self.page.device.snapshot.isEnabled())
+        rid, command = self.pending_file()
+        self.assertEqual(command, f"FILE GET {kind}")
+        self.response(rid, dict(ok=True, download_id=67, path=target, bytes=len(data), chunk=1024))
+        for sequence, offset in enumerate(range(0, len(data), 1024)):
+            rid, command = self.pending_file()
+            self.assertEqual(command, f"FILE READ 67 {sequence}")
+            block = data[offset:offset + 1024]
+            self.response(rid, dict(ok=True, download_id=67, sequence=sequence,
+                                    received=offset + len(block), hex=block.hex()))
+        rid, command = self.pending_file()
+        self.assertEqual(command, "FILE DONE 67")
+        return rid
+
+    def test_download_saves_device_files_and_publishes_result_folder(self):
+        self.handshake(dpc_supported=True, nuc_supported=True, download_supported=True, shading_supported=True)
+        panel = self.page.file_transfer
+        directories = []
+        self.page.result_saved.connect(directories.append)
+        k = b"\x80\0" * (NUC_TABLE_BYTES // 2)
+        b = b"\xff\xff" * (NUC_TABLE_BYTES // 2)
+        samples = (
+            ("app_cfg", TARGETS["app_cfg"], {"tiffany_thermal.cfg": b"\xef\xbb\xbffps=25\r\n"}),
+            ("isp_cfg", TARGETS["isp_cfg"], {"isp_atto640_0.cfg": b"[INFO]\r\nsensor=atto640\r\n"}),
+            ("dpc", DPC_TARGET, {"dpc_table.bin": bytes(range(256)) * 64}),
+            ("nuc_kb", NUC_TARGET, {"K.bin": k, "B.bin": b}),
+            ("ffc_shading", SHADING_TARGET, {"ffc_shading.bin": SHADING_DATA}),
+        )
+        for kind, target, files in samples:
+            with self.subTest(kind=kind):
+                data = b"".join(files.values())
+                rid = self.receive_until_done(kind, target, data)
+                count = len(directories)
+                self.response(rid, dict(ok=True, completed="file_download", download_id=67,
+                                        bytes=len(data), crc32=zlib.crc32(data)))
+                self.assertEqual(len(directories), count + 1)
+                directory = Path(directories[-1])
+                self.assertEqual(directory.parent, Path(self.tmp.name) / "virtual_com")
+                self.assertTrue(directory.name.startswith("download_"))
+                self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, files)
+                self.assertEqual(panel.progress.value(), 100)
+                self.assertTrue(panel.receive_btn.isEnabled())
+                self.assertTrue(self.page.device.snapshot.isEnabled())
+        self.assertEqual(len(set(directories)), len(samples))
+        self.assertNotIn("FILE READ ", self.page.console.toPlainText())
+
+    def test_bad_download_crc_and_cancel_do_not_publish_files(self):
+        self.handshake(download_supported=True)
+        panel = self.page.file_transfer
+        directories = []
+        self.page.result_saved.connect(directories.append)
+        rid = self.receive_until_done("app_cfg", TARGETS["app_cfg"], APP_DATA)
+        self.response(rid, dict(ok=True, completed="file_download", download_id=67,
+                                bytes=len(APP_DATA), crc32=zlib.crc32(APP_DATA) ^ 1))
+        self.assertIn("CRC verification", panel.transfer_status.text())
+        panel.receive_btn.click()
+        panel.cancel_btn.click()
+        rid, _ = self.pending_file()
+        self.response(rid, dict(ok=True, download_id=68, path=TARGETS["app_cfg"], bytes=len(APP_DATA), chunk=1024))
+        rid, command = self.pending_file()
+        self.assertEqual(command, "FILE ABORT 68")
+        self.response(rid, dict(ok=True, completed="download_abort"))
+        self.assertFalse(self.page.downloader.active)
+        self.assertEqual(directories, [])
+        self.assertFalse((Path(self.tmp.name) / "virtual_com").exists())
+
+    def test_failed_second_pc_write_removes_both_download_files(self):
+        self.handshake(nuc_supported=True, download_supported=True)
+        directories = []
+        self.page.result_saved.connect(directories.append)
+        data = b"\x80\0" * NUC_TABLE_BYTES
+        rid = self.receive_until_done("nuc_kb", NUC_TARGET, data)
+        with patch("thermal_toolkit.features.serial_terminal.file_download.os.fsync",
+                   side_effect=(None, OSError("disk full"))):
+            self.response(rid, dict(ok=True, completed="file_download", download_id=67,
+                                    bytes=len(data), crc32=zlib.crc32(data)))
+        self.assertIn("disk full", self.page.file_transfer.transfer_status.text())
+        self.assertEqual(directories, [])
+        self.assertEqual(list((Path(self.tmp.name) / "virtual_com").iterdir()), [])
+
+    def test_device_rejection_aborts_and_disconnect_clears_inflight_data(self):
+        self.handshake()
+        panel, _ = self.select()
+        panel.send_btn.click()
+        self.begin("app_cfg", APP_DATA)
+        rid, _ = self.pending_file()
+        self.response(rid, dict(ok=False, error="UPLOAD_WRITE_FAILED"))
+        rid, command = self.pending_file()
+        self.assertEqual(command, "FILE ABORT 89")
+        self.response(rid, dict(ok=True, completed="upload_abort"))
+        self.assertIn("UPLOAD_WRITE_FAILED", panel.transfer_status.text())
+        self.assertEqual(panel.progress.value(), 0)
+        panel.send_btn.click()
+        self.begin("app_cfg", APP_DATA)
+        self.page.disconnect_port()
+        self.assertFalse(self.page.uploader.active)
+        self.assertEqual(self.page.uploader.data, b"")
+        self.assertFalse(panel.send_btn.isEnabled())
+
+    def test_legacy_capability_and_capture_busy_block_sending(self):
+        self.handshake(supported=False)
+        panel, _ = self.select()
+        self.assertTrue(panel.size_valid)
+        self.assertFalse(panel.send_btn.isEnabled())
+        panel.configure(dict(cfg_upload=True, cfg_targets=TARGETS))
+        self.page.device.set_capture_active(True)
+        self.page._sync_control_pending()
+        self.assertFalse(panel.send_btn.isEnabled())
+
+    def test_upload_timeout_disconnects_instead_of_replaying_mutation(self):
+        self.handshake()
+        panel, _ = self.select()
+        panel.send_btn.click()
+        rid, command = self.pending_file()
+        self.page._pending[rid] = (command, time.monotonic() - 20, False)
+        before = len(self.page.port.writes)
+        self.page._check_timeouts()
+        self.assertFalse(self.page._connected)
+        self.assertFalse(self.page.uploader.active)
+        self.assertEqual(before, len(self.page.port.writes))
+        self.assertIn("timed out", panel.transfer_status.text())
+
+
+if __name__ == "__main__":
+    unittest.main()

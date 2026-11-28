@@ -1,15 +1,11 @@
 """Three-method bad pixel calibration and SIE export."""
-import json
-import shutil
 from pathlib import Path
-import numpy as np
-from thermal_toolkit.algorithms.mapping import raw_to_display_u8
+
 from thermal_toolkit.core.qt import QLabel, Qt
-from thermal_toolkit.features.bpr.calibration import calibrate_bad_pixels, temporal_statistics, encode_dpc_table, DPC_MAX_PIXELS, OVERLAP_ROWS, overlap_statistics
-from thermal_toolkit.features.bpr.render import draw_bpr_markers
-from thermal_toolkit.features.bpr.calibration_export import save_bad_pixel_workbook
-from thermal_toolkit.io.raw import load_raw
-from thermal_toolkit.io.export import save_png, save_rgb_png
+from thermal_toolkit.features.bpr.calibration import OVERLAP_ROWS
+from thermal_toolkit.features.bpr.calibration_run import (
+    DEFAULT_TEMPERATURE_A, DEFAULT_TEMPERATURE_B, run_calibration,
+)
 from thermal_toolkit.ui.widgets.inputs import PathRow, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 from thermal_toolkit.ui.widgets.groups import QualityScoreCheckBox
 
@@ -34,8 +30,8 @@ class BadPixelCalibrationPageMixin:
             form.addRow(title, widget)
             widget.valueChanged.connect(self.invalidate_bad_pixel_calibration)
             return widget
-        number('bad_pixel_temperature_a', 'Temperature A (C)', 25, -100, 1000)
-        number('bad_pixel_temperature_b', 'Temperature B (C)', 60, -100, 1000)
+        number('bad_pixel_temperature_a', 'Temperature A (C)', DEFAULT_TEMPERATURE_A, -100, 1000)
+        number('bad_pixel_temperature_b', 'Temperature B (C)', DEFAULT_TEMPERATURE_B, -100, 1000)
         for name, title in (('dc', 'DC Level'), ('response', 'Responsivity'), ('netd', 'NETD')):
             check = QualityScoreCheckBox('Enable ' + title)
             check.setChecked(True)
@@ -153,85 +149,25 @@ class BadPixelCalibrationPageMixin:
             raise ValueError('Responsivity / NETD requires temperature B RAW.')
         if not needs_b:
             path_b = None
-        loader = lambda path: load_raw(str(path), self.width, self.height)
-        a, b = loader(path_a), loader(path_b) if needs_b else None
         params = {name: getattr(self, 'bad_pixel_' + name).value() for name in
                   ('temperature_a', 'temperature_b')}
         params.update(self.app_settings['bad_pixel_calibration'])
         params.update({name: getattr(self, 'bad_pixel_' + name).isChecked() for name in ('dc', 'response', 'netd')})
-        paths, temporal_std = [], None
+        paths = []
         if params['netd']:
             folder = Path(self.bad_pixel_temporal.text())
             if not self.bad_pixel_temporal.text() or not folder.is_dir():
                 raise ValueError('Select the NETD same-temperature RAW folder.')
             paths = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ('.raw', '.bin'))
-            _, temporal_std = temporal_statistics(paths, loader)
-        result = calibrate_bad_pixels(a, b, temporal_std=temporal_std, **params)
-        coordinates = result['coordinates']
-        table = None
-        skip_reason = None
-        if len(coordinates) > DPC_MAX_PIXELS:
-            skip_reason = (f'{len(coordinates):,} candidates exceed the '
-                           f'{DPC_MAX_PIXELS:,}-pixel SIE limit; no truncation.')
-        else:
-            table = encode_dpc_table(coordinates)
-        table_status = ('dpc_table.bin saved' if table is not None else
-                        'dpc_table.bin NOT generated: ' + skip_reason)
-        out = self.make_output('bad_pixel_calibration')
-        a.astype('<u2', copy=False).tofile(out / 'temperature_a.raw')
-        if b is not None:
-            b.astype('<u2', copy=False).tofile(out / 'temperature_b.raw')
-        if paths:
-            target = out / 'temporal_inputs'
-            target.mkdir()
-            for i, path in enumerate(paths):
-                shutil.copyfile(path, target / f'{i:04d}_{path.name}')
-        if table is not None:
-            (out / 'dpc_table.bin').write_bytes(table)
-        counts = {name: int(mask.sum()) for name, mask in result['masks'].items()}
-        overlap_counts = {}
-        for x, y in coordinates:
-            label = '; '.join(k for k, mask in result['masks'].items() if mask[y, x])
-            overlap_counts[label] = overlap_counts.get(label, 0) + 1
-        metadata = dict(total_pixels=int(a.size),
-                        union_percent=100 * len(coordinates) / a.size,
-                        method_percent={k: 100 * v / a.size for k, v in counts.items()},
-                        method_combination_counts=overlap_counts,
-                        overlap_statistics=overlap_statistics(result['masks']),
-                        dpc_table_generated=table is not None,
-                        dpc_table_skip_reason=skip_reason, dpc_max_pixels=DPC_MAX_PIXELS,
-                        csv_threshold_convention='Compared magnitude > threshold; excess=max(0, magnitude-threshold). Response excess uses percentage points. Disabled methods are N/A. NETD invalid slopes have no numeric excess.',
-                        parameters=params, source_a=path_a, source_b=path_b,
-                        temporal_sources=[str(p) for p in paths], temporal_count=len(paths),
-                        method_counts=counts, union_count=len(coordinates),
-                        response_reference_dn=result['response_reference_dn'],
-                        response_reference_note='Global response median is used for NETD validity only; Responsivity uses each pixel local 9x9 median, centre excluded, valid border neighbours.',
-                        response_window=9,
-                        netd_mean_mk=result['netd_mean_mk'], netd_std_mk=result['netd_std_mk'],
-                        coordinate_convention='Top-left (0,0); x right, y down; no mirror',
-                        dc_neighbours='Valid neighbours, centre excluded; population std',
-                        netd_reference='Finite positive-relative-response slopes only; invalid slopes flagged')
-        (out / 'calibration_summary.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
-        save_bad_pixel_workbook(out / 'bad_pixel_coordinates.xlsx', result, params, a, b, metadata)
-        summary = ('Methods: ' + str(counts) + '\nUnion: ' + str(len(coordinates)) +
-                   f' / {a.size} ({100 * len(coordinates) / a.size:.4f}%)' +
-                   '\nMethod combinations: ' + str(overlap_counts) +
-                   '\n' + table_status + '\nNETD frames: ' + str(len(paths)) + '\nSee calibration_summary.json for parameters and sources.\n')
-        (out / 'calibration_summary.txt').write_text(summary, encoding='utf-8')
-        self.current_original = raw_to_display_u8(a, self.raw_max)
-        self.current_result = draw_bpr_markers(raw_to_display_u8(b if b is not None else a, self.raw_max), coordinates)
-        save_png(out / 'preview_original.png', self.current_original)
-        save_rgb_png(out / 'preview_bad_pixels.png', self.current_result)
-        comparison = np.concatenate(
-            (np.repeat(self.current_original[:, :, None], 3, axis=2), self.current_result),
-            axis=1,
+        out, self.current_original, self.current_result, metadata, summary, table_status = run_calibration(
+            path_a, path_b, paths, self.width, self.height, self.raw_max, params,
+            lambda: self.make_output('bad_pixel_calibration'),
         )
-        save_rgb_png(out / 'preview_comparison.png', comparison)
         self.preview_original.set_array(self.current_original)
         self.preview_result.set_array(self.current_result)
-        self.update_bad_pixel_statistics(counts, a.size, len(coordinates), metadata['overlap_statistics'])
-        self.bad_pixel_calibration_status.setText(
-            f'Total: {len(coordinates):,} / {a.size:,}\n{table_status}')
+        total, union = metadata['total_pixels'], metadata['union_count']
+        self.update_bad_pixel_statistics(metadata['method_counts'], total, union, metadata['overlap_statistics'])
+        self.bad_pixel_calibration_status.setText(f'Total: {union:,} / {total:,}\n{table_status}')
         self.bad_pixel_calibration_status.setToolTip(f'Saved results: {out}')
         self.log.append(summary)
         self.log.append(f'Saved results: {out}')

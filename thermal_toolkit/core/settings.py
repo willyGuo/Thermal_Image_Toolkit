@@ -8,9 +8,11 @@ from thermal_toolkit.core.constants import (
     BIT_DEPTH_OPTIONS,
     DEFAULT_BIT_DEPTH,
     DEFAULT_HEIGHT,
+    DEFAULT_NUC_AVERAGE_FRAMES,
     DEFAULT_SPATIAL_QUALITY_WEIGHTS,
     DEFAULT_UVC_TEMPORAL_WEIGHTS,
     DEFAULT_WIDTH,
+    NUC_AVERAGE_FRAME_RANGE,
     QUALITY_TIMELINE_METRICS,
     RESOLUTION_OPTIONS,
 )
@@ -18,9 +20,15 @@ from thermal_toolkit.core.paths import default_output_root, toolkit_settings_pat
 from thermal_toolkit.algorithms.weighted_aci import default_weighted_aci_settings, validate_weighted_aci_settings
 
 
+_BAD_PIXEL_DEFAULTS = {"dc_sigma": 5., "response_percent": 5., "netd_sigma": 5., "window": 9}
+
+
 def default_toolkit_settings():
     return {
-        "bad_pixel_calibration": {"dc_sigma": 5., "response_percent": 5., "netd_sigma": 5., "window": 9},
+        "bad_pixel_calibration": dict(_BAD_PIXEL_DEFAULTS),
+        "terminal_bpr_calibration": dict(_BAD_PIXEL_DEFAULTS),
+        "terminal_nuc_calibration": {"average_frames": DEFAULT_NUC_AVERAGE_FRAMES},
+        "terminal_firmware_folder": "",
         "weighted_mapping": default_weighted_aci_settings(),
         "log_font_size": 17,
         "raw_input": {
@@ -36,6 +44,8 @@ def default_toolkit_settings():
         "camera_mirror": {
             "camera_a": True,
             "camera_b": False,
+            "camera_c": False,
+            "camera_d": False,
         },
         "quality_weights": {
             "spatial": dict(DEFAULT_SPATIAL_QUALITY_WEIGHTS),
@@ -44,15 +54,11 @@ def default_toolkit_settings():
     }
 
 
-def validated_toolkit_settings(settings):
-    defaults = default_toolkit_settings()
-    if not isinstance(settings, dict):
-        return defaults
-    result = default_toolkit_settings()
-    bad_pixel = settings.get('bad_pixel_calibration', {})
+def _validated_bad_pixel_calibration(bad_pixel):
     if not isinstance(bad_pixel, dict):
         bad_pixel = {}
-    for key, default in defaults['bad_pixel_calibration'].items():
+    result = {}
+    for key, default in _BAD_PIXEL_DEFAULTS.items():
         try:
             value = float(bad_pixel.get(key, default))
             if not np.isfinite(value):
@@ -65,7 +71,29 @@ def validated_toolkit_settings(settings):
                 value = float(np.clip(value, .01, 1000 if key == 'response_percent' else 100))
         except (TypeError, ValueError, OverflowError):
             value = default
-        result['bad_pixel_calibration'][key] = value
+        result[key] = value
+    return result
+
+
+def validated_toolkit_settings(settings):
+    defaults = default_toolkit_settings()
+    if not isinstance(settings, dict):
+        return defaults
+    result = default_toolkit_settings()
+    bad_pixel = _validated_bad_pixel_calibration(settings.get("bad_pixel_calibration"))
+    result["bad_pixel_calibration"] = bad_pixel
+    result["terminal_bpr_calibration"] = _validated_bad_pixel_calibration(
+        settings.get("terminal_bpr_calibration", bad_pixel)
+    )
+    nuc = settings.get("terminal_nuc_calibration")
+    if isinstance(nuc, dict):
+        frames = nuc.get("average_frames")
+        minimum, maximum = NUC_AVERAGE_FRAME_RANGE
+        if type(frames) is int and minimum <= frames <= maximum:
+            result["terminal_nuc_calibration"]["average_frames"] = frames
+    folder = settings.get("terminal_firmware_folder")
+    if isinstance(folder, str) and folder.strip() and "\0" not in folder:
+        result["terminal_firmware_folder"] = folder
     result["weighted_mapping"] = validate_weighted_aci_settings(settings.get("weighted_mapping", {}))
     result["log_font_size"] = int(
         np.clip(settings.get("log_font_size", 17), 10, 28)
@@ -112,6 +140,8 @@ def validated_toolkit_settings(settings):
     result["camera_mirror"] = {
         "camera_a": bool(camera_mirror.get("camera_a", True)),
         "camera_b": bool(camera_mirror.get("camera_b", False)),
+        "camera_c": bool(camera_mirror.get("camera_c", False)),
+        "camera_d": bool(camera_mirror.get("camera_d", False)),
     }
     source_weights = settings.get("quality_weights", {})
     for section, defaults_for_section in (

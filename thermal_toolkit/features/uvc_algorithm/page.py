@@ -117,22 +117,24 @@ class UvcAlgorithmPageMixin:
                 self.log.append(f'UVC frame processing error: {message}')
             self.uvc_last_processing_error = message
             self.uvc_processed_frame = None
-            self.current_result = None
-            self.preview_result.set_array(None)
+            if self.current_function_index() == len(self.FUNCTIONS) - 1:
+                self.current_result = None
+                self.preview_result.set_array(None)
             self.uvc_capture_btn.setEnabled(False)
             self.uvc_status.setText(f'Frame processing error: {message}')
             return
         worker.submit(self.uvc_original_source, config)
 
     def update_uvc_stage_preview(self, _combo_index=None):
+        if self.current_function_index() != len(self.FUNCTIONS) - 1:
+            return
         if self.uvc_processed_frame is None:
             self.update_uvc_result_title()
             return
         selected_pipeline_index = self.uvc_preview_stage_combo.currentData()
         preview = pipeline_record_image(self.uvc_pipeline_records, selected_pipeline_index, self.uvc_processed_frame)
         self.current_result = preview
-        if self.current_function_index() == len(self.FUNCTIONS) - 1:
-            self.preview_result.set_array(preview)
+        self.preview_result.set_array(preview)
         self.update_uvc_result_title()
 
     def process_uvc_frame(self, original_gray):
@@ -228,7 +230,7 @@ class UvcAlgorithmPageMixin:
 
     def stop_uvc_camera(self, _checked=False, log_message=True):
         self.uvc_restart_when_stopped = False
-        self.close_uvc_video_window()
+        self.close_uvc_video_window('UVC Algorithm Compare')
         self.stop_uvc_recording(reason='Camera stopped', log_message=log_message)
         worker = self.uvc_worker
         was_running = worker is not None or self.uvc_processing_worker is not None
@@ -297,6 +299,7 @@ class UvcAlgorithmPageMixin:
         close_pending = self.uvc_close_pending
         self.uvc_restart_when_stopped = False
         self.uvc_worker = None
+        self.close_uvc_video_window('UVC Algorithm Compare')
         self.stop_uvc_processing_worker()
         self.uvc_watchdog_timer.stop()
         self.uvc_start_btn.setEnabled(True)
@@ -331,7 +334,7 @@ class UvcAlgorithmPageMixin:
             return
         self.dual_uvc_display_timer.stop()
         still_running = False
-        for worker in (self.dual_uvc_worker_a, self.dual_uvc_worker_b):
+        for worker in self.dual_uvc_workers():
             if worker is not None and worker.isRunning():
                 worker.terminate()
                 if not worker.wait(500):
@@ -339,8 +342,8 @@ class UvcAlgorithmPageMixin:
         if still_running:
             QTimer.singleShot(500, self.force_close_after_dual_uvc_timeout)
             return
-        self.dual_uvc_worker_a = None
-        self.dual_uvc_worker_b = None
+        for key in self.CAMERA_KEYS:
+            self.dual_uvc_set('worker', key, None)
         self.stop_dual_uvc_recording(reason='Application closing', wait_ms=500)
         self.dual_uvc_close_pending = False
         QTimer.singleShot(0, self.close)
@@ -400,10 +403,11 @@ class UvcAlgorithmPageMixin:
         self.uvc_pipeline_records = payload['records']
         self.uvc_pipeline_total_ms = payload['total_ms']
         now = time.perf_counter()
-        self.current_original = self.uvc_original_frame
-        self.preview_original.set_array(self.uvc_original_frame)
-        self.update_uvc_stage_preview()
-        self.update_uvc_video_window()
+        if self.current_function_index() == len(self.FUNCTIONS) - 1:
+            self.current_original = self.uvc_original_frame
+            self.preview_original.set_array(self.uvc_original_frame)
+            self.update_uvc_stage_preview()
+        self.update_uvc_video_window('UVC Algorithm Compare')
         self.uvc_capture_btn.setEnabled(True)
         recording_worker = self.uvc_recording_worker
         if recording_worker is not None and recording_worker.isRunning():
@@ -444,8 +448,9 @@ class UvcAlgorithmPageMixin:
         self.uvc_last_processing_error = message
         self.uvc_processed_frame = None
         self.uvc_pipeline_records = []
-        self.current_result = None
-        self.preview_result.set_array(None)
+        if self.current_function_index() == len(self.FUNCTIONS) - 1:
+            self.current_result = None
+            self.preview_result.set_array(None)
         self.uvc_capture_btn.setEnabled(False)
         self.uvc_record_start_btn.setEnabled(False)
         self.uvc_record_stop_btn.setEnabled(False)

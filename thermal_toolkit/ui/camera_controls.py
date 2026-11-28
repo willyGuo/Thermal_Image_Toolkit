@@ -96,8 +96,7 @@ class CameraControlsMixin:
         for combo in (
             self.viewer_uvc_camera_combo,
             self.uvc_camera_combo,
-            self.dual_uvc_camera_a,
-            self.dual_uvc_camera_b,
+            *(self.dual_uvc_get('camera', key) for key in self.CAMERA_KEYS),
         ):
             selections.append(
                 (
@@ -118,19 +117,12 @@ class CameraControlsMixin:
             DEFAULT_CAMERA_INDEX,
             *selections[1],
         )
-        self.populate_camera_combo(
-            self.dual_uvc_camera_a,
-            devices,
-            DEFAULT_CAMERA_INDEX,
-            *selections[2],
-        )
-        default_b_index = 0 if DEFAULT_CAMERA_INDEX != 0 else 1
-        self.populate_camera_combo(
-            self.dual_uvc_camera_b,
-            devices,
-            default_b_index,
-            *selections[3],
-        )
+        defaults = [DEFAULT_CAMERA_INDEX] + [index for index in range(4) if index != DEFAULT_CAMERA_INDEX]
+        for position, key in enumerate(self.CAMERA_KEYS):
+            self.populate_camera_combo(
+                self.dual_uvc_get('camera', key), devices, defaults[position],
+                *selections[position + 2],
+            )
 
         self.camera_devices = devices
         self._camera_device_signature = signature
@@ -140,8 +132,7 @@ class CameraControlsMixin:
         for worker in (
             self.viewer_uvc_worker,
             self.uvc_worker,
-            self.dual_uvc_worker_a,
-            self.dual_uvc_worker_b,
+            *self.dual_uvc_workers(),
         ):
             if worker is None or not worker.camera_device_id:
                 continue

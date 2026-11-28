@@ -4,12 +4,75 @@ PyQt5 熱影像分析工具，支援 RAW／一般影像、NUC、BPR、Temporal D
 
 ## 啟動
 
+`UVC > Dual UVC Compare` supports 2, 3, or 4 cameras. Set **Camera Count**
+before starting; each active slot must select a different camera. Image Name
+supports the shared presets and `Custom...`. Three/four cameras use a grid preview.
+`Capture Pair` (2 cameras) / `Capture All` (3 or 4) saves each camera PNG and
+`ImageNameA_vs_ImageNameB[_vs_ImageNameC_vs_ImageNameD].png`, plus JSON/TXT metadata.
+The overview and recording use a two-column grid with separate name headers;
+images retain their source sizes and differing dimensions are padded with black.
+Long custom names are shortened only in the overview filename to fit Windows limits.
+Recording includes all selected cameras at the lowest reported camera FPS (invalid
+FPS uses the default). Names, camera choices and camera count lock during recording.
+Setting provides independent horizontal mirror controls for Camera A through D.
+Capture/recording use the latest available frames and are not hardware synchronized.
+
 ```powershell
 python -m pip install PyQt5 numpy opencv-python openpyxl matplotlib scipy
 python main.py
 ```
 
 也可以使用 `python -m thermal_toolkit`。`main.py` 是啟動與相容入口，實作已移至 `thermal_toolkit/`；執行或交付原始碼時需保留整個套件資料夾。
+
+## Serial Terminal（Virtual COM）
+
+選擇 **Communication → Serial Terminal**，連接 USB CDC COM。NT533 新版韌體會自動完成 `HELLO`、讀取 `LIST` 與 `STATUS`。一般 COM／舊 echo 韌體仍可用右側 Console；沒有協定握手時，裝置設定與 RAW 擷取保持停用。
+
+- **Connection** 位於左側功能區頂端。用 **Refresh** 更新 COM 清單，選擇埠後按 **Connect**。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
+- **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Apply** 或 **Read All**。**Display → Gamma** 是即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
+- 更新後的 NT533 在 **Device Settings** 提供 **Spatial Denoise**、**Legacy Temporal** 和 **Motion Protection** 三個群組，各自有開關。按 **Apply** 會儲存至裝置 CFG，下一幀生效。至少啟用一個濾波器即可使用 **Post Denoise RAW**。
+- **RAW Capture to PC** 提供 **Snapshot** 和 **Recording**。Snapshot 可選所有可用階段或單一 Original／Corrected／Post Denoise／AGC。Recording 選好階段與目標張數後按 **Start Recording**。**Stop** 會等待當前傳輸的一張完成。
+- **Calibration** 提供 BPR、NUC、手動 FFC 和 FFC Shading。執行 **FFC Shading** 前先對準均勻黑體。
+- **File Transfer** 提供 CFG、DPC、NUC K/B 和 FFC Shading 的上傳與下載。
+
+RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/<timestamp>/`，包含 RAW、`manifest.json` 與每檔 metadata 的 `frames.jsonl`。底部的 **Open Last Result Folder** 會開啟最近成功收到 RAW 的資料夾；只連線或讀設定不會建立結果資料夾。
+
+開啟 **Calibration → Calibrate NUC**，在子視窗的 **NUC Parameters** 設定 **Average Frames per Point**（1～64，預設 4）。按 **Start Calibration** 時，Toolkit 保存畫面上的張數，低溫和高溫都用這個值。533 會確認 Liveview 與有效的 BPR 表。缺表時先做 **Calibrate BPR**，或用 **File Transfer** 還原有效 DPC 表。待黑體穩定後依序按 **Capture Low** 與 **Capture High**。533 逐張回傳原始 RAW，Toolkit 收齊張數後在記憶體中對每個溫點分別平均，再計算 Q7 K 與有號加法 B 並成對傳回 533。裝置確認已保存、載入並開啟 NUC 後，視窗顯示完成。
+
+開啟 **Calibration → Calibrate BPR**，在子視窗的 **BPR Parameters** 調整 DC σ、Responsivity 偏差百分比、NETD σ 與 DC 鄰域。按 **Start Calibration** 時，Toolkit 驗證、保存並使用這組設定。Serial Terminal 與離線 **Setting → Bad pixel calibration** 各使用一組參數。舊設定檔首次載入時，以既有離線設定初始化 Terminal 的參數。
+
+連上支援 BPR 擷取的 533 韌體後，可在 **Calibration** 按 **Calibrate BPR**。先按 **Start Calibration** 確認，再於黑體穩定後依序擷取 Low（25 °C）及 High（50 °C），各保存 12 張 Original RAW 至輸出目錄。Toolkit 用 Low 第一張、High 第一張及 Low 全部 12 張執行 DC Level、Responsivity 和 NETD，保存校正報告，再自動上傳 `dpc_table.bin`。支援即時載入的韌體會在存檔後重新載入 DPC。
+
+在 BPR 或 NUC 子視窗按 **Cancel** 或 **Close** 關閉時，Toolkit 也會保存已修改的有效參數。下次開啟會帶入這些值。
+
+手動按 **Read All** 或在 Console 送出 `LIST` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。
+
+接收由 `QSerialPort.readyRead` 事件驅動，binary frame 依長度與 CRC 分離，RAW 不送進文字解碼器。磁碟工作在固定大小背景佇列執行。每張完成 sequence／長度／CRC 檢查、flush/fsync、RAW rename 與 metadata 保存後，才回 ACK OK。未完成檔用 `.raw.part`，失敗清理並回 ERROR；不覆蓋既有檔案。20 秒沒有 RAW／完成事件會中斷連線，須重連 COM。控制用 timer 僅處理逾時及擷取期間的 STATUS 更新，沒有接收 polling。
+
+計數是 PC 已完成且裝置收到 ACK 的張數；忙碌時會跳幀，無固定錄影 FPS 保證。保留完整 little-endian UINT16 container，傳輸不會額外 shift 或裁成 12-bit。Corrected 是降噪前資料，Post Denoise 是降噪後、AGC 前；DNS／AGC 階段需對應演算法啟用。
+
+以 **Enter** 或 **Send** 傳送時固定以 CRLF（`\r\n`）結束一行。`HELLO` 可做 legacy echo 測試。輸入 `LIST`、`GET key`、`SET key value`、`STATUS`、`SNAPSHOT ...`、`RECORD ...`、`NUC ...`、`FFC ...`、`SHUTTER ...`、`GAMMA ...`、`LIVEVIEW ...` 或 `HELP` 時，Toolkit 也會自動加上協定 request ID。TX 表示已排入傳送，完成狀態可從回覆、EVENT 或 SAVED 確認。動作逾時後先查 STATUS 再決定是否重試。
+
+**File Transfer** 的 **Application CFG** 和 **ISP CFG** 上傳上限為 2 MiB，收到 **Saved** 後可用 **Restart Liveview** 套用。**DPC (dpc_table.bin)** 使用 16,384 bytes 的 Novatek SIE 表，保存至 `/mnt/userdata/thermal_op/dpc_table.bin`。保存 CFG 或 DPC 時會保留舊檔為 `.bak`。
+
+選 **NUC K/B (K.bin + B.bin)** 時，分別選擇 NT533 的 Q7 K 表與 B offset 表。每份 614,400 bytes。兩份檔案一起傳送並在 SoC 成對保存。使用支援即時載入的韌體時，DPC 和 NUC 表存檔後會載入正在運行的 Liveview，並保留各自的校正開關狀態。**Loaded into Liveview** 表示裝置已回報載入成功。舊版韌體和載入失敗時，Toolkit 會顯示相應的重新載入方式。
+
+在 Windows 開啟 **Maintenance → Firmware Update**。首次使用預設載入 Toolkit 目錄下的 `dfu_nt98533/dfu_image`。用 **Browse** 選定資料夾後，Toolkit 會保存路徑，重開程式後仍會載入該位置並驗證套件。Toolkit 讀取上一層的 `dfu.cfg` 和 `dfu-util-static.exe`，顯示版本及選取的分割區。按 **Update Firmware** 後，533 經 Virtual COM 接收重啟指令，切換成 USB DFU。Toolkit 確認 COM 消失及 DFU 出現後，用同一條 USB 線逐項寫入。完成後，533 重啟並可重新連線 Virtual COM。
+
+此功能需要板上的 SPI NOR U-Boot 支援 `dfu_update_flag` 與 `update_done`，且 Linux 已安裝 SDK 的 `fw_setenv` 與 `fw_env.config`。現有 `dfu.cfg` 的 `uenv=0` 支援自動重啟。更新 uenv 請使用現有 DFU 工具的操作流程。
+
+在 **File Transfer** 選 **FFC Shading (ffc_shading.bin)**，可用 **Receive File** 備份，或用 **Send File** 還原。檔案共 614,432 bytes，包含校正檔頭及校驗值。533 會在驗證後保存，並依現有 FFC Shading、NUC 及 TDC 設定套用。
+
+**Receive File** 可下載 CFG、DPC、NUC K/B 或 FFC Shading。Toolkit 驗證後保存到輸出根目錄的 `virtual_com/download_<timestamp>_…`，可用 **Open Last Result Folder** 開啟。
+
+主機驗證：
+
+```text
+python -m unittest discover -s tests -p test_serial_terminal.py -v
+python -m unittest discover -s tests -p test_virtual_com.py -v
+```
+
+測試使用 fake COM／暫存資料夾，涵蓋設定、自動握手、分段封包、CRC、磁碟錯誤、ACK、結果資料夾及關閉釋放；實體 USB CDC、吞吐量與板端長時間錄影仍需實機驗證。
 
 ## 程式結構
 
@@ -62,22 +125,69 @@ Image Algorithm Compare 的 Histogram-weighted mapping 提供 `Weighted Mapping 
 Save 的 `histogram_weighted_intervals.csv` 在分區模式包含從 0 起算的 `tile_y`、`tile_x`；
 比率代表各格插值前的映射，`pipeline.json` 同時記錄 Grid、插值方式及各格計算資訊。
 
-`Gain Limit (Gray / DN)` 可輸入 0.0～4.0，精度／步進為 0.1，0.0（預設）表示 Off。
-在原本 Weighted Mapping 完成後，限制 LUT 每增加 1 DN 的灰階增量。以原始像素分布的中位 DN 原本輸出亮度為基準
-（偶數像素取排序後較低的中位值），限制後不再拉滿 0～255；空影像／單一 DN 沿用原本的零輸出。
+`Histogram Bins` 可切換 `Native (1 bin per DN)`（預設）與 `1024 bins`。
+RAW14 使用 1024 格時，每 16 個 DN 共用一格做 Clip、Redistribution 與 Bright Weight 統計。
+曲線插值回原始 DN 後再轉為 8-bit，Gain Limit 仍以 Gray／原始 DN 計算。
+若不同 DN 全落在同一格，使用該影像 Min/Max 的線性曲線。輸入本身少於或等於 1024 階時，沿用原有格數。
+Save 的 `pipeline.json` 記錄選項與實際格數，1024-bin CSV 的權重投影到各原始 DN 區間。
+
+`Gain Limit (Gray / DN)` 可輸入 0.0～4.0，精度／步進為 0.1，預設 2.0，0.0 表示 Off。
+Weighted Mapping 的順序為 Clip／Redistribution → Bright Weight → 建立 LUT／Automatic Clip 混合 → Gain Limit。
+Bright Threshold Percentile 由 Clip／Redistribution 完成後的直方圖重新計算對應 DN（Grid > 1 時各 tile 分別計算）。Bright Weight 再調整亮部區間權重，正規化建立 LUT。Gain Limit 最後限制 LUT 每增加 1 DN 的灰階增量，並以限幅前、原始像素分布的較低中位 DN 亮度為基準。
+限幅後不再拉滿 0～255。Gain Limit 關閉時保留未限幅的 LUT；空影像／手動模式的單一 DN 沿用零輸出。
 Grid 大於 1 時，每格獨立限制再插值；此限制不保證跨格像素亮度差，也不限制後續 Enhancement。
-變更立即更新預覽，Reset 恢復 Off；Save 的 `pipeline.json` 記錄 `histogram_weighted_gain_limit`，
-CSV 保留原有權重比例，新增 `before_gain_output_span`、`final_output_span` 與區間起訖灰階，供限制前後比較。
+變更立即更新預覽，Reset 恢復 2.0；Save 的 `pipeline.json` 記錄 `histogram_weighted_gain_limit`，
+CSV 的 `before_gain_output_span` 表示 Bright Weight 與 Automatic Clip 混合後、限幅前的增量，`final_output_span` 表示限幅後的最終增量。
+`before_bright_weight`／`adjusted_weight` 表示亮部加權前／後的直方圖區間權重；比例欄位為各自正規化的比較值，實際輸出以 LUT 欄位為準。
 第一輪黑體實驗可用 Grid 1，關閉後續 Enhancement，再比較 Off／1／2／4。
 小數增量先以十分之一灰階累加，最後四捨五入為 8-bit 整數輸出；因此 0.5 的限制在取整數後
-仍可能出現 1 Gray 的跳動。原本 Off／1／2／4 的影像結果不變。
-CSV 的 `limited_output_span_before_rounding` 是取整數前的增量，`final_output_span` 則是實際整數 LUT 差。
+仍可能出現 1 Gray 的跳動。
+CSV 的 `limited_output_span_before_rounding` 是 Bright Weight 後、取整數前的限幅增量，`final_output_span` 則是最終整數 LUT 差。
 
-Image Algorithm Compare 的 8-bit Enhancement 也可加入 `Histogram-weighted mapping`，
-使用前一步的 0～255 影像，沿用 Grid、Unique-Level Clip、Redistribution、Bright Weight 與 Gain Limit。
-預設 Grid 1、Clip 2、Redistribution 開啟、Bright Weight 1（Off）、P80、Gain Limit Off；
-此階段的 Gain Limit 單位是每 1 階 8-bit 輸入灰階，不是原始 RAW DN。
-共用 Pipeline 編輯器的 UVC 同步提供此選項；各步參數、執行說明與結果影像由原有 Save 流程保存。
+Image Algorithm Compare uses Histogram-weighted mapping as the initial Tone Mapping.
+Add `Background + Large Scale (SoC Reference)` in the 8-bit Enhancement Pipeline
+for background brightness and optional large-scale detail adjustment. This stage
+uses only the preceding 8-bit output and does not repeat Weighted Mapping.
+Gamma remains a separate optional enhancement step.
+
+- 預設 Background Low / High Percentile 為 P10／P90，Target Median Gray 為 128。
+- Background Output Span 預設 120，Maximum Gain 預設 1 Gray／輸入 DN。
+- `G = min(Maximum Gain, Output Span / max(P_high - P_low, 1))`。
+- 基本映射使用 `Target Median Gray + (input - P50) * G`，加上大尺度對比後才捨入並限制到 0～255。
+- Low 必須小於 50、High 必須大於 50；均勻影像映射到目標灰階。
+- 百分位只估計增益，不直接切除尾端。增益上限及 0／255 飽和可能縮小實際背景跨度。
+- 沒有物件辨識或時間平滑；小面積熱源影響通常較小，大面積熱源仍會改變統計。
+- 背景統計使用前一步的 8-bit 輸出；若前一步為 Weighted Mapping，就使用其輸出灰階計算背景增益。
+- Gamma 僅在 8-bit Enhancement 中提供，是否加入由使用者決定；其步驟預設值維持 1.5。
+- Reset 恢復共用預設；預覽不寫檔，Save 保存映射 PNG、參數、計算結果與執行說明。
+
+大尺度參考圖固定縮小 8 倍，以小圖 13-tap Gaussian
+估計大尺度結構，再用雙線性插值加回原始像素映射；Large Scale Gain 預設 0（關閉額外增強），可調 0～8。
+此版本使用 Q8／Q12 整數規則，提供 Image／UVC Enhancement Pipeline，支援 Reset 與 Save。
+無降噪或時間平滑；目前為 SoC 移植參考，尚未驗證板端 FPS 或逐像素一致性。
+詳細計算順序與捨入規則見 [SoC Reference 說明](docs/background_soc_reference.md)。
+Background Mode also offers `Adaptive Tail + Protected Background`. Select it
+as the first enabled enhancement to use native DN instead of the Tone Mapping
+result; the preset sets Target 70, highlight/shadow protection on, Large Scale 0.
+The existing Tone Mapping preview remains a reference and is marked bypassed in
+exports. RAW16 UVC uses native DN; 8-bit streams cannot recover clipped detail.
+Classic remains the default for old settings and Reset. See the
+[adaptive mode details](docs/background_soc_reference.md#adaptive-tail--protected-background).
+
+Tone Mapping and Background are saved as separate stages in `pipeline.json`.
+The interval CSV describes Tone Mapping; the Background stage has its own
+`step_XX_background_soc.png` and execution record. Image Enhancement starts empty.
+Legacy `weighted_background` pipeline steps load as `background_soc`, preserving
+only Background/Large Scale parameters; the removed Weighted parameters are discarded.
+
+UVC 保留既有 Pipeline，可加入獨立的 Background + Large Scale 步驟，使用前一步的 8-bit 輸出。
+`Histogram-weighted mapping` 與獨立的 `Background + Large Scale` 均保留；後者可選 Classic 或 Adaptive Tail 模式。
+Weighted Mapping 共用預設：
+Grid 1、Clip 2、Redistribution 開啟、Bright Weight 1.0（Off）、P70、Gain Limit 2.0。
+Bright Weight 可直接輸入大於或等於 1 的有限數值，沒有固定上限（受浮點數可表示範圍限制）；Tone Mapping 與 Enhancement 使用相同規則。
+Automatic Clip 同樣由 Setting > Weighted mapping 控制；已儲存的明確參數值載入後保留。
+Weighted Gain Limit 的單位隨該組件輸入而定：Image 整合模式為 Gray／RAW DN；UVC 後續步驟為 Gray／前一步灰階。
+UVC 各步參數、執行說明與結果影像由原有 Save 流程保存。
 
 ```text
 main.py                      程式啟動入口與 API 匯出
@@ -137,7 +247,7 @@ Automatic Clip is enabled by default in the application and overrides the manual
 Clip field, without changing its saved value. Disable it to restore manual clipping.
 Redistribution, Bright Weight and the existing final-LUT Gain Limit remain separate controls.
 Grid > 1 measures each padded tile independently. Thresholds are in input DN units;
-8-bit Enhancement uses its preceding 0..255 image, so adjust thresholds accordingly.
+Later UVC pipeline steps use their preceding 0..255 image, so adjust thresholds accordingly.
 Apply updates Image previews and the running UVC pipeline, and saves the settings in
 `docs/toolkit_settings.json` under `weighted_mapping`. THL must be smaller than THH.
 Reset to Default restores the four thresholds; Apply commits the reset.
@@ -145,13 +255,17 @@ Explicit Save includes `weighted_mapping_settings` in Image/UVC `pipeline.json`;
 interval CSV calculations use the same active automatic Clip settings.
 
 
-Weighted mapping redistribution now covers the full input DN range, including
-originally empty levels, while preserving the per-bin cap. The redistributed LUT
-uses every interval from 0 through input_max; without redistribution it keeps the
-populated-range mapping. With 640x512 RAW14, Automatic Clip = 20 px/bin, Bright
-Weight = 1 and final LUT Gain Limit Off, redistribution fills all 16384 bins with
-20 counts and produces `round(DN * 255 / 16383)`. Automatic redistribution also
-handles constant frames through this full-range mapping.
+Weighted mapping redistribution fills only originally populated bins below the cap;
+excess that cannot fit is discarded. In automatic mode the selected ACI ratio also
+blends the fixed-domain linear LUT and the weighted LUT before final Gain Limit:
+`LUT = round((1 - ratio) * DN * 255 / input_max + ratio * weighted_LUT)`.
+Ratio 0 uses fixed linear mapping (RAW14: `round(DN * 255 / 16383)`), including
+constant frames; ratio 1 retains full Weighted mapping. Intermediate ratios blend
+both LUTs per tile. For later UVC steps on 0..255 input, ratio 0 is identity mapping.
+Bright Weight modifies the weighted component only. Disabling automatic Clip
+preserves manual Weighted mapping behavior. Saved LUT columns and pipeline
+mapping details include the blended output; interval weight ratios describe
+the weighted component before blending.
 
 `weighted_mapping.ratio_mode` persists the Ratio Combination as `min`, `mean`, or `max`.
 Older settings without this key use MIN. Apply refreshes the calculated explanation
@@ -166,3 +280,180 @@ Ratio Combination applies only to two-parameter mode. Switching modes retains bo
 sets of thresholds; Apply persists `parameter_mode` (`dual`/`single`) and
 `relative_range_thl`/`relative_range_thh` with the shared Image/UVC settings.
 Older settings without these fields continue to use two parameters.
+
+Image Algorithm Compare 的 Tone Mapping 前提供 `Right Shift`，預設 `0 (Off)` 表示不右移，大於 0 時依指定的位數右移，不需勾選開關。
+右移位數可依輸入位深調整。右移只改變像素值，Bit Depth 與 Tone Mapping 輸入範圍維持設定值；例如 RAW16 `>> 2` 後仍以 16-bit 的 0..65535 進行 Tone Mapping。
+預覽、Save 與 mapping 區間 CSV 共用右移後資料；原始 RAW、原圖統計與參考影像保留原資料。
+`pipeline.json` 的 `raw_shift` 記錄開關、設定／實際右移位數與輸入／輸出範圍。
+
+## Adaptive Double Plateau (ADPHE 2012)
+
+Image Algorithm Compare > Tone Mapping now uses Liang et al.,
+*A new adaptive contrast enhancement algorithm for infrared images based on
+ double plateaus histogram equalization* (2012), DOI: 10.1016/j.infrared.2012.03.004.
+This replaces the previous engineering Double Plateau variant; the internal
+`weighted_plateau` method key is retained. It is not the 2018 NCVH feedback method.
+
+Remove zero-count bins for peak search; use complete odd-length windows and retain
+centres greater than or equal to every neighbour (Eq. 4). The default window is 5,
+as in the paper's experiments. Set Upper to the mean local peak count (Eq. 7),
+and Lower to min(N, Upper * L) / M (Eq. 14), where N is pixel count, L is the
+number of populated levels, and M = configured input maximum + 1. Clamp nonzero
+histogram bins between Lower and Upper (Eq. 1); zero bins remain zero. Thresholds
+retain their fractional values. Discard clipped excess; apply the inclusive CDF
+(Eqs. 15-16) without subtracting CDF-min or stretching the observed endpoints.
+
+The paper reconstructs the native gray-level domain. The toolkit first computes
+floor(M * CDF), clips the endpoint to M-1, then computes floor(256 * native / M)
+for its 8-bit pipeline. RAW Right Shift does not change M or configured bit depth.
+For power-of-two domains of 8 bits or more, the display conversion is a right
+shift of the reconstructed native result. A constant image therefore maps to white,
+instead of the old engineering variant's gray 128.
+
+The paper does not specify a result for a histogram shorter than the window or
+with no complete-window local maximum. These cases use the global histogram peak;
+calculation details, CSV and pipeline.json explicitly record `peak_fallback`.
+Manual Upper/Lower multipliers, redistribution, interval weights, Bright Weight
+and Gain Limit have been removed from this method. Loading old parameter snapshots
+ignores their removed keys and uses the new ADPHE defaults.
+
+Save retains `weighted_plateau_intervals.csv` for the export path, but its schema
+is now one row per native DN: original/modified histogram, cumulative count, CDF,
+native output, 8-bit output, thresholds, M, peak window, peak count and fallback.
+Preview does not write reports. Other Tone Mapping methods are unchanged.
+
+## Weighted Mapping: optional Scene Min/Max Linear Mixing
+
+Tone Mapping > Histogram-weighted mapping now includes `Blend Linear (Scene Min/Max)`
+and `Linear Percent` (0..100%, initial value 30%). The switch defaults to Off;
+older parameter snapshots inherit Off and retain their previous pixel output.
+The shared Image/UVC Weighted enhancement controls carry the same options; there,
+the range is measured on that step's preceding 8-bit input.
+
+When enabled, form a full-image linear LUT:
+`L(dn) = clip((dn - input_min) * 255 / (input_max_observed - input_min), 0, 255)`.
+Mix it with the weighted LUT after histogram clipping/redistribution and Bright Weight:
+`mixed = round((LinearPercent/100) * L + (1 - LinearPercent/100) * weighted_LUT)`.
+Linear Percent 0 uses the weighted LUT and 100 uses scene-Min/Max linear, before
+Gain Limit. Gain Limit remains the final LUT operation and can reduce the final
+output range. A constant scene has no Min/Max span; its linear component uses 128.
+RAW Right Shift runs first; Min/Max is measured on the shifted input, while the
+configured input bit depth/range remains unchanged. No tail rejection is added.
+
+With Grid > 1, all tile LUTs share the full-image Min/Max. Histogram processing,
+Gain Limit and median anchoring remain per tile, followed by bilinear interpolation.
+When Automatic Clip is enabled, it continues to calculate the histogram clip count;
+explicit Scene Min/Max Linear Percent replaces its automatic fixed-domain mapping
+blend. Turning the switch Off restores that previous automatic mapping behavior.
+
+This adds a mixing option inspired by the Boson Linear Percent discussion; it does
+not reproduce the entire Boson AGC pipeline. Min/Max mapping can still amplify
+noise on a narrow input range; the switch is not a denoiser.
+
+Preview, Reset, pipeline.json, calculation details and the interval CSV use the
+same parameters (`histogram_weighted_linear_blend`, `histogram_weighted_linear_percent`).
+
+### Weighted Mapping：Balanced Background（平衡背景）
+
+Image Algorithm Compare 的 RAW Tone Mapping，以及 Image／UVC Pipeline 的
+Histogram-weighted mapping，新增 `Balanced Background（平衡背景）` 開關。
+`histogram_weighted_balanced_background` 預設 `false`，舊設定缺少此欄位時維持關閉，
+Reset 也恢復關閉；啟用值隨 Pipeline 參數及 Save 的 `pipeline.json` 儲存。
+
+開啟後使用全圖背景／高溫分段 LUT（`balanced_background_v2`）：先找低溫分布群，
+以該群中位數估計背景中心，避免人體占大部分畫面時全圖中位數移到人體。
+分群兩側各至少 0.3% 像素且各至少 2 點，均值差至少 70 輸入 DN；
+優先選擇中間至少 12 個空 DN bin 的低溫群，沒有明顯空隙則使用 Otsu 分割，
+並要求群間差異解釋至少 85% 的全圖變異。沒有可信分群時回退全圖中位數。
+低溫群是 DN 分布，並不保證是語意上的背景；少量異常值不作獨立群。
+
+背景中心目標由 112 Gray 隨熱尾啟用程度最多下降到 92 Gray，上側斜率 1.2 Gray/輸入 DN。
+中心以下使用平滑暗部曲線 `16 + (target-16)*exp(gain*(DN-center)/(target-16))`，
+在中心銜接相同斜率，向暗端壓縮至 16 Gray，不再整段裁成 0；空輸入仍保持空輸出。
+熱尾偵測採背景群中心 +40 DN、面積至少 0.3%、P99.95 超過偵測門檻至少 30 DN；
+熱尾面積達 1.5% 時完全啟用。高溫 LUT 起點為背景群中心 +20 DN，
+Clip／Redistribution／Bright Weight 在高溫直方圖內獨立計算，再分配剩餘灰階至 245。
+Gain Limit 限制合成 LUT 斜率，固定背景／高溫起點，不再做全圖亮度補償或限制後拉滿。
+Gain Limit 比 1.2 小時也降低背景斜率；0 表示關閉斜率限制。
+
+此模式暫停 Grid 與 Linear Mixing，保留選值，關閉後恢復。計算明細和間隔 CSV
+記錄實際全圖模式、分群方法／比例／切點、全圖與背景中心、暗部下限、背景目標、高溫起點與高溫段權重，預覽與 Save 共用相同 LUT。
+不會自動加入 DDE，也不含時間平滑。Tone Mapping 的 DN 門檻用目前 RAW 輸入值；
+Enhancement 用前一階段 8-bit 灰階值。它不是人手識別或溫度判定，
+高溫目標占大部分畫面、其他感測器、溫漂／FFC 及連續影片仍需另驗證。
+CSV adds the switch, percentage, global Min/Max, weighted LUT endpoints and float
+linear LUT endpoints. Existing before-gain/final LUT columns describe the selected
+mixture and Gain Limit. Weight ratios continue to describe the weighted component.
+Reports are written only by Save.
+
+## Multiscale Base + Detail Tone Mapping
+
+Image Algorithm Compare > Tone Mapping 新增 `Multiscale Base + Detail`。
+預設為先前 corrected RAW 原型的 balanced 參數與 `Background Lift = Medium`，
+直接在原始 DN 分解亮度基底、兩個中尺度及細節，最後才轉成 8-bit 送入 Enhancement。
+既有初始 Tone Mapping 選項不變。此模式不使用 tile、人物遮罩、額外輪廓銳化或時間平滑。
+
+`Background Lift` 可選 Off / Mild / Medium / Strong。它調整合成前基底的暗部與中灰階，
+基底灰階 >= 200 維持原值，落在相同灰階範圍的其他物體也會變亮。
+Medium 曲線節點為 `[0,12,28,60,90,130,170,200,255]` 對應
+`[0,22,48,89,115,143,170,200,255]`。此曲線後才合成細節，並依剩餘灰階空間平滑限幅。
+
+參數包括基底亮部端點、基底直方圖 Clip 與線性比例、三個 Guided Filter 的半徑與
+Epsilon、各尺度增益／幅度限制、平坦區域增益門檻及細節 coring。
+Manual 模式的 Epsilon、Gate、Coring 使用目前輸入的實際 DN，增益單位為 Gray/DN，半徑為像素。
+Manual 預設值依提供的 RAW DN 調整；切換 Bit Depth 或 Right Shift 不會自動縮放這些參數。
+Reset Mapping Parameters 恢復 Medium 與整組原型參數。
+
+Preview 不寫檔。Save 將參數、實際映射資訊與背景曲線存入 `pipeline.json`，並輸出
+`tone_mapped_multiscale.png`、基底映射／提亮與逐層合成的五張 `tone_component_*.png`，
+以及既有的最終結果與分析報表。這是空間處理，沒有單一 RAW-DN LUT，故不輸出 interval-ratio CSV。
+目前屬桌面單張影像實作，未驗證目標 SOC 效能或連續影片穩定性，也不宣稱是對手的原始算法。
+
+### Multiscale：Auto (Scene + Noise)
+
+其他 RAW 的原始 DN 範圍可能只有幾十 DN，固定 Epsilon 會把結構一起平滑掉。
+新增 `DN Mode = Auto (Scene + Noise)`，依全圖 P1/P99 與 2×2 Haar MAD 的空間噪聲代理值，
+建立工作 DN 尺度，再沿用同一組多尺度處理。其參數以工作 DN 表示，實際原始 DN 門檻會顯示在
+Calculated 區域並保存到 `pipeline.json`。Manual 保留原型預設及先前逐像素結果；Reset 仍回到 Manual。
+
+Auto 使用 `scale = max(P99-P1, 32*noise_proxy, 1, (max-min)*835/65535)/835`，
+工作值為 `(input-min)/scale`。835 是原型參數的工作座標跨度，並非感測器位深或輸出對比目標。
+最後一項限制極端離群像素造成的工作範圍，不剪除這些像素。Auto 另為細濾波 Epsilon、
+Gate 與 Coring 設噪聲相關下限，以免低對比下任意提高噪聲增益。
+此噪聲代理值包含紋理、固定圖樣與量化的影響，不是感測器 NETD；Auto 仍可能放大顆粒與低頻不均勻，
+不是均溫校正或時間平滑，也不保證所有場景均優於 Manual。
+
+### Multiscale：SoC LUT Preview
+
+`Math Mode` 預設 `Reference`，保留原來的浮點結果。`SoC LUT Preview` 使用約12 KiB的
+Q15 tanh表與float32倒數表，近似後段三層增益限幅、平坦區增益與headroom合成。
+不改變空間分解、Auto場景統計與基底直方圖映射，亦不等於已移植到韌體。
+NumPy版本用於檢查近似畫質，不保證桌面速度更快；獨立C程式的後段量測不包含濾波成本。
+選定15張RAW、Manual/Auto共30組的像素誤差最大1個8-bit灰階，參數改動後仍需重新確認誤差。
+
+### Weighted Mapping：Brightness + Local Contrast
+
+Tone Mapping > Histogram-weighted mapping 新增 `Brightness + Local Contrast`，Image／UVC
+Enhancement Pipeline 的 Histogram-weighted mapping 也使用相同選項。預設 Off，保持既有輸出。
+
+- Off：原本Weighted Mapping。
+- Brightness Only：Weighted輸出先縮到5..211，再套Medium暗部／中灰階提亮曲線；不跑空間濾波。
+- Brightness + Local Contrast (Mild)：亮度曲線加上一次Guided Filter的輸入殘差，補償限幅±32 Gray。
+- Brightness + Local Contrast (Strong)：同上，提高增益，補償限幅±44 Gray。
+
+半徑固定24像素，S=max(輸入P99-P1,32 DN)，Epsilon=max(2 DN,0.12*S)；
+Mild增益=min(0.8,510/S)、Strong=min(1.2,765/S) Gray/input-DN，最終限制3..246。
+沒有tanh、局部能量增益、細節coring、人物辨識或時間平滑。
+Tone Mapping殘差取自當前native RAW（Right Shift之後），Enhancement則取自前一階段的8-bit輸出。
+
+此選項沿用目前Clip、Redistribution、Bright Weight、Linear Mixing、Gain Limit與Automatic Clip設定，
+不會偷偷覆寫它們。重現離線單尺度實驗請用Clip=2、Redistribution On、Bright Weight=1、
+Linear Mixing Off、Gain Limit=0 (Off)，並關閉Setting中的Automatic Clip，再選Mild或Strong。
+它使用全局LUT，Grid的選擇值保留但暫時旁路；不能與Balanced Background同時啟用。
+Reset恢復Off，切換模式不會改掉其他Weighted參數。
+
+Preview不寫檔。Save保存選項、有效Epsilon／增益等計算值及
+`weighted_global`、`brightness_curve`、`final`三張component圖。
+interval CSV的原有LUT欄位仍代表亮度／局部補償之前的Weighted LUT；新增scope與brightness欄位，
+並明示`spatial_correction_included=False`。Gain Limit只限制前段Weighted LUT，不保證限制局部補償後的斜率。
+此為Toolkit單張／預覽實作，未整合到SoC韌體或驗證硬體效能。

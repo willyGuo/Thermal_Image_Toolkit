@@ -1,8 +1,9 @@
 """ui / pipeline_editor."""
 
 from thermal_toolkit.algorithms.fieldscale import FIELDSCALE_RAW14_MAX
+from thermal_toolkit.algorithms.balanced_background import BALANCED_BACKGROUND_TOOLTIP
 from thermal_toolkit.algorithms.parameters import (
-    AlgorithmStage,
+    AlgorithmStage, DEFAULT_TONE_MAPPING_PARAMETERS,
     IMAGE_ALGORITHM_DESCRIPTIONS,
     PIPELINE_ALGORITHM_OPTIONS,
     algorithm_display_name,
@@ -25,8 +26,10 @@ from thermal_toolkit.core.qt import (
     Qt,
     pyqtSignal,
 )
+from thermal_toolkit.ui.soc_large_scale_controls import SOC_CONTROL_SPECS, create_soc_controls
+from thermal_toolkit.ui.weighted_single_scale_controls import create_weighted_simple_control
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox, QualityScoreCheckBox
-from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
+from thermal_toolkit.ui.widgets.inputs import BrightWeightSpinBox, FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 
 
 class AlgorithmPipelineEditor(QWidget):
@@ -171,30 +174,53 @@ class AlgorithmPipelineEditor(QWidget):
         self.stage_histogram_weighted_clip.setToolTip(
             "0 disables clipping. Threshold = Clip Limit x tile pixels / populated 8-bit levels."
         )
-        self.stage_histogram_weighted_redistribute = QualityScoreCheckBox("Redistribute")
+        self.stage_histogram_weighted_redistribute = QualityScoreCheckBox("Redistribute Within Populated Bins")
         self.stage_histogram_weighted_redistribute.setMinimumWidth(0)
         self.stage_histogram_weighted_redistribute.setToolTip(
-            "Redistribute across all input levels, including empty levels, below the cap; discard excess that cannot fit."
+            "Redistribute into the originally populated levels below the cap; discard excess that cannot fit."
         )
         self.stage_histogram_weighted_bright_percentile = FocusWheelDoubleSpinBox()
         self.stage_histogram_weighted_bright_percentile.setRange(0.0, 100.0)
         self.stage_histogram_weighted_bright_percentile.setDecimals(1)
         self.stage_histogram_weighted_bright_percentile.setSingleStep(1.0)
-        self.stage_histogram_weighted_bright_percentile.setToolTip("Percentile of this step's input, before clipping; calculated per tile.")
-        self.stage_histogram_weighted_bright_weight = FocusWheelComboBox()
-        for weight in (1.0, 1.05, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0):
-            self.stage_histogram_weighted_bright_weight.addItem("1 (Off)" if weight == 1 else f"{weight:g}", weight)
+        self.stage_histogram_weighted_bright_percentile.setToolTip("Percentile of the histogram after Clip/Redistribution, before Bright Weight; calculated per tile.")
+        self.stage_histogram_weighted_bright_weight = BrightWeightSpinBox()
+        self.stage_histogram_weighted_bright_weight.setToolTip(
+            "Multiply interval weights at or above the selected input percentile, "
+            "then normalize to 0..255 before Gain Limit. Enter any finite value >= 1; no fixed upper limit. 1 preserves the original mapping."
+        )
         self.stage_histogram_weighted_gain_limit = FocusWheelDoubleSpinBox()
         self.stage_histogram_weighted_gain_limit.setRange(0.0, 4.0)
         self.stage_histogram_weighted_gain_limit.setDecimals(1)
         self.stage_histogram_weighted_gain_limit.setSingleStep(0.1)
         self.stage_histogram_weighted_gain_limit.setSpecialValueText("0.0 (Off)")
         self.stage_histogram_weighted_gain_limit.setToolTip(
-            "Maximum LUT increase per 8-bit input level (not original RAW DN). "
-            "Keep lower-median brightness without rescaling; applied per tile before interpolation."
+            "Maximum LUT increase per 8-bit input level after Bright Weight. "
+            "Keep lower-median brightness without rescaling; applied per tile before interpolation. "
             " Enter 0.0..4.0 in steps of 0.1. Fractions accumulate before rounding; "
             "8-bit output steps may exceed the fractional limit due to rounding."
         )
+        self.stage_histogram_weighted_balanced_background = QualityScoreCheckBox("Balanced Background（平衡背景）")
+        self.stage_histogram_weighted_balanced_background.setMinimumWidth(0)
+        self.stage_histogram_weighted_balanced_background.setToolTip(BALANCED_BACKGROUND_TOOLTIP)
+        self.stage_histogram_weighted_linear_blend = QualityScoreCheckBox("Blend Linear (Scene Min/Max)")
+        self.stage_histogram_weighted_linear_blend.setMinimumWidth(0)
+        self.stage_histogram_weighted_linear_blend.setToolTip(
+            "Blend the weighted LUT with a linear LUT from the full image's Min/Max. "
+            "Replaces Automatic Clip's mapping blend; Automatic Clip still controls Clip. "
+            "Gain Limit is applied after mixing. A constant scene's linear result is 128."
+        )
+        self.stage_histogram_weighted_linear_percent = FocusWheelDoubleSpinBox()
+        self.stage_histogram_weighted_linear_percent.setRange(0.0, 100.0)
+        self.stage_histogram_weighted_linear_percent.setDecimals(1)
+        self.stage_histogram_weighted_linear_percent.setSingleStep(1.0)
+        self.stage_histogram_weighted_linear_percent.setSuffix(" %")
+        self.stage_histogram_weighted_linear_percent.setToolTip(
+            "0% = weighted LUT; 100% = scene-Min/Max linear LUT, before Gain Limit. "
+            "Final LUT = round(p * linear + (1-p) * weighted); p = Linear Percent / 100."
+        )
+        self.background_widgets = create_soc_controls(self, "stage")
+        self.stage_histogram_weighted_simple_mode = create_weighted_simple_control()
         self.histogram_weighted_widgets = {
             key: getattr(self, f"stage_{key}")
             for key in default_algorithm_parameters("histogram_weighted")
@@ -316,17 +342,23 @@ class AlgorithmPipelineEditor(QWidget):
             "Temporal Smoothing",
             self.stage_fieldscale_temporal_smoothing,
         )
+        for label, key, *_ in SOC_CONTROL_SPECS:
+            self._add_parameter_row(label, self.background_widgets[key])
         self._add_parameter_row("Low Percentile", self.stage_low_percentile)
         self._add_parameter_row("High Percentile", self.stage_high_percentile)
         self._add_parameter_row("Gain Limit (Gray / DN)", self.stage_percentile_gain_limit)
         self._add_parameter_row("CLAHE Clip Limit", self.stage_clahe_clip)
         self._add_parameter_row("CLAHE Grid Size", self.stage_clahe_grid)
         for label, key in (
+            ("Brightness + Local Contrast", "histogram_weighted_simple_mode"),
             ("Weighted Mapping Grid Size", "histogram_weighted_grid"),
+            ("Background Balance", "histogram_weighted_balanced_background"),
             ("Clip Limit (Unique Levels)", "histogram_weighted_clip"),
             ("Clip Redistribution", "histogram_weighted_redistribute"),
             ("Bright Threshold Percentile", "histogram_weighted_bright_percentile"),
             ("Bright Weight", "histogram_weighted_bright_weight"),
+            ("Linear Mixing", "histogram_weighted_linear_blend"),
+            ("Linear Percent", "histogram_weighted_linear_percent"),
             ("Gain Limit (Gray / DN)", "histogram_weighted_gain_limit"),
         ):
             self._add_parameter_row(label, self.histogram_weighted_widgets[key])
@@ -394,6 +426,13 @@ class AlgorithmPipelineEditor(QWidget):
         )
         self.set_stages([])
 
+        for key, widget in self.background_widgets.items():
+            if key == "background_mode":
+                widget.currentIndexChanged.connect(self.selected_background_mode_changed)
+            elif isinstance(widget, QCheckBox):
+                widget.toggled.connect(self.selected_parameter_changed)
+            else:
+                widget.valueChanged.connect(self.selected_parameter_changed)
         for widget in self.histogram_weighted_widgets.values():
             if isinstance(widget, QCheckBox):
                 widget.toggled.connect(self.selected_parameter_changed)
@@ -447,11 +486,20 @@ class AlgorithmPipelineEditor(QWidget):
 
     def parameter_summary(self, stage):
         params = stage.parameters
+        if stage.algorithm_key == "background_soc":
+            return (f"{params.get('background_mode', 'classic')}; target={params['background_target_gray']:g}; "
+                    f"background gain={params['background_max_gain']:g}; "
+                    f"Large Scale Gain={params['large_scale_gain']:g}")
         if stage.algorithm_key == "histogram_weighted":
             gain = params["histogram_weighted_gain_limit"]
+            if params.get('histogram_weighted_balanced_background'):
+                return (f"Balanced Background On; global LUT; hot clip={params['histogram_weighted_clip']:g}; "
+                        f"bright={params['histogram_weighted_bright_weight']:g}; Gain Limit={gain or 'Off'}")
             return (
                 f"grid={params['histogram_weighted_grid']}, clip={params['histogram_weighted_clip']:g}, "
-                f"bright={params['histogram_weighted_bright_weight']:g}, Gain Limit={gain or 'Off'}"
+                f"bright={params['histogram_weighted_bright_weight']:g}, "
+                f"Linear={str(params['histogram_weighted_linear_percent']) + '%' if params['histogram_weighted_linear_blend'] else 'Off'}, "
+                f"Gain Limit={gain or 'Off'}; Brightness/Local={params.get('histogram_weighted_simple_mode', 'off')}"
             )
         if stage.algorithm_key == "auto_contrast":
             return (
@@ -593,6 +641,32 @@ class AlgorithmPipelineEditor(QWidget):
         self.refresh_stage_list(row)
         self.pipeline_changed.emit()
 
+    def selected_background_mode_changed(self, _value=None):
+        if self._updating:
+            return
+        row = self.stage_list.currentRow()
+        if row < 0:
+            return
+        mode = self.stage_background_mode.currentData()
+        params = self._stages[row].parameters
+        params["background_mode"] = mode
+        if mode == "adaptive_tail":
+            params.update(background_target_gray=70.0, background_output_span=120.0,
+                          background_max_gain=1.0, large_scale_gain=0.0,
+                          background_protect_extremes=True)
+        self.refresh_stage_list(row)
+        self.pipeline_changed.emit()
+
+    def sync_weighted_balance_controls(self):
+        balanced = self.stage_histogram_weighted_balanced_background.isChecked()
+        simple = self.stage_histogram_weighted_simple_mode.currentData() != 'off'
+        self.stage_histogram_weighted_simple_mode.setEnabled(not balanced)
+        self.stage_histogram_weighted_balanced_background.setEnabled(not simple)
+        self.stage_histogram_weighted_grid.setEnabled(not balanced and not simple)
+        self.stage_histogram_weighted_linear_blend.setEnabled(not balanced)
+        self.stage_histogram_weighted_linear_percent.setEnabled(
+            not balanced and self.stage_histogram_weighted_linear_blend.isChecked())
+
     def selected_parameter_changed(self, _value=None):
         if self._updating:
             return
@@ -601,7 +675,12 @@ class AlgorithmPipelineEditor(QWidget):
             return
         self.update_percentile_limits()
         stage = self._stages[row]
-        if stage.algorithm_key == "auto_contrast":
+        if stage.algorithm_key == "background_soc":
+            for key, widget in self.background_widgets.items():
+                stage.parameters[key] = (widget.isChecked() if isinstance(widget, QCheckBox)
+                                         else widget.currentData() if isinstance(widget, QComboBox)
+                                         else widget.value())
+        elif stage.algorithm_key == "auto_contrast":
             stage.parameters["low_percentile"] = self.stage_low_percentile.value()
             stage.parameters["high_percentile"] = self.stage_high_percentile.value()
             stage.parameters["percentile_gain_limit"] = self.stage_percentile_gain_limit.value()
@@ -613,6 +692,7 @@ class AlgorithmPipelineEditor(QWidget):
                     stage.parameters[key] = widget.currentData()
                 else:
                     stage.parameters[key] = widget.value()
+            self.sync_weighted_balance_controls()
         elif stage.algorithm_key == "fieldscale":
             stage.parameters["grid_count"] = (
                 self.stage_fieldscale_grid_count.currentData()
@@ -783,6 +863,18 @@ class AlgorithmPipelineEditor(QWidget):
             index = self.stage_algorithm_combo.findData(stage.algorithm_key)
             self.stage_algorithm_combo.setCurrentIndex(max(index, 0))
             params = stage.parameters
+            for key, default in DEFAULT_TONE_MAPPING_PARAMETERS["background_soc"].items():
+                widget = self.background_widgets[key]
+                value = params.get(key, default)
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(value))
+                elif isinstance(widget, QComboBox):
+                    widget.setCurrentIndex(max(0, widget.findData(value)))
+                else:
+                    widget.setValue(value)
+                self.set_parameter_visible(widget, stage.algorithm_key == "background_soc")
+                if key == "background_protect_extremes":
+                    widget.setEnabled(params.get("background_mode") == "adaptive_tail")
             for key, default in default_algorithm_parameters("histogram_weighted").items():
                 widget = self.histogram_weighted_widgets[key]
                 value = params.get(key, default)
@@ -793,8 +885,9 @@ class AlgorithmPipelineEditor(QWidget):
                 else:
                     widget.setValue(value)
                 self.set_parameter_visible(widget, stage.algorithm_key == "histogram_weighted")
+            self.sync_weighted_balance_controls()
             self.stage_histogram_weighted_redistribute.setEnabled(automatic_clip or self.stage_histogram_weighted_clip.value() > 0)
-            self.stage_histogram_weighted_bright_percentile.setEnabled(self.stage_histogram_weighted_bright_weight.currentData() != 1.0)
+            self.stage_histogram_weighted_bright_percentile.setEnabled(self.stage_histogram_weighted_bright_weight.value() != 1.0)
             self.stage_low_percentile.setValue(params.get("low_percentile", 1.0))
             self.stage_high_percentile.setValue(params.get("high_percentile", 99.0))
             self.stage_percentile_gain_limit.setValue(params.get("percentile_gain_limit", 0.0))

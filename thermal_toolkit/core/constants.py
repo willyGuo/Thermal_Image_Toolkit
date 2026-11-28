@@ -34,6 +34,10 @@ NOVATEK_NUC_GAIN_SHIFT = 8
 NOVATEK_NUC_GAIN_ONE = 1 << NOVATEK_NUC_GAIN_SHIFT
 
 
+NUC_AVERAGE_FRAME_RANGE = (1, 64)
+DEFAULT_NUC_AVERAGE_FRAMES = 4
+
+
 DEFAULT_CAMERA_INDEX = 1
 
 
@@ -147,5 +151,6 @@ ACTIVE_UVC_TEMPORAL_WEIGHTS = dict(DEFAULT_UVC_TEMPORAL_WEIGHTS)
 DUAL_UVC_IMAGE_NAME_OPTIONS = [
     ("PEGA", "PEGA"),
     ("TianYuan", "TianYuan"),
-    ("Viewsec", "Viewsec")
+    ("RayTron", "RayTron"),
+    ("Hikvision", "Hikvision")
 ]

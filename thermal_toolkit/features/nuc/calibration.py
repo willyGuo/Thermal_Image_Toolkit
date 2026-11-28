@@ -5,6 +5,41 @@ import os
 from thermal_toolkit.core.constants import NOVATEK_NUC_GAIN_SHIFT
 
 
+def build_nt533_nuc_pair(low_raw, high_raw):
+    """Return the device upload payload (Q7 uint16 K, then additive int16 B)."""
+    frame_bytes = 640 * 480 * 2
+    if len(low_raw) != frame_bytes or len(high_raw) != frame_bytes:
+        raise ValueError("Both averaged RAW frames must be 640 × 480, 16-bit.")
+    low = np.frombuffer(low_raw, dtype="<u2").astype(np.int64)
+    high = np.frombuffer(high_raw, dtype="<u2").astype(np.int64)
+    low_sum = int(low.sum())
+    delta_sum = int(high.sum()) - low_sum
+    if delta_sum == 0:
+        raise ValueError("Low and High have the same mean. Check the blackbody temperatures and coverage.")
+    delta = high - low
+    if np.any((delta != 0) & ((delta < 0) != (delta_sum < 0))):
+        raise ValueError("Some pixels respond in the wrong direction. Check BPR and both blackbody samples.")
+
+    unity = 128
+    k = np.full(low.size, unity, dtype="<u2")
+    b = np.zeros(low.size, dtype="<i2")
+    pixels = np.flatnonzero(delta)
+    denominator = low.size * np.abs(delta[pixels])
+    # Retain the fractional whole-frame means through both rounding operations.
+    rounded_k = (abs(delta_sum) * unity + denominator // 2) // denominator
+    if np.any(rounded_k > 255):
+        raise ValueError("Calculated gain exceeds the device Q7 range. Check BPR and both blackbody samples.")
+    # Preserve identity for zero deltas and gains that quantize to zero.
+    valid = rounded_k > 0
+    pixels, rounded_k = pixels[valid], rounded_k[valid]
+    k[pixels] = rounded_k
+    numerator = low_sum * unity - low.size * rounded_k * low[pixels]
+    denominator = low.size * unity
+    rounded_b = np.sign(numerator) * ((np.abs(numerator) + denominator // 2) // denominator)
+    b[pixels] = np.clip(rounded_b, -32768, 32767)
+    return k.tobytes() + b.tobytes()
+
+
 def calculate_nuc(low, high, min_delta):
     low_f = low.astype(np.float64)
     high_f = high.astype(np.float64)

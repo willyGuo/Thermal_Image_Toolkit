@@ -26,12 +26,14 @@ class UvcRecordingThread(QThread):
         parent=None,
         left_label="Original UVC",
         right_label="Final Pipeline Output",
+        labels=None,
     ):
         super().__init__(parent)
         self.video_path = Path(video_path)
         self.fps = max(1.0, float(fps))
         self.left_label = str(left_label)
         self.right_label = str(right_label)
+        self.labels = None if labels is None else tuple(labels)
         self._condition = threading.Condition()
         self._queue = deque()
         self._stop_requested = False
@@ -70,6 +72,42 @@ class UvcRecordingThread(QThread):
                 )
             self._stop_requested = True
             self._condition.notify_all()
+
+    def submit_frames(self, frames, frame_time=None):
+        """Queue a complete set of two to four camera frames."""
+        if self.labels is None or len(frames) != len(self.labels):
+            raise ValueError('Camera frames and labels must have equal lengths.')
+        if not 2 <= len(frames) <= 4 or any(frame is None for frame in frames):
+            return False
+        timestamp = time.perf_counter() if frame_time is None else float(frame_time)
+        with self._condition:
+            if self._stop_requested:
+                return False
+            if len(self._queue) >= UVC_RECORDING_QUEUE_SIZE:
+                self._queue.popleft()
+                self._queue_dropped_frames += 1
+            self._queue.append((tuple(frame.copy() for frame in frames), None, timestamp))
+            self._submitted_frames += 1
+            self._condition.notify()
+        return True
+
+    @classmethod
+    def compose_multi_frame(cls, frames, labels):
+        """Native-size camera tiles: two columns, separate label headers."""
+        if not 2 <= len(frames) <= 4 or len(frames) != len(labels):
+            raise ValueError('Expected two to four frames with matching labels.')
+        tiles = [cls._display_bgr(frame) for frame in frames]
+        width = max(tile.shape[1] for tile in tiles)
+        height = max(tile.shape[0] for tile in tiles) + 36
+        canvas_width = 2 * width
+        canvas_height = ((len(tiles) + 1) // 2) * height
+        canvas = np.zeros((canvas_height + canvas_height % 2, canvas_width, 3), dtype=np.uint8)
+        positions = []
+        for index, (tile, label) in enumerate(zip(tiles, labels)):
+            x, y = (index % 2) * width, (index // 2) * height
+            canvas[y + 36:y + 36 + tile.shape[0], x:x + tile.shape[1]] = tile
+            positions.append((x, y, width, label))
+        return cls._draw_labels(canvas, positions)
 
     @staticmethod
     def _display_bgr(image):
@@ -123,6 +161,13 @@ class UvcRecordingThread(QThread):
 
     @staticmethod
     def _draw_comparison_labels(canvas, panel_width, left_label, right_label):
+        return UvcRecordingThread._draw_labels(canvas, (
+            (0, 0, panel_width, left_label),
+            (panel_width, 0, canvas.shape[1] - panel_width, right_label),
+        ))
+
+    @staticmethod
+    def _draw_labels(canvas, positions):
         """Draw Unicode camera names into a BGR frame using Qt's system fonts."""
         # Paint on RGB32: Qt does not support painting on every BGR format.
         rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
@@ -137,8 +182,11 @@ class UvcRecordingThread(QThread):
         font.setBold(True)
         painter.setFont(font)
         painter.setPen(QColor(255, 255, 255))
-        painter.drawText(12, 24, str(left_label))
-        painter.drawText(panel_width + 12, 24, str(right_label))
+        for x, y, width, label in positions:
+            painter.save()
+            painter.setClipRect(x, y, width, 35)
+            painter.drawText(x + 12, y + 24, str(label))
+            painter.restore()
         painter.end()
 
         image = image.convertToFormat(QImage.Format_RGB888)
@@ -179,7 +227,7 @@ class UvcRecordingThread(QThread):
                 if first_frame_time is None:
                     first_frame_time = frame_time
                 elapsed_seconds = max(0.0, frame_time - first_frame_time)
-                canvas = self._compose_frame(
+                canvas = self.compose_multi_frame(original, self.labels) if self.labels is not None else self._compose_frame(
                     original,
                     processed,
                     self.left_label,

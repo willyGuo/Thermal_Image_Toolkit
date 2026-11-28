@@ -55,11 +55,122 @@ class ThemeMixin:
             QMessageBox QPushButton:default:hover {
                 background-color: #4d90c1;
             }
+            QDialog#calibrationDialog, QDialog#firmwareUpdateDialog {
+                background-color: #20252b;
+            }
+            QDialog#calibrationDialog QLabel,
+            QDialog#calibrationDialog QPushButton,
+            QDialog#firmwareUpdateDialog QLabel,
+            QDialog#firmwareUpdateDialog QPushButton,
+            QDialog#firmwareUpdateDialog QPlainTextEdit,
+            QDialog#firmwareUpdateDialog QProgressBar {
+                color: #e7e9ed;
+                font-family: "Segoe UI";
+                font-size: 14px;
+            }
+            QDialog#firmwareUpdateDialog QPushButton:disabled {
+                background-color: #292d33;
+                color: #929aa3;
+                border-color: #424850;
+            }
+            QDialog#firmwareUpdateDialog QPlainTextEdit {
+                color: #e0ebf4;
+                background-color: #181c21;
+                border: 1px solid #495661;
+                border-radius: 6px;
+                padding: 8px 10px;
+            }
+            QDialog#firmwareUpdateDialog QProgressBar {
+                background-color: #181c21;
+                border: 1px solid #495661;
+                border-radius: 5px;
+                text-align: center;
+                min-height: 20px;
+            }
+            QDialog#firmwareUpdateDialog QProgressBar::chunk {
+                background-color: #315c78;
+                border-radius: 4px;
+            }
+            QDialog#calibrationDialog QLabel#calibrationInstruction {
+                color: #f0f3f7;
+                font-size: 16px;
+                font-weight: 600;
+            }
+            QDialog#calibrationDialog QLabel#calibrationStatus {
+                color: #e0ebf4;
+                background-color: #181c21;
+                border: 1px solid #495661;
+                border-radius: 6px;
+                padding: 8px 10px;
+            }
+            QDialog#calibrationDialog QPushButton {
+                min-width: 86px;
+                min-height: 22px;
+            }
+            QDialog#calibrationDialog QPushButton#primaryButton:enabled {
+                background-color: #315c78;
+                border-color: #70a4c6;
+            }
+            QDialog#calibrationDialog QPushButton#primaryButton:hover:enabled {
+                background-color: #386888;
+            }
+            QDialog#calibrationDialog QPushButton#primaryButton:pressed:enabled {
+                background-color: #264c66;
+            }
+            QDialog#calibrationDialog QPushButton:focus {
+                border-color: #a4cde7;
+            }
             QDialog#toolkitSettingsDialog {
                 background-color: #181a1e;
                 color: #e7e9ed;
                 font-family: "Segoe UI";
                 font-size: 13px;
+            }
+            QWidget#virtualComPage {
+                background-color: #22252a;
+            }
+            QWidget#virtualComControls {
+                background-color: #22252a;
+            }
+            QWidget#virtualComControls QWidget,
+            QWidget#virtualComConsole QWidget {
+                font-family: "Segoe UI";
+                font-size: 15px;
+            }
+            QWidget#virtualComConsole QLabel {
+                font-weight: 600;
+            }
+            QWidget#virtualComControls QPushButton,
+            QWidget#virtualComConsole QPushButton {
+                padding: 6px 8px;
+            }
+            QWidget#virtualComControls QComboBox,
+            QWidget#virtualComControls QSpinBox,
+            QWidget#virtualComControls QDoubleSpinBox,
+            QWidget#virtualComControls QLineEdit,
+            QWidget#virtualComConsole QLineEdit {
+                padding: 4px 6px;
+            }
+            QWidget#virtualComControls QComboBox::drop-down {
+                width: 20px;
+            }
+            QWidget#virtualComControls QPushButton[buttonRole="browse"]:disabled,
+            QWidget#virtualComPage QPushButton#primaryButton:disabled,
+            QWidget#virtualComConsole QPushButton#primaryButton:disabled {
+                background-color: #292d33;
+                color: #929aa3;
+                border-color: #424850;
+            }
+            QToolButton#virtualComConnectionDetails {
+                color: #c6d0da;
+                background: transparent;
+                border: 1px solid transparent;
+                padding: 2px 4px;
+            }
+            QToolButton#virtualComConnectionDetails:hover,
+            QToolButton#virtualComConnectionDetails:focus {
+                border-color: #596672;
+                border-radius: 4px;
             }
             QDialog#toolkitSettingsDialog QTabWidget::pane {
                 background-color: #22252a;
@@ -141,7 +252,9 @@ class ThemeMixin:
                 left: 10px;
                 padding: 0 5px;
             }
-            QGroupBox#pipelineParameterCard {
+            QGroupBox#pipelineParameterCard,
+            QDialog#calibrationDialog QGroupBox#calibrationParameters,
+            QWidget#virtualComControls QGroupBox[collapsibleGroup="true"] {
                 background-color: #202328;
                 border: 1px solid #424850;
                 border-radius: 7px;
@@ -150,13 +263,16 @@ class ThemeMixin:
                 color: #c9e2f2;
                 font-weight: 700;
             }
-            QGroupBox#pipelineParameterCard::title {
+            QGroupBox#pipelineParameterCard::title,
+            QDialog#calibrationDialog QGroupBox#calibrationParameters::title,
+            QWidget#virtualComControls QGroupBox[collapsibleGroup="true"]::title {
                 subcontrol-origin: margin;
                 left: 10px;
                 padding: 0 5px;
                 color: #c9e2f2;
             }
-            QGroupBox[collapsibleGroup="true"]::title {
+            QGroupBox[collapsibleGroup="true"]::title,
+            QDialog#calibrationDialog QGroupBox#calibrationParameters::title {
                 font-family: "Segoe UI";
                 font-size: 16px;
                 font-weight: 700;
@@ -310,17 +426,25 @@ class ThemeMixin:
             QPushButton#captureButton:hover {
                 background-color: #80609d;
             }
-            QPushButton#resetButton {
+            QPushButton#snapshotButton {
+                background-color: #216d72;
+                border-color: #519ba1;
+            }
+            QPushButton#snapshotButton:hover {
+                background-color: #2b7d83;
+            }
+            QPushButton#resetButton, QPushButton#warningButton {
                 background-color: #a96f2e;
                 border-color: #d09a58;
                 color: #fff8ef;
             }
-            QPushButton#resetButton:hover {
+            QPushButton#resetButton:hover, QPushButton#warningButton:hover {
                 background-color: #bc7e35;
             }
             QPushButton#startButton:disabled, QPushButton#stopButton:disabled,
-            QPushButton#captureButton:disabled, QPushButton#resetButton:disabled,
-            QPushButton#saveButton:disabled {
+            QPushButton#captureButton:disabled, QPushButton#snapshotButton:disabled,
+            QPushButton#resetButton:disabled,
+            QPushButton#saveButton:disabled, QPushButton#warningButton:disabled {
                 background-color: #292d33;
                 color: #737a84;
                 border-color: #383d44;

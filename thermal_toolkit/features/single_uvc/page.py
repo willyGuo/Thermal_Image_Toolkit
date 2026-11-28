@@ -158,6 +158,9 @@ class SingleUvcPageMixin:
             return
         if self.viewer_uvc_histogram_window is None:
             self.viewer_uvc_histogram_window = UvcVideoWindow(self)
+            self.viewer_uvc_histogram_window.closed.connect(
+                lambda: self.on_uvc_preview_closed('Single UVC Statistic')
+            )
         self.viewer_uvc_histogram_window.setWindowTitle(self.uvc_histogram_window_title())
         self.viewer_uvc_histogram_window.set_bgr_frame(cv2.cvtColor(self.viewer_uvc_histogram_rgb, cv2.COLOR_RGB2BGR))
         self.viewer_uvc_histogram_window.show()
@@ -279,7 +282,7 @@ class SingleUvcPageMixin:
 
     def stop_uvc_viewer(self, _checked=False, log_message=True, wait_ms=2000):
         self.viewer_uvc_restart_when_stopped = False
-        self.close_uvc_video_window()
+        self.close_uvc_video_window('Single UVC Statistic')
         self.close_uvc_histogram_window()
         self.viewer_uvc_display_timer.stop()
         if not self.stop_uvc_viewer_recording(reason='Single UVC Statistic camera stopped', log_message=log_message, wait_ms=wait_ms):
@@ -346,7 +349,7 @@ class SingleUvcPageMixin:
         if self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
             self.current_result = display
             self.preview_result.set_array(display)
-            self.update_uvc_video_window()
+        self.update_uvc_video_window('Single UVC Statistic')
         recording_worker = self.viewer_uvc_recording_worker
         if recording_worker is not None and recording_worker.isRunning():
             recording_worker.submit(display, frame_time)
@@ -359,7 +362,7 @@ class SingleUvcPageMixin:
             return
         restart = self.viewer_uvc_restart_when_stopped
         self.viewer_uvc_restart_when_stopped = False
-        self.close_uvc_video_window()
+        self.close_uvc_video_window('Single UVC Statistic')
         self.close_uvc_histogram_window()
         self.stop_uvc_viewer_recording(reason='Single UVC Statistic capture thread finished')
         self.viewer_uvc_worker = None

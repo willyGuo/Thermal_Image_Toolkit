@@ -1,409 +1,399 @@
-"""features / dual_uvc / page."""
+"""Two to four independent UVC cameras, capture and recording."""
 from datetime import datetime
 import json
-import numpy as np
+import re
 import time
+import numpy as np
 from thermal_toolkit.algorithms.mapping import raw_to_display_u8, uvc_to_gray
 from thermal_toolkit.core.constants import DEFAULT_UVC_CAPTURE_MODE, DEFAULT_UVC_FPS, DUAL_UVC_IMAGE_NAME_OPTIONS, UVC_RECONNECT_SECONDS
 from thermal_toolkit.core.opencv import cv2
-from thermal_toolkit.core.qt import QFormLayout, QGridLayout, QLabel, QMessageBox, QPushButton, QTimer, QWidget
+from thermal_toolkit.core.qt import QFormLayout, QGridLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QTimer, QVBoxLayout, QWidget, Qt
 from thermal_toolkit.io.export import save_png, save_rgb_png
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
+from thermal_toolkit.ui.widgets.preview import PreviewLabel
 from thermal_toolkit.uvc.capture import UvcCaptureThread
 from thermal_toolkit.uvc.recording import UvcRecordingThread
 
+
 class DualUvcPageMixin:
-    """features / dual_uvc / page behavior composed by the main window."""
+    CAMERA_KEYS = ('a', 'b', 'c', 'd')
+
+    def dual_uvc_get(self, field, key):
+        return getattr(self, f'dual_uvc_{field}_{key}')
+
+    def dual_uvc_set(self, field, key, value):
+        setattr(self, f'dual_uvc_{field}_{key}', value)
+
+    def dual_uvc_active_keys(self):
+        return self.CAMERA_KEYS[:int(self.dual_uvc_count.currentData())]
+
+    def dual_uvc_workers(self):
+        return tuple(self.dual_uvc_get('worker', key) for key in self.CAMERA_KEYS)
 
     def build_dual_uvc_page(self):
         p, f = self._form_page()
-        self.dual_uvc_note = QLabel('Camera A and Camera B run in independent capture threads. Capture and recording pair the latest available frames in software; this is not hardware-trigger synchronization. Camera indexes must differ.')
+        self.dual_uvc_note = QLabel('Select 2 to 4 cameras with different CAMERA_INDEX values. Each camera has its own capture thread. Capture and recording use the latest frames; cameras are not hardware synchronized.')
         self.dual_uvc_note.setWordWrap(True)
-        self.dual_uvc_note.setStyleSheet('color:#c8d0d9; background:#292d33; border-left:3px solid #79afd3; border-radius:5px; padding:8px;')
         f.addRow(self.dual_uvc_note)
-        self.dual_uvc_group_a = CollapsibleGroupBox('UVC Camera A')
-        self.dual_uvc_group_a.setObjectName('dualUvcCameraGroup')
-        dual_form_a = QFormLayout(self.dual_uvc_group_a)
-        dual_form_a.setContentsMargins(12, 34, 12, 12)
-        dual_form_a.setHorizontalSpacing(10)
-        dual_form_a.setVerticalSpacing(8)
-        self.dual_uvc_image_name_a = FocusWheelComboBox()
-        self.dual_uvc_image_name_b = FocusWheelComboBox()
-        for image_name, file_tag in DUAL_UVC_IMAGE_NAME_OPTIONS:
-            self.dual_uvc_image_name_a.addItem(image_name, file_tag)
-            self.dual_uvc_image_name_b.addItem(image_name, file_tag)
-        self.dual_uvc_image_name_a.setCurrentIndex(0)
-        self.dual_uvc_image_name_b.setCurrentIndex(1)
-        self.dual_uvc_camera_a = FocusWheelComboBox()
-        self.dual_uvc_camera_b = FocusWheelComboBox()
-        self.dual_uvc_status_a = QLabel('Camera A stopped')
-        self.dual_uvc_status_a.setWordWrap(True)
-        dual_form_a.addRow('Image Name', self.dual_uvc_image_name_a)
-        dual_form_a.addRow('CAMERA_INDEX', self.dual_uvc_camera_a)
-        dual_form_a.addRow('Status', self.dual_uvc_status_a)
-        self.dual_uvc_group_b = CollapsibleGroupBox('UVC Camera B')
-        self.dual_uvc_group_b.setObjectName('dualUvcCameraGroup')
-        dual_form_b = QFormLayout(self.dual_uvc_group_b)
-        dual_form_b.setContentsMargins(12, 34, 12, 12)
-        dual_form_b.setHorizontalSpacing(10)
-        dual_form_b.setVerticalSpacing(8)
-        self.dual_uvc_status_b = QLabel('Camera B stopped')
-        self.dual_uvc_status_b.setWordWrap(True)
-        dual_form_b.addRow('Image Name', self.dual_uvc_image_name_b)
-        dual_form_b.addRow('CAMERA_INDEX', self.dual_uvc_camera_b)
-        dual_form_b.addRow('Status', self.dual_uvc_status_b)
-        f.addRow(self.dual_uvc_group_a)
-        f.addRow(self.dual_uvc_group_b)
-        dual_controls = QWidget()
-        dual_controls_layout = QGridLayout(dual_controls)
-        dual_controls_layout.setContentsMargins(0, 0, 0, 0)
-        self.dual_uvc_start_btn = QPushButton('Start Cameras')
-        self.dual_uvc_start_btn.setObjectName('startButton')
-        self.dual_uvc_start_btn.clicked.connect(self.start_dual_uvc_cameras)
-        self.dual_uvc_stop_btn = QPushButton('Stop Cameras')
-        self.dual_uvc_stop_btn.setObjectName('stopButton')
-        self.dual_uvc_stop_btn.clicked.connect(self.stop_dual_uvc_cameras)
-        self.dual_uvc_stop_btn.setEnabled(False)
-        self.dual_uvc_capture_btn = QPushButton('Capture Pair')
-        self.dual_uvc_capture_btn.setObjectName('captureButton')
-        self.dual_uvc_capture_btn.clicked.connect(self.capture_dual_uvc_pair)
-        self.dual_uvc_capture_btn.setEnabled(False)
-        self.dual_uvc_record_start_btn = QPushButton('Start Recording')
-        self.dual_uvc_record_start_btn.setObjectName('startButton')
-        self.dual_uvc_record_start_btn.clicked.connect(self.start_dual_uvc_recording)
-        self.dual_uvc_record_start_btn.setEnabled(False)
-        self.dual_uvc_record_stop_btn = QPushButton('Stop Recording')
-        self.dual_uvc_record_stop_btn.setObjectName('stopButton')
-        self.dual_uvc_record_stop_btn.clicked.connect(self.stop_dual_uvc_recording)
-        self.dual_uvc_record_stop_btn.setEnabled(False)
-        self.dual_uvc_refresh_btn = QPushButton('Refresh Cameras')
-        self.dual_uvc_refresh_btn.clicked.connect(self.refresh_camera_devices)
-        dual_controls_layout.addWidget(self.dual_uvc_start_btn, 0, 0)
-        dual_controls_layout.addWidget(self.dual_uvc_stop_btn, 0, 1)
-        dual_controls_layout.addWidget(self.dual_uvc_capture_btn, 1, 0, 1, 2)
-        dual_controls_layout.addWidget(self.dual_uvc_record_start_btn, 2, 0)
-        dual_controls_layout.addWidget(self.dual_uvc_record_stop_btn, 2, 1)
-        dual_controls_layout.addWidget(self.dual_uvc_refresh_btn, 3, 0, 1, 2)
-        f.insertRow(3, dual_controls)
+        self.dual_uvc_count = FocusWheelComboBox()
+        for count in (2, 3, 4):
+            self.dual_uvc_count.addItem(str(count), count)
+        f.addRow('Camera Count', self.dual_uvc_count)
+        for index, key in enumerate(self.CAMERA_KEYS):
+            group = CollapsibleGroupBox(f'UVC Camera {key.upper()}')
+            group.setObjectName('dualUvcCameraGroup')
+            form = QFormLayout(group)
+            form.setContentsMargins(12, 34, 12, 12)
+            combo = FocusWheelComboBox()
+            for name, tag in DUAL_UVC_IMAGE_NAME_OPTIONS:
+                combo.addItem(name, tag)
+            combo.addItem('Custom...', 'custom')
+            combo.setCurrentIndex(min(index, len(DUAL_UVC_IMAGE_NAME_OPTIONS) - 1))
+            custom = QLineEdit()
+            custom.setPlaceholderText(f'Enter a name (default: Image {key.upper()})')
+            custom.setMaxLength(80)
+            field = QWidget()
+            layout = QVBoxLayout(field)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(combo)
+            layout.addWidget(custom)
+            camera = FocusWheelComboBox()
+            status = QLabel(f'Camera {key.upper()} stopped')
+            status.setWordWrap(True)
+            form.addRow('Image Name', field)
+            form.addRow('CAMERA_INDEX', camera)
+            form.addRow('Status', status)
+            for name, widget in (('group', group), ('image_name', combo), ('custom_name', custom), ('camera', camera), ('status', status)):
+                self.dual_uvc_set(name, key, widget)
+            f.addRow(group)
+            camera.currentIndexChanged.connect(self.dual_uvc_setting_changed)
+            combo.currentIndexChanged.connect(self.dual_uvc_image_name_changed)
+            custom.textChanged.connect(self.dual_uvc_image_name_changed)
+        for key, parent in (('c', self.preview_original_container), ('d', self.preview_result_container)):
+            container = QWidget()
+            layout = QVBoxLayout(container)
+            layout.setContentsMargins(0, 0, 0, 0)
+            caption = QLabel()
+            caption.setAlignment(Qt.AlignCenter)
+            caption.setStyleSheet(self.preview_original_caption.styleSheet())
+            preview = PreviewLabel(f'Camera {key.upper()}')
+            preview.setMinimumSize(180, 100)
+            preview.double_clicked.connect(self.open_uvc_video_window)
+            layout.addWidget(caption)
+            layout.addWidget(preview, 1)
+            parent.layout().addWidget(container, 1)
+            self.dual_uvc_set('preview_container', key, container)
+            self.dual_uvc_set('preview_caption', key, caption)
+            self.dual_uvc_set('preview', key, preview)
+        controls = QWidget()
+        layout = QGridLayout(controls)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for attr, text, callback, row, col, span in (
+            ('start', 'Start Cameras', self.start_dual_uvc_cameras, 0, 0, 1),
+            ('stop', 'Stop Cameras', self.stop_dual_uvc_cameras, 0, 1, 1),
+            ('capture', 'Capture Pair', self.capture_dual_uvc_pair, 1, 0, 2),
+            ('record_start', 'Start Recording', self.start_dual_uvc_recording, 2, 0, 1),
+            ('record_stop', 'Stop Recording', self.stop_dual_uvc_recording, 2, 1, 1),
+            ('refresh', 'Refresh Cameras', self.refresh_camera_devices, 3, 0, 2),
+        ):
+            button = QPushButton(text)
+            if attr in ('start', 'record_start'):
+                button.setObjectName('startButton')
+            elif attr in ('stop', 'record_stop'):
+                button.setObjectName('stopButton')
+            elif attr == 'capture':
+                button.setObjectName('captureButton')
+            button.clicked.connect(callback)
+            setattr(self, f'dual_uvc_{attr}_btn', button)
+            layout.addWidget(button, row, col, 1, span)
+        f.insertRow(2, controls)
         self.stack.addWidget(p)
-        self.dual_uvc_camera_a.currentIndexChanged.connect(self.dual_uvc_setting_changed)
-        self.dual_uvc_camera_b.currentIndexChanged.connect(self.dual_uvc_setting_changed)
-        self.dual_uvc_image_name_a.currentIndexChanged.connect(self.dual_uvc_image_name_changed)
-        self.dual_uvc_image_name_b.currentIndexChanged.connect(self.dual_uvc_image_name_changed)
+        self.dual_uvc_count.currentIndexChanged.connect(self.dual_uvc_count_changed)
         self.resolution_combo.currentIndexChanged.connect(self.dual_uvc_setting_changed)
-        self.dual_uvc_image_name_changed()
+        self.dual_uvc_count_changed()
 
     def dual_uvc_image_names(self):
-        return (self.dual_uvc_image_name_a.currentText(), self.dual_uvc_image_name_b.currentText())
+        names = []
+        for key in self.dual_uvc_active_keys():
+            combo = self.dual_uvc_get('image_name', key)
+            custom = self.dual_uvc_get('custom_name', key)
+            names.append((custom.text().strip() or f'Image {key.upper()}') if combo.currentData() == 'custom' else combo.currentText())
+        return tuple(names)
 
     def dual_uvc_image_file_tags(self):
-        return (self.dual_uvc_image_name_a.currentData(), self.dual_uvc_image_name_b.currentData())
+        tags, used = [], set()
+        for key, name in zip(self.dual_uvc_active_keys(), self.dual_uvc_image_names()):
+            tag = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .') or f'Image {key.upper()}'
+            # Windows file names are case insensitive; preserve every camera output.
+            candidate = tag
+            while candidate.casefold() in used:
+                candidate += f'_{key.upper()}'
+            used.add(candidate.casefold())
+            tags.append(candidate)
+        return tuple(tags)
 
-    def dual_uvc_image_name_changed(self, _combo_index=None):
-        name_a, name_b = self.dual_uvc_image_names()
-        self.dual_uvc_group_a.setTitle(f'UVC Camera A — {name_a}')
-        self.dual_uvc_group_b.setTitle(f'UVC Camera B — {name_b}')
-        if self.dual_uvc_worker_a is None:
-            self.dual_uvc_status_a.setText(f'{name_a} (Camera A) stopped')
-        if self.dual_uvc_worker_b is None:
-            self.dual_uvc_status_b.setText(f'{name_b} (Camera B) stopped')
-        dual_page_index = len(self.FUNCTIONS) - 3
-        if self.current_function_index() == dual_page_index:
-            self.preview_original.set_title(name_a)
-            self.preview_result.set_title(name_b)
-            self.preview_original_caption.setText(name_a)
-            self.preview_result_caption.setText(name_b)
-        self.update_uvc_video_window()
+    def dual_uvc_count_changed(self, _index=None):
+        active = self.dual_uvc_active_keys()
+        for key in self.CAMERA_KEYS:
+            self.dual_uvc_get('group', key).setVisible(key in active)
+        self.dual_uvc_capture_btn.setText('Capture Pair' if len(active) == 2 else 'Capture All')
+        self.dual_uvc_image_name_changed()
+        self.update_dual_uvc_button_states()
+        self.dual_uvc_setting_changed()
 
-    def dual_uvc_setting_changed(self, _combo_index=None):
-        if self.dual_uvc_worker_a is not None or self.dual_uvc_worker_b is not None:
+    def update_dual_uvc_preview_layout(self):
+        visible = self.current_function_index() == len(self.FUNCTIONS) - 3
+        size = (180, 100) if visible and len(self.dual_uvc_active_keys()) > 2 else (360, 200)
+        self.preview_original.setMinimumSize(*size)
+        self.preview_result.setMinimumSize(*size)
+        for key in ('c', 'd'):
+            self.dual_uvc_get('preview_container', key).setVisible(visible and key in self.dual_uvc_active_keys())
+
+    def dual_uvc_image_name_changed(self, _index=None):
+        for key in self.CAMERA_KEYS:
+            self.dual_uvc_get('custom_name', key).setVisible(self.dual_uvc_get('image_name', key).currentData() == 'custom')
+        for key, name in zip(self.dual_uvc_active_keys(), self.dual_uvc_image_names()):
+            self.dual_uvc_get('group', key).setTitle(f'UVC Camera {key.upper()} - {name}')
+            if self.dual_uvc_get('worker', key) is None:
+                self.dual_uvc_get('status', key).setText(f'{name} (Camera {key.upper()}) stopped')
+            if key in ('c', 'd'):
+                self.dual_uvc_get('preview', key).set_title(name)
+                self.dual_uvc_get('preview_caption', key).setText(name)
+        if self.current_function_index() == len(self.FUNCTIONS) - 3:
+            for preview, caption, name in zip((self.preview_original, self.preview_result), (self.preview_original_caption, self.preview_result_caption), self.dual_uvc_image_names()):
+                preview.set_title(name)
+                caption.setText(name)
+        self.update_dual_uvc_preview_layout()
+        self.update_uvc_video_window('Dual UVC Compare')
+
+    def dual_uvc_setting_changed(self, _index=None):
+        if any(worker is not None for worker in self.dual_uvc_workers()):
             self.start_dual_uvc_cameras()
 
+    def dual_uvc_frames(self):
+        return tuple(self.dual_uvc_get('frame', key) for key in self.dual_uvc_active_keys())
+
     def dual_uvc_frames_ready(self):
-        return self.dual_uvc_worker_a is not None and self.dual_uvc_worker_b is not None and (self.dual_uvc_frame_a is not None) and (self.dual_uvc_frame_b is not None)
+        return all(self.dual_uvc_get('worker', key) is not None and self.dual_uvc_get('frame', key) is not None for key in self.dual_uvc_active_keys())
 
     def update_dual_uvc_button_states(self):
-        running = self.dual_uvc_worker_a is not None or self.dual_uvc_worker_b is not None
+        running = any(worker is not None for worker in self.dual_uvc_workers())
         ready = self.dual_uvc_frames_ready()
         recording = self.dual_uvc_recording_worker is not None
-        self.dual_uvc_image_name_a.setEnabled(not recording)
-        self.dual_uvc_image_name_b.setEnabled(not recording)
-        self.dual_uvc_start_btn.setEnabled(not running)
+        self.dual_uvc_count.setEnabled(not running and not recording)
+        self.dual_uvc_refresh_btn.setEnabled(not recording)
+        for key in self.CAMERA_KEYS:
+            for field in ('image_name', 'custom_name', 'camera'):
+                self.dual_uvc_get(field, key).setEnabled(not recording)
+        self.dual_uvc_start_btn.setEnabled(not running and not recording)
         self.dual_uvc_stop_btn.setEnabled(running)
         self.dual_uvc_capture_btn.setEnabled(ready)
-        self.dual_uvc_record_start_btn.setEnabled(ready and (not recording))
+        self.dual_uvc_record_start_btn.setEnabled(ready and not recording)
         self.dual_uvc_record_stop_btn.setEnabled(recording)
 
     def start_dual_uvc_cameras(self, _checked=False):
         if cv2 is None:
-            message = 'OpenCV not installed. pip install opencv-python'
-            self.log.append(f'\nERROR: {message}')
-            QMessageBox.critical(self, 'Camera Error', message)
+            QMessageBox.critical(self, 'Camera Error', 'OpenCV not installed. pip install opencv-python')
             return
-        camera_info_a = self.selected_camera_info(self.dual_uvc_camera_a)
-        camera_info_b = self.selected_camera_info(self.dual_uvc_camera_b)
-        if camera_info_a['index'] is None or camera_info_b['index'] is None:
-            QMessageBox.warning(self, 'Camera Disconnected', 'Select two connected cameras before starting Dual UVC.')
+        keys = self.dual_uvc_active_keys()
+        infos = [self.selected_camera_info(self.dual_uvc_get('camera', key)) for key in keys]
+        if any(info['index'] is None for info in infos):
+            QMessageBox.warning(self, 'Camera Disconnected', 'Select a connected camera for every active slot.')
             return
-        camera_a = camera_info_a['index']
-        camera_b = camera_info_b['index']
-        if camera_a == camera_b:
-            if self.dual_uvc_worker_a is not None or self.dual_uvc_worker_b is not None:
-                self.stop_dual_uvc_cameras(log_message=False)
-            QMessageBox.warning(self, 'Duplicate Camera Index', 'Camera A and Camera B must use different CAMERA_INDEX values.')
+        if len({info['index'] for info in infos}) != len(infos):
+            self.stop_dual_uvc_cameras(log_message=False)
+            QMessageBox.warning(self, 'Duplicate Camera Index', 'All active cameras must use different CAMERA_INDEX values.')
             return
         if not self.stop_dual_uvc_cameras(log_message=False):
             self.dual_uvc_restart_when_stopped = True
-            self.log.append('Previous dual UVC capture threads are still stopping; both cameras will restart afterward.')
+            self.log.append('Previous UVC threads are still stopping; cameras will restart afterward.')
             return
         self.dual_uvc_restart_when_stopped = False
-        worker_a = UvcCaptureThread(camera_a, self.width, self.height, int(DEFAULT_UVC_FPS), UVC_RECONNECT_SECONDS, self, frame_consumer=self.dual_uvc_buffer_a.submit, capture_mode=DEFAULT_UVC_CAPTURE_MODE, camera_device_id=camera_info_a['device_id'], camera_name=camera_info_a['name'])
-        worker_b = UvcCaptureThread(camera_b, self.width, self.height, int(DEFAULT_UVC_FPS), UVC_RECONNECT_SECONDS, self, frame_consumer=self.dual_uvc_buffer_b.submit, capture_mode=DEFAULT_UVC_CAPTURE_MODE, camera_device_id=camera_info_b['device_id'], camera_name=camera_info_b['name'])
-        worker_a.camera_opened.connect(self.handle_dual_uvc_camera_opened_a)
-        worker_b.camera_opened.connect(self.handle_dual_uvc_camera_opened_b)
-        worker_a.status_changed.connect(self.handle_dual_uvc_status_a)
-        worker_b.status_changed.connect(self.handle_dual_uvc_status_b)
-        worker_a.stream_interrupted.connect(self.handle_dual_uvc_stream_interrupted)
-        worker_b.stream_interrupted.connect(self.handle_dual_uvc_stream_interrupted)
-        worker_a.finished.connect(self.handle_dual_uvc_worker_finished)
-        worker_b.finished.connect(self.handle_dual_uvc_worker_finished)
-        worker_a.finished.connect(worker_a.deleteLater)
-        worker_b.finished.connect(worker_b.deleteLater)
-        self.dual_uvc_worker_a = worker_a
-        self.dual_uvc_worker_b = worker_b
-        self.dual_uvc_frame_a = None
-        self.dual_uvc_frame_b = None
-        self.dual_uvc_buffer_a.clear()
-        self.dual_uvc_buffer_b.clear()
-        self.dual_uvc_buffer_sequence_a = 0
-        self.dual_uvc_buffer_sequence_b = 0
-        self.dual_uvc_frame_time_a = 0.0
-        self.dual_uvc_frame_time_b = 0.0
-        self.dual_uvc_actual_fps_a = 0.0
-        self.dual_uvc_actual_fps_b = 0.0
-        self.dual_uvc_output_fps_a = 0.0
-        self.dual_uvc_output_fps_b = 0.0
-        self.dual_uvc_frame_count_a = 0
-        self.dual_uvc_frame_count_b = 0
-        now = time.perf_counter()
-        self.dual_uvc_fps_started_a = now
-        self.dual_uvc_fps_started_b = now
-        name_a, name_b = self.dual_uvc_image_names()
-        self.dual_uvc_status_a.setText(f'Opening {name_a} (Camera A, index {camera_a})...')
-        self.dual_uvc_status_b.setText(f'Opening {name_b} (Camera B, index {camera_b})...')
-        self.preview_original.set_array(None)
-        self.preview_result.set_array(None)
+        for key, info, name in zip(keys, infos, self.dual_uvc_image_names()):
+            buffer = self.dual_uvc_get('buffer', key)
+            buffer.clear()
+            for field, value in (('frame', None), ('buffer_sequence', 0), ('frame_time', 0.0), ('actual_fps', 0.0), ('output_fps', 0.0), ('frame_count', 0), ('fps_started', time.perf_counter())):
+                self.dual_uvc_set(field, key, value)
+            worker = UvcCaptureThread(info['index'], self.width, self.height, int(DEFAULT_UVC_FPS), UVC_RECONNECT_SECONDS, self, frame_consumer=buffer.submit, capture_mode=DEFAULT_UVC_CAPTURE_MODE, camera_device_id=info['device_id'], camera_name=info['name'])
+            worker.camera_opened.connect(self.handle_dual_uvc_camera_opened)
+            worker.status_changed.connect(self.handle_dual_uvc_status)
+            worker.stream_interrupted.connect(self.handle_dual_uvc_stream_interrupted)
+            worker.finished.connect(self.handle_dual_uvc_worker_finished)
+            worker.finished.connect(worker.deleteLater)
+            self.dual_uvc_set('worker', key, worker)
+            self.dual_uvc_get('status', key).setText(f'Opening {name} (Camera {key.upper()}, index {info["index"]})...')
+        for preview in (self.preview_original, self.preview_result, self.dual_uvc_preview_c, self.dual_uvc_preview_d):
+            preview.set_array(None)
         self.update_dual_uvc_button_states()
         self.dual_uvc_display_timer.start()
-        self.log.append(f"Starting Dual UVC: A={name_a}, {camera_info_a['name']}, index {camera_a} ({DEFAULT_UVC_CAPTURE_MODE}), B={name_b}, {camera_info_b['name']}, index {camera_b} ({DEFAULT_UVC_CAPTURE_MODE})")
-        worker_a.start()
-        worker_b.start()
+        self.log.append(f'Starting UVC comparison: {len(keys)} cameras')
+        for key in keys:
+            self.dual_uvc_get('worker', key).start()
 
     def stop_dual_uvc_cameras(self, _checked=False, log_message=True, wait_ms=2000):
         self.dual_uvc_restart_when_stopped = False
-        self.close_uvc_video_window()
+        self.close_uvc_video_window('Dual UVC Compare')
         self.dual_uvc_display_timer.stop()
-        self.stop_dual_uvc_recording(reason='Dual UVC cameras stopped', log_message=log_message)
-        worker_a = self.dual_uvc_worker_a
-        worker_b = self.dual_uvc_worker_b
-        was_running = worker_a is not None or worker_b is not None
-        for worker in (worker_a, worker_b):
+        recording_stopped = self.stop_dual_uvc_recording(reason='UVC cameras stopped', log_message=log_message)
+        workers = self.dual_uvc_workers()
+        for worker in workers:
             if worker is not None:
                 worker.stop()
         all_stopped = True
-        if worker_a is not None:
-            if worker_a.wait(wait_ms):
-                if self.dual_uvc_worker_a is worker_a:
-                    self.dual_uvc_worker_a = None
-            else:
-                all_stopped = False
-        if worker_b is not None:
-            if worker_b.wait(wait_ms):
-                if self.dual_uvc_worker_b is worker_b:
-                    self.dual_uvc_worker_b = None
-            else:
-                all_stopped = False
+        for key, worker in zip(self.CAMERA_KEYS, workers):
+            if worker is not None:
+                if worker.wait(wait_ms):
+                    if self.dual_uvc_get('worker', key) is worker:
+                        self.dual_uvc_set('worker', key, None)
+                else:
+                    all_stopped = False
         if not all_stopped:
-            self.dual_uvc_start_btn.setEnabled(False)
-            self.dual_uvc_stop_btn.setEnabled(False)
-            self.dual_uvc_capture_btn.setEnabled(False)
-            self.dual_uvc_record_start_btn.setEnabled(False)
-            self.dual_uvc_record_stop_btn.setEnabled(False)
-            self.log.append('Dual UVC capture threads are still stopping.')
+            for field in ('start', 'stop', 'capture', 'record_start', 'record_stop'):
+                getattr(self, f'dual_uvc_{field}_btn').setEnabled(False)
+            self.log.append('UVC capture threads are still stopping.')
             return False
-        self.dual_uvc_actual_fps_a = 0.0
-        self.dual_uvc_actual_fps_b = 0.0
-        name_a, name_b = self.dual_uvc_image_names()
-        self.dual_uvc_status_a.setText(f'{name_a} (Camera A) stopped')
-        self.dual_uvc_status_b.setText(f'{name_b} (Camera B) stopped')
+        for key, name in zip(self.dual_uvc_active_keys(), self.dual_uvc_image_names()):
+            self.dual_uvc_set('actual_fps', key, 0.0)
+            self.dual_uvc_get('status', key).setText(f'{name} (Camera {key.upper()}) stopped')
         self.update_dual_uvc_button_states()
-        if was_running and log_message:
-            self.log.append('Dual UVC cameras stopped')
-        return True
+        if any(worker is not None for worker in workers) and log_message:
+            self.log.append('UVC cameras stopped')
+        return recording_stopped
 
-    def handle_dual_uvc_camera_opened_a(self, camera_index, actual_width, actual_height, actual_fps):
-        if self.sender() is not self.dual_uvc_worker_a:
+    def dual_uvc_sender_key(self):
+        worker = self.sender()
+        return next((key for key in self.CAMERA_KEYS if worker is not None and worker is self.dual_uvc_get('worker', key)), None)
+
+    def handle_dual_uvc_camera_opened(self, camera_index, width, height, fps):
+        key = self.dual_uvc_sender_key()
+        if key is None:
             return
-        self.dual_uvc_actual_fps_a = float(actual_fps)
-        name_a = self.dual_uvc_image_name_a.currentText()
-        camera_name = getattr(self.dual_uvc_worker_a, 'camera_name', f'Camera {camera_index}')
-        self.dual_uvc_status_a.setText(f'{name_a} (Camera A): {camera_name}, index {camera_index}, {actual_width}x{actual_height}, reported {actual_fps:.1f} FPS')
+        self.dual_uvc_set('actual_fps', key, float(fps))
+        self.dual_uvc_get('status', key).setText(f'Camera {key.upper()}: index {camera_index}, {width}x{height}, reported {fps:.1f} FPS')
 
-    def handle_dual_uvc_camera_opened_b(self, camera_index, actual_width, actual_height, actual_fps):
-        if self.sender() is not self.dual_uvc_worker_b:
-            return
-        self.dual_uvc_actual_fps_b = float(actual_fps)
-        name_b = self.dual_uvc_image_name_b.currentText()
-        camera_name = getattr(self.dual_uvc_worker_b, 'camera_name', f'Camera {camera_index}')
-        self.dual_uvc_status_b.setText(f'{name_b} (Camera B): {camera_name}, index {camera_index}, {actual_width}x{actual_height}, reported {actual_fps:.1f} FPS')
-
-    def handle_dual_uvc_status_a(self, message):
-        if self.sender() is self.dual_uvc_worker_a:
-            self.dual_uvc_status_a.setText(message)
-
-    def handle_dual_uvc_status_b(self, message):
-        if self.sender() is self.dual_uvc_worker_b:
-            self.dual_uvc_status_b.setText(message)
+    def handle_dual_uvc_status(self, message):
+        key = self.dual_uvc_sender_key()
+        if key is not None:
+            self.dual_uvc_get('status', key).setText(message)
 
     def handle_dual_uvc_stream_interrupted(self, message):
-        if self.sender() not in (self.dual_uvc_worker_a, self.dual_uvc_worker_b):
+        if self.dual_uvc_sender_key() is None:
             return
-        self.log.append(f'Dual UVC automatically stopped: {message}')
-        if self.stop_dual_uvc_cameras(log_message=False):
-            name_a, name_b = self.dual_uvc_image_names()
-            self.dual_uvc_status_a.setText(f'{name_a} (Camera A) stopped — stream interrupted')
-            self.dual_uvc_status_b.setText(f'{name_b} (Camera B) stopped — stream interrupted')
+        self.log.append(f'UVC comparison automatically stopped: {message}')
+        self.stop_dual_uvc_cameras(log_message=False)
 
     def consume_dual_uvc_latest_frames(self):
         updated = False
-        frame_a, sequence_a, frame_time_a = self.dual_uvc_buffer_a.take_latest(self.dual_uvc_buffer_sequence_a)
-        if frame_a is not None:
-            self.dual_uvc_buffer_sequence_a = sequence_a
-            self.handle_dual_uvc_frame('a', frame_a, frame_time_a, submit_recording=False)
-            updated = True
-        frame_b, sequence_b, frame_time_b = self.dual_uvc_buffer_b.take_latest(self.dual_uvc_buffer_sequence_b)
-        if frame_b is not None:
-            self.dual_uvc_buffer_sequence_b = sequence_b
-            self.handle_dual_uvc_frame('b', frame_b, frame_time_b, submit_recording=False)
-            updated = True
+        for key in self.dual_uvc_active_keys():
+            frame, sequence, timestamp = self.dual_uvc_get('buffer', key).take_latest(self.dual_uvc_get('buffer_sequence', key))
+            if frame is not None and self.dual_uvc_get('worker', key) is not None:
+                self.dual_uvc_set('buffer_sequence', key, sequence)
+                self.handle_dual_uvc_frame(key, frame, timestamp, submit_recording=False)
+                updated = True
         if updated:
             self.submit_dual_uvc_recording_pair()
+            self.update_uvc_video_window('Dual UVC Compare')
 
-    def handle_dual_uvc_frame_a(self, frame):
-        if self.sender() is not self.dual_uvc_worker_a:
+    def handle_dual_uvc_frame(self, key, frame, frame_time=None, submit_recording=True):
+        if key not in self.dual_uvc_active_keys():
             return
-        self.handle_dual_uvc_frame('a', frame)
-
-    def handle_dual_uvc_frame_b(self, frame):
-        if self.sender() is not self.dual_uvc_worker_b:
-            return
-        self.handle_dual_uvc_frame('b', frame)
-
-    def handle_dual_uvc_frame(self, camera_key, frame, frame_time=None, submit_recording=True):
         gray = uvc_to_gray(frame)
         display = gray.copy() if gray.dtype == np.uint8 else raw_to_display_u8(gray, self.raw_max)
-        mirror_key = 'camera_a' if camera_key == 'a' else 'camera_b'
-        if self.app_settings['camera_mirror'][mirror_key]:
+        if self.app_settings['camera_mirror'].get(f'camera_{key}', False):
             display = np.ascontiguousarray(display[:, ::-1])
         now = time.perf_counter() if frame_time is None else float(frame_time)
-        if camera_key == 'a':
-            self.dual_uvc_frame_a = display
-            self.dual_uvc_frame_time_a = now
-            self.dual_uvc_frame_count_a += 1
-            elapsed = now - self.dual_uvc_fps_started_a
-            if elapsed >= 0.5:
-                self.dual_uvc_output_fps_a = self.dual_uvc_frame_count_a / elapsed
-                self.dual_uvc_frame_count_a = 0
-                self.dual_uvc_fps_started_a = now
-            self.dual_uvc_status_a.setText(f'{self.dual_uvc_image_name_a.currentText()} (Camera A) {display.shape[1]}x{display.shape[0]} | Output FPS {self.dual_uvc_output_fps_a:.1f}')
-        else:
-            self.dual_uvc_frame_b = display
-            self.dual_uvc_frame_time_b = now
-            self.dual_uvc_frame_count_b += 1
-            elapsed = now - self.dual_uvc_fps_started_b
-            if elapsed >= 0.5:
-                self.dual_uvc_output_fps_b = self.dual_uvc_frame_count_b / elapsed
-                self.dual_uvc_frame_count_b = 0
-                self.dual_uvc_fps_started_b = now
-            self.dual_uvc_status_b.setText(f'{self.dual_uvc_image_name_b.currentText()} (Camera B) {display.shape[1]}x{display.shape[0]} | Output FPS {self.dual_uvc_output_fps_b:.1f}')
-        dual_page_index = len(self.FUNCTIONS) - 3
-        if self.current_function_index() == dual_page_index:
-            if self.dual_uvc_frame_a is not None:
-                self.current_original = self.dual_uvc_frame_a
-                self.preview_original.set_array(self.dual_uvc_frame_a)
-            if self.dual_uvc_frame_b is not None:
-                self.current_result = self.dual_uvc_frame_b
-                self.preview_result.set_array(self.dual_uvc_frame_b)
-        recording_worker = self.dual_uvc_recording_worker
-        if submit_recording and recording_worker is not None and recording_worker.isRunning() and (self.dual_uvc_frame_a is not None) and (self.dual_uvc_frame_b is not None):
-            recording_worker.submit(self.dual_uvc_frame_a, self.dual_uvc_frame_b, time.perf_counter())
+        self.dual_uvc_set('frame', key, display)
+        self.dual_uvc_set('frame_time', key, now)
+        count = self.dual_uvc_get('frame_count', key) + 1
+        elapsed = now - self.dual_uvc_get('fps_started', key)
+        if elapsed >= 0.5:
+            self.dual_uvc_set('output_fps', key, count / elapsed)
+            self.dual_uvc_set('fps_started', key, now)
+            count = 0
+        self.dual_uvc_set('frame_count', key, count)
+        self.dual_uvc_get('status', key).setText(f'Camera {key.upper()} {display.shape[1]}x{display.shape[0]} | Output FPS {self.dual_uvc_get("output_fps", key):.1f}')
+        if self.current_function_index() == len(self.FUNCTIONS) - 3:
+            preview = {'a': self.preview_original, 'b': self.preview_result, 'c': self.dual_uvc_preview_c, 'd': self.dual_uvc_preview_d}[key]
+            preview.set_array(display)
+            if key == 'a':
+                self.current_original = display
+            elif key == 'b':
+                self.current_result = display
+        if submit_recording:
+            self.submit_dual_uvc_recording_pair()
+            self.update_uvc_video_window('Dual UVC Compare')
         self.update_dual_uvc_button_states()
-        self.update_uvc_video_window()
 
     def submit_dual_uvc_recording_pair(self):
-        recording_worker = self.dual_uvc_recording_worker
-        if recording_worker is not None and recording_worker.isRunning() and (self.dual_uvc_frame_a is not None) and (self.dual_uvc_frame_b is not None):
-            recording_worker.submit(self.dual_uvc_frame_a, self.dual_uvc_frame_b, time.perf_counter())
+        worker = self.dual_uvc_recording_worker
+        if worker is not None and worker.isRunning() and self.dual_uvc_frames_ready():
+            worker.submit_frames(self.dual_uvc_frames(), time.perf_counter())
 
     def handle_dual_uvc_worker_finished(self):
-        worker = self.sender()
-        if worker is self.dual_uvc_worker_a:
-            self.dual_uvc_worker_a = None
-            self.dual_uvc_status_a.setText(f'{self.dual_uvc_image_name_a.currentText()} (Camera A) stopped')
-        elif worker is self.dual_uvc_worker_b:
-            self.dual_uvc_worker_b = None
-            self.dual_uvc_status_b.setText(f'{self.dual_uvc_image_name_b.currentText()} (Camera B) stopped')
-        else:
+        key = self.dual_uvc_sender_key()
+        if key is None:
             return
-        self.stop_dual_uvc_recording(reason='A Dual UVC capture thread finished')
+        self.dual_uvc_set('worker', key, None)
+        self.dual_uvc_get('status', key).setText(f'Camera {key.upper()} stopped')
+        self.stop_dual_uvc_recording(reason='A UVC capture thread finished')
         self.update_dual_uvc_button_states()
-        if self.dual_uvc_close_pending and (self.dual_uvc_worker_a is None and self.dual_uvc_worker_b is None):
+        if all(worker is None for worker in self.dual_uvc_workers()):
+            self.close_uvc_video_window('Dual UVC Compare')
             self.dual_uvc_display_timer.stop()
-            self.dual_uvc_close_pending = False
-            QTimer.singleShot(0, self.close)
-        elif self.dual_uvc_restart_when_stopped and (self.dual_uvc_worker_a is None and self.dual_uvc_worker_b is None):
-            self.dual_uvc_display_timer.stop()
-            self.dual_uvc_restart_when_stopped = False
-            QTimer.singleShot(0, self.start_dual_uvc_cameras)
+            if self.dual_uvc_close_pending:
+                self.dual_uvc_close_pending = False
+                QTimer.singleShot(0, self.close)
+            elif self.dual_uvc_restart_when_stopped:
+                self.dual_uvc_restart_when_stopped = False
+                QTimer.singleShot(0, self.start_dual_uvc_cameras)
 
     def dual_uvc_labels(self):
         return self.dual_uvc_image_names()
 
+    def dual_uvc_overview_filename(self):
+        tags = self.dual_uvc_image_file_tags()
+        # Four custom names may exceed the Windows filename component limit.
+        limit = (240 - 4 * (len(tags) - 1)) // len(tags)
+        return '_vs_'.join(tag[:limit] for tag in tags) + '.png'
+
     def save_dual_uvc_overview(self, path):
-        if self.dual_uvc_frame_a is None or self.dual_uvc_frame_b is None:
-            raise ValueError('Both Dual UVC frames are required for overview.')
-        label_a, label_b = self.dual_uvc_labels()
-        comparison_bgr = UvcRecordingThread._compose_frame(self.dual_uvc_frame_a, self.dual_uvc_frame_b, label_a, label_b)
-        save_rgb_png(path, cv2.cvtColor(comparison_bgr, cv2.COLOR_BGR2RGB))
+        if not self.dual_uvc_frames_ready():
+            raise ValueError('All active UVC frames are required for overview.')
+        canvas = UvcRecordingThread.compose_multi_frame(self.dual_uvc_frames(), self.dual_uvc_labels())
+        save_rgb_png(path, cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
 
     def dual_uvc_camera_manifest(self):
-        camera_info_a = self.selected_camera_info(self.dual_uvc_camera_a)
-        camera_info_b = self.selected_camera_info(self.dual_uvc_camera_b)
-        return {'camera_a': {'image_name': self.dual_uvc_image_name_a.currentText(), 'image_name_file_tag': self.dual_uvc_image_name_a.currentData(), 'camera_index': camera_info_a['index'], 'camera_name': camera_info_a['name'], 'camera_device_id': camera_info_a['device_id'], 'capture_mode': DEFAULT_UVC_CAPTURE_MODE, 'selected_capture_mode': getattr(self.dual_uvc_worker_a, 'selected_capture_mode', None), 'requested_fps': int(DEFAULT_UVC_FPS), 'reported_fps': round(self.dual_uvc_actual_fps_a, 3), 'resolution': {'width': int(self.dual_uvc_frame_a.shape[1]), 'height': int(self.dual_uvc_frame_a.shape[0])}}, 'camera_b': {'image_name': self.dual_uvc_image_name_b.currentText(), 'image_name_file_tag': self.dual_uvc_image_name_b.currentData(), 'camera_index': camera_info_b['index'], 'camera_name': camera_info_b['name'], 'camera_device_id': camera_info_b['device_id'], 'capture_mode': DEFAULT_UVC_CAPTURE_MODE, 'selected_capture_mode': getattr(self.dual_uvc_worker_b, 'selected_capture_mode', None), 'requested_fps': int(DEFAULT_UVC_FPS), 'reported_fps': round(self.dual_uvc_actual_fps_b, 3), 'resolution': {'width': int(self.dual_uvc_frame_b.shape[1]), 'height': int(self.dual_uvc_frame_b.shape[0])}}, 'software_pair_delta_ms': round(abs(self.dual_uvc_frame_time_a - self.dual_uvc_frame_time_b) * 1000.0, 3)}
+        result = {'camera_count': len(self.dual_uvc_active_keys())}
+        for key, name, tag, frame in zip(self.dual_uvc_active_keys(), self.dual_uvc_image_names(), self.dual_uvc_image_file_tags(), self.dual_uvc_frames()):
+            info = self.selected_camera_info(self.dual_uvc_get('camera', key))
+            result[f'camera_{key}'] = {'image_name': name, 'image_name_file_tag': tag, 'camera_index': info['index'], 'camera_name': info['name'], 'camera_device_id': info['device_id'], 'capture_mode': DEFAULT_UVC_CAPTURE_MODE, 'selected_capture_mode': getattr(self.dual_uvc_get('worker', key), 'selected_capture_mode', None), 'requested_fps': int(DEFAULT_UVC_FPS), 'reported_fps': round(self.dual_uvc_get('actual_fps', key), 3), 'resolution': {'width': int(frame.shape[1]), 'height': int(frame.shape[0])}}
+        times = [self.dual_uvc_get('frame_time', key) for key in self.dual_uvc_active_keys()]
+        result['software_pair_delta_ms'] = round((max(times) - min(times)) * 1000.0, 3)
+        return result
 
     def capture_dual_uvc_pair(self):
         if not self.dual_uvc_frames_ready():
-            QMessageBox.information(self, 'No Dual UVC Frames', 'Start both cameras and wait for Camera A and Camera B frames.')
+            QMessageBox.information(self, 'No UVC Frames', 'Start all selected cameras and wait for their frames.')
             return
         out = self.make_output('dual_uvc_compare')
-        file_tag_a, file_tag_b = self.dual_uvc_image_file_tags()
-        camera_a_path = out / f'camera_{file_tag_a}.png'
-        camera_b_path = out / f'camera_{file_tag_b}.png'
-        overview_path = out / '00_dual_uvc_overview.png'
-        save_png(camera_a_path, self.dual_uvc_frame_a)
-        save_png(camera_b_path, self.dual_uvc_frame_b)
-        self.save_dual_uvc_overview(overview_path)
-        manifest = {'format_version': 1, 'mode': 'dual_uvc_compare', 'captured_at': datetime.now().astimezone().isoformat(timespec='seconds'), 'pairing': 'latest-frame software pairing; not hardware synchronized', **self.dual_uvc_camera_manifest(), 'camera_a_output': camera_a_path.name, 'camera_b_output': camera_b_path.name, 'overview_output': overview_path.name}
+        tags = self.dual_uvc_image_file_tags()
+        manifest = {'format_version': 2, 'mode': 'dual_uvc_compare', 'captured_at': datetime.now().astimezone().isoformat(timespec='seconds'), 'pairing': 'latest-frame software pairing; not hardware synchronized', **self.dual_uvc_camera_manifest()}
+        for key, tag, frame in zip(self.dual_uvc_active_keys(), tags, self.dual_uvc_frames()):
+            path = out / f'camera_{tag}.png'
+            save_png(path, frame)
+            manifest[f'camera_{key}_output'] = path.name
+            self.log.append(f'Saved UVC Camera {key.upper()}: {path}')
+        overview = out / self.dual_uvc_overview_filename()
+        self.save_dual_uvc_overview(overview)
+        manifest['overview_output'] = overview.name
         with open(out / 'capture.json', 'w', encoding='utf-8') as destination:
             json.dump(manifest, destination, ensure_ascii=False, indent=2)
         with open(out / 'capture_summary.txt', 'w', encoding='utf-8') as summary:
             summary.write(f"Captured: {manifest['captured_at']}\n")
-            summary.write(f"{manifest['camera_a']['image_name']}: {manifest['camera_a']['camera_name']}, index {manifest['camera_a']['camera_index']}, {manifest['camera_a']['resolution']['width']}x{manifest['camera_a']['resolution']['height']}, requested {manifest['camera_a']['capture_mode']}, selected {manifest['camera_a']['selected_capture_mode']}\n")
-            summary.write(f"{manifest['camera_b']['image_name']}: {manifest['camera_b']['camera_name']}, index {manifest['camera_b']['camera_index']}, {manifest['camera_b']['resolution']['width']}x{manifest['camera_b']['resolution']['height']}, requested {manifest['camera_b']['capture_mode']}, selected {manifest['camera_b']['selected_capture_mode']}\n")
+            for key in self.dual_uvc_active_keys():
+                camera = manifest[f'camera_{key}']
+                summary.write(f"{camera['image_name']}: {camera['camera_name']}, index {camera['camera_index']}, {camera['resolution']['width']}x{camera['resolution']['height']}, requested {camera['capture_mode']}, selected {camera['selected_capture_mode']}\n")
             summary.write(f"Software pair delta: {manifest['software_pair_delta_ms']:.3f} ms\n")
-            summary.write(f'Overview: {overview_path.name}\n')
-        name_a, name_b = self.dual_uvc_image_names()
-        self.log.append(f'Saved Dual UVC {name_a}: {camera_a_path}')
-        self.log.append(f'Saved Dual UVC {name_b}: {camera_b_path}')
-        self.log.append(f'Saved Dual UVC overview: {overview_path}')
+            summary.write(f'Overview: {overview.name}\n')
+        self.log.append(f'Saved UVC overview: {overview}')

@@ -16,7 +16,10 @@ from thermal_toolkit.core.qt import (
     pyqtSignal,
 )
 from thermal_toolkit.core.settings import default_toolkit_settings, validated_toolkit_settings
-from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelSpinBox, FocusWheelDoubleSpinBox, PathRow
+from thermal_toolkit.ui.widgets.inputs import (
+    FocusWheelComboBox, FocusWheelSpinBox, FocusWheelDoubleSpinBox, PathRow,
+    bad_pixel_parameter_fields,
+)
 
 
 class ToolkitSettingsDialog(QDialog):
@@ -63,12 +66,16 @@ class ToolkitSettingsDialog(QDialog):
         general_form.addRow("Output Root", self.output_root_row)
         self.camera_a_mirror_check = QCheckBox("Mirror Camera A horizontally")
         self.camera_b_mirror_check = QCheckBox("Mirror Camera B horizontally")
+        self.camera_c_mirror_check = QCheckBox("Mirror Camera C horizontally")
+        self.camera_d_mirror_check = QCheckBox("Mirror Camera D horizontally")
         mirror_options = QWidget()
         mirror_layout = QVBoxLayout(mirror_options)
         mirror_layout.setContentsMargins(0, 0, 0, 0)
         mirror_layout.setSpacing(6)
         mirror_layout.addWidget(self.camera_a_mirror_check)
         mirror_layout.addWidget(self.camera_b_mirror_check)
+        mirror_layout.addWidget(self.camera_c_mirror_check)
+        mirror_layout.addWidget(self.camera_d_mirror_check)
         general_form.addRow("Camera Mirror", mirror_options)
         self.tabs.addTab(general_page, "General")
 
@@ -120,7 +127,10 @@ class ToolkitSettingsDialog(QDialog):
                       "Mean and standard deviation use all tile pixels; zero mean uses 0.\n"
                       "Clip = 20 + ratio * (2 * pixels / UniqueLevels - 20).\n"
                       "Grid > 1 computes statistics per tile. Dual thresholds use input DN;\n"
-                      "8-bit Enhancement uses 0..255 input values.\n"
+                      "Later UVC pipeline steps use 0..255 input values.\n"
+                      "The same ratio blends fixed-domain linear and Weighted mapping:\n"
+                      "0 = linear (RAW14: input * 255 / 16383), 1 = Weighted mapping.\n"
+                      "Gain Limit applies after blending.\n"
                       "Automatic Clip overrides the manual Clip value. Apply saves settings.")
         note.setWordWrap(True)
         weighted_form.addRow(note)
@@ -132,18 +142,9 @@ class ToolkitSettingsDialog(QDialog):
         calibration_form.setContentsMargins(18, 18, 18, 18)
         calibration_form.setVerticalSpacing(14)
         self.bad_pixel_spins = {}
-        for key, title in (('dc_sigma', 'DC threshold (local sigma)'),
-                           ('response_percent', 'Responsivity deviation (%)'),
-                           ('netd_sigma', 'NETD threshold (global sigma)'),
-                           ('window', 'DC neighbourhood (odd width)')):
-            spin = FocusWheelSpinBox() if key == 'window' else FocusWheelDoubleSpinBox()
-            if key == 'window':
-                spin.setRange(3,31)
-                spin.setSingleStep(2)
-            else:
-                spin.setRange(.01, 1000 if key == 'response_percent' else 100)
+        for key, label, spin in bad_pixel_parameter_fields():
+            calibration_form.addRow(label, spin)
             self.bad_pixel_spins[key] = spin
-            calibration_form.addRow(title, spin)
             spin.valueChanged.connect(self.clear_apply_status)
         self.tabs.addTab(calibration_page, 'Bad pixel calibration')
 
@@ -192,6 +193,8 @@ class ToolkitSettingsDialog(QDialog):
         )
         self.camera_a_mirror_check.toggled.connect(self.clear_apply_status)
         self.camera_b_mirror_check.toggled.connect(self.clear_apply_status)
+        self.camera_c_mirror_check.toggled.connect(self.clear_apply_status)
+        self.camera_d_mirror_check.toggled.connect(self.clear_apply_status)
         self.log_font_spin.valueChanged.connect(self.clear_apply_status)
         self.set_settings(settings)
 
@@ -217,6 +220,8 @@ class ToolkitSettingsDialog(QDialog):
         camera_mirror = settings["camera_mirror"]
         self.camera_a_mirror_check.setChecked(camera_mirror["camera_a"])
         self.camera_b_mirror_check.setChecked(camera_mirror["camera_b"])
+        self.camera_c_mirror_check.setChecked(camera_mirror["camera_c"])
+        self.camera_d_mirror_check.setChecked(camera_mirror["camera_d"])
         self.log_font_spin.setValue(settings["log_font_size"])
         timeline = settings["timeline"]
         self.raw_histogram_cdf_check.setChecked(timeline.get("raw_histogram_show_cdf", False))
@@ -251,6 +256,8 @@ class ToolkitSettingsDialog(QDialog):
             "camera_mirror": {
                 "camera_a": self.camera_a_mirror_check.isChecked(),
                 "camera_b": self.camera_b_mirror_check.isChecked(),
+                "camera_c": self.camera_c_mirror_check.isChecked(),
+                "camera_d": self.camera_d_mirror_check.isChecked(),
             },
         })
 

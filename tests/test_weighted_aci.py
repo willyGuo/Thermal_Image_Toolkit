@@ -95,7 +95,9 @@ class WeightedAciTests(unittest.TestCase):
         actual, details, calculated, parameters = apply_tone_mapping(
             source, 'histogram_weighted', 16383, {'histogram_weighted_grid': 2})
         expected, info = histogram_weighted_grid_u8(
-            source, 16383, grid=2, gain_limit=parameters['histogram_weighted_gain_limit'])
+            source, 16383, grid=2, gain_limit=parameters['histogram_weighted_gain_limit'],
+            bright_weight=parameters['histogram_weighted_bright_weight'],
+            bright_percentile=parameters['histogram_weighted_bright_percentile'])
         np.testing.assert_array_equal(actual, expected)
         self.assertEqual(calculated['tiles'], info['tiles'])
         for tile_info, mean in zip(info['tiles'], (200, 1200, 2200, 3200)):
@@ -125,9 +127,12 @@ class WeightedAciTests(unittest.TestCase):
 
     def test_grid_and_tone_mapping_share_automatic_clip(self):
         source = np.tile(np.arange(1000, 1400, dtype=np.uint16), (10, 1))
-        output, info = histogram_weighted_grid_u8(source, 16383, grid=2, gain_limit=2)
+        output, info = histogram_weighted_grid_u8(source, 16383, grid=2, gain_limit=2,
+                                                 bright_percentile=70)
         actual, details, calculated, _ = apply_tone_mapping(
-            source, 'histogram_weighted', 16383, {'histogram_weighted_grid': 2})
+            source, 'histogram_weighted', 16383, {
+                'histogram_weighted_grid': 2, 'histogram_weighted_gain_limit': 2,
+                'histogram_weighted_bright_weight': 1.0})
         np.testing.assert_array_equal(actual, output)
         self.assertTrue(all('aci_ratio' in tile for tile in info['tiles']))
         self.assertIn('Automatic Clip', details)
@@ -152,35 +157,33 @@ class WeightedAciTests(unittest.TestCase):
             result = validated_toolkit_settings(settings)['weighted_mapping']
             self.assertEqual((result['range_thl'], result['range_thh']), (75, 350))
 
-    def test_raw14_clip20_is_full_scale_linear_at_every_dn(self):
+    def test_raw14_clip20_uses_linear_mapping_and_discards_excess(self):
         source = np.resize(np.arange(9980, 9997, dtype=np.uint16), (512, 640))
         data, lut_data = {}, {}
         output, info = histogram_weighted_mapping_native_u8(
             source, 16383, interval_data=data, lut_data=lut_data)
-        expected_lut = np.rint(np.arange(16384) * 255.0 / 16383).astype(np.uint8)
-        np.testing.assert_array_equal(lut_data['lut'], expected_lut)
-        np.testing.assert_array_equal(output, expected_lut[source])
+        expected = np.rint(np.arange(9980, 9997) * (255.0 / 16383)).astype(np.uint8)
+        np.testing.assert_array_equal(lut_data['lut'][9980:9997], expected)
+        self.assertEqual((int(output.min()), int(output.max())), (155, 156))
         self.assertEqual(info['clip_count_per_bin'], 20)
-        self.assertEqual(info['discarded_histogram_count'], 0)
-        self.assertEqual(info['redistribution_scope'], 'full_input_range')
-        self.assertEqual((info['mapping_first_dn'], info['mapping_last_dn']), (0, 16383))
-        self.assertTrue(np.all(data['before_bright_weights'] == 40))
-        # A sub-gray span can straddle one uint8 rounding boundary.
-        self.assertLessEqual(int(output.max()) - int(output.min()), 1)
+        self.assertEqual(info['discarded_histogram_count'], source.size - 17 * 20)
+        self.assertEqual(info['redistribution_scope'], 'populated_bins')
+        self.assertEqual((info['mapping_first_dn'], info['mapping_last_dn']), (9980, 9996))
+        self.assertTrue(np.all(data['before_bright_weights'][9980:9996] == 40))
+        self.assertFalse(np.any(data['before_bright_weights'][:9980]))
+        self.assertFalse(np.any(data['before_bright_weights'][9996:]))
 
-    def test_redistribution_populates_empty_bins_and_preserves_cap(self):
-        histogram = np.array([0, 0, 100, 0, 0], dtype=np.int64)
-        np.testing.assert_array_equal(_redistribute_histogram_with_cap(histogram, 20),
-                                      np.full(5, 20))
+    def test_redistribution_keeps_empty_bins_empty_and_preserves_cap(self):
         for histogram in (np.array([0, 0, 10, 0, 0]), np.array([0, 0, 1000, 0, 0])):
             result = _redistribute_histogram_with_cap(histogram, 20)
             self.assertTrue(np.all(result <= 20))
-            self.assertEqual(result.sum(), min(histogram.sum(), 100))
+            self.assertEqual(result.sum(), min(histogram.sum(), 20))
+            self.assertFalse(np.any(result[histogram == 0]))
 
-    def test_redistribution_off_retains_populated_range_mapping(self):
+    def test_redistribution_off_still_uses_automatic_linear_mapping(self):
         source = np.resize(np.arange(9980, 9997, dtype=np.uint16), (512, 640))
         output, info = histogram_weighted_mapping_native_u8(source, 16383, redistribute=False)
-        self.assertEqual((int(output.min()), int(output.max())), (0, 255))
+        np.testing.assert_array_equal(output, np.rint(source * (255.0 / 16383)).astype(np.uint8))
         self.assertEqual(info['redistribution_scope'], 'none')
 
 

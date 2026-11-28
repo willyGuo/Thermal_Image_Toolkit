@@ -34,10 +34,27 @@ class SettingsMixin:
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
 
+    def _save_terminal_setting(self, key, value):
+        updated = dict(self.app_settings)
+        updated[key] = value
+        save_toolkit_settings(updated)
+        self.app_settings = updated
+
+    def save_terminal_bpr_parameters(self, parameters):
+        self._save_terminal_setting("terminal_bpr_calibration", dict(parameters))
+
+    def save_terminal_nuc_parameters(self, parameters):
+        self._save_terminal_setting("terminal_nuc_calibration", dict(parameters))
+
+    def save_terminal_firmware_folder(self, folder):
+        self._save_terminal_setting("terminal_firmware_folder", folder)
+
     def apply_toolkit_settings(
         self, settings, persist=True, announce=True
     ):
         settings = validated_toolkit_settings(settings)
+        for key in ("terminal_bpr_calibration", "terminal_nuc_calibration", "terminal_firmware_folder"):
+            settings[key] = self.app_settings.get(key, settings[key])
         previous_bad_pixel = self.app_settings.get('bad_pixel_calibration')
         self.app_settings = settings
         if previous_bad_pixel != settings['bad_pixel_calibration'] and hasattr(self, 'bad_pixel_calibration_status'):

@@ -1,0 +1,438 @@
+"""Offscreen terminal behavior with an event-driven fake port; no hardware IO."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt5.QtCore import QObject, Qt, pyqtSignal
+from PyQt5.QtSerialPort import QSerialPort
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QPushButton
+from thermal_toolkit.core.qt import QApplication
+from thermal_toolkit.features.serial_terminal import page as terminal
+from thermal_toolkit.features.serial_terminal.protocol import RESPONSE, encode_frame
+
+
+class PortInfo:
+    def __init__(self, name="COM7"):
+        self.name = name
+
+    def portName(self):
+        return self.name
+
+    def description(self):
+        return "USB CDC Test Device"
+
+
+class FakePort(QObject):
+    readyRead = pyqtSignal()
+    errorOccurred = pyqtSignal(int)
+    Data8 = QSerialPort.Data8
+    NoParity = QSerialPort.NoParity
+    OneStop = QSerialPort.OneStop
+    NoFlowControl = QSerialPort.NoFlowControl
+    NoError = QSerialPort.NoError
+    TimeoutError = QSerialPort.TimeoutError
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.opened = False
+        self.allow_open = True
+        self.writes = []
+        self.incoming = b""
+        self.pending = 0
+        self.close_count = 0
+        self.error_text = "Port is busy"
+
+    def setReadBufferSize(self, size): self.buffer_size = size
+    def setPortName(self, name): self.name = name
+    def setBaudRate(self, baud): self.baud = baud
+    def setDataBits(self, value): self.data_bits = value
+    def setParity(self, value): self.parity = value
+    def setStopBits(self, value): self.stop_bits = value
+    def setFlowControl(self, value): self.flow = value
+    def isOpen(self): return self.opened
+    def errorString(self): return self.error_text
+    def bytesToWrite(self): return self.pending
+
+    def open(self, _mode):
+        if not self.allow_open:
+            self.errorOccurred.emit(int(QSerialPort.PermissionError))
+            return False
+        self.opened = True
+        return True
+
+    def close(self):
+        self.opened = False
+        self.close_count += 1
+
+    def write(self, data):
+        self.writes.append(bytes(data))
+        return len(data)
+
+    def readAll(self):
+        data, self.incoming = self.incoming, b""
+        return data
+
+    def feed(self, data):
+        self.incoming += data
+        self.readyRead.emit()
+
+
+class SerialTerminalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.ports = patch.object(terminal.QSerialPortInfo, "availablePorts", return_value=[PortInfo()])
+        self.ports.start()
+        self.driver = patch.object(terminal, "QSerialPort", FakePort)
+        self.driver.start()
+        self.page = terminal.SerialTerminalPage()
+
+    def tearDown(self):
+        self.page.shutdown()
+        self.page.console_widget.deleteLater()
+        self.page.deleteLater()
+        self.app.processEvents()
+        self.driver.stop()
+        self.ports.stop()
+
+    def connect(self):
+        self.page.connect_btn.click()
+        self.assertTrue(self.page.port.isOpen())
+
+    def connect_calibration(self, page):
+        page.connect_btn.click()
+        hello = dict(ok=True, protocol=1, raw_ack=True, link_session=5, device="NT533",
+                     bpr_capture=True, nuc_raw_calibration=True, width=640, height=480,
+                     sensor_bits=12, container_bits=16, table_upload=True,
+                     table_targets={"dpc": "/mnt/userdata/thermal_op/dpc_table.bin",
+                                    "nuc_kb": "/mnt/userdata/thermal_op"})
+        for request, data in (
+            (1, hello), (2, dict(ok=True, settings=[])), (3, dict(ok=True, liveview=True)),
+        ):
+            page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
+
+    def test_default_connect_send_enter_and_disconnect(self):
+        p = self.page
+        self.assertEqual(p.port_combo.currentData(), "COM7")
+        self.assertFalse(p.send_btn.isEnabled())
+        self.connect()
+        self.assertEqual((p.port.baud, p.port.data_bits, p.port.parity, p.port.stop_bits, p.port.flow),
+                         (115200, QSerialPort.Data8, QSerialPort.NoParity, QSerialPort.OneStop, QSerialPort.NoFlowControl))
+        self.assertFalse(p.refresh_btn.isEnabled())
+        p.message_edit.setText("HELLO")
+        p.send_btn.click()
+        self.assertEqual(p.port.writes, [b"@1 HELLO\r\n", b"HELLO\r\n"])
+        self.assertEqual(p.message_edit.text(), "")
+        self.assertIn("TX  HELLO", p.console.toPlainText())
+        self.assertNotIn("RX", p.console.toPlainText())
+        p.message_edit.setText("QQ")
+        QTest.keyClick(p.message_edit, Qt.Key_Return)
+        self.assertEqual(p.port.writes[-1], b"QQ\r\n")
+        p.connect_btn.click()
+        self.assertFalse(p.port.isOpen())
+        self.assertFalse(p.send_btn.isEnabled())
+        self.assertTrue(p.refresh_btn.isEnabled())
+
+    def test_fixed_crlf_unicode_queue_limit_and_empty_enter(self):
+        p = self.page
+        self.connect()
+        p.message_edit.setText("溫度")
+        p.send_message()
+        self.assertEqual(p.port.writes[-1], "溫度".encode() + b"\r\n")
+        p.send_message()
+        self.assertEqual(p.port.writes[-1], b"\r\n")
+        count = len(p.port.writes)
+        p.message_edit.setText("first\nsecond")
+        p.send_message()
+        self.assertEqual(len(p.port.writes), count)
+        self.assertIn("Enter one line", p.console.toPlainText())
+        p.port.pending = p.MAX_PENDING_BYTES
+        p.message_edit.setText("keep")
+        p.send_message()
+        self.assertEqual(len(p.port.writes), count)
+        self.assertEqual(p.message_edit.text(), "keep")
+        self.assertIn("queue is full", p.console.toPlainText())
+
+    def test_fragmented_echo_crlf_utf8_and_plain_text(self):
+        p = self.page
+        self.connect()
+        p.clear_console()
+        for data in (b"[CDC ", b"Echo] HEL", b"LO\r", b"\nQQ\n", b"<tag>\r\n"):
+            p.port.feed(data)
+        text = p.console.toPlainText()
+        self.assertIn("RX  [CDC Echo] HELLO\n", text)
+        self.assertIn("RX  QQ\n", text)
+        self.assertIn("RX  <tag>\n", text)
+        self.assertEqual(text.count("RX  "), 3)
+        p.clear_console()
+        data = "測試".encode()
+        for byte in data:
+            p.port.feed(bytes([byte]))
+        self.assertIn("RX  測試", p.console.toPlainText())
+        self.assertNotIn("\ufffd", p.console.toPlainText())
+        p.message_edit.setText("next")
+        p.send_message()
+        self.assertIn("測試\n", p.console.toPlainText())
+
+    def test_open_failure_and_unplug_reset_controls(self):
+        p = self.page
+        p.port.allow_open = False
+        p.toggle_connection()
+        self.assertFalse(p.port.isOpen())
+        self.assertIn("Cannot open COM7", p.status_label.text())
+        self.assertFalse(p.send_btn.isEnabled())
+        p.port.allow_open = True
+        self.connect()
+        p.port.error_text = "Device disconnected"
+        p.port.errorOccurred.emit(int(QSerialPort.ResourceError))
+        self.assertFalse(p.port.isOpen())
+        self.assertFalse(p.send_btn.isEnabled())
+        self.assertTrue(p.refresh_btn.isEnabled())
+        self.assertIn("Device disconnected", p.status_label.text())
+
+    def test_refresh_preserves_port_and_no_ports_disables_connect(self):
+        p = self.page
+        with patch.object(terminal.QSerialPortInfo, "availablePorts", return_value=[PortInfo("COM2"), PortInfo()]):
+            p.refresh_ports()
+            self.assertEqual(p.port_combo.currentData(), "COM7")
+        with patch.object(terminal.QSerialPortInfo, "availablePorts", return_value=[]):
+            p.refresh_ports()
+            self.assertFalse(p.connect_btn.isEnabled())
+            self.assertIn("No COM ports", p.status_label.text())
+
+    def test_nuc_pair_file_selection_size_checks_on_legacy_device(self):
+        p = self.page
+        panel = p.file_transfer
+        panel.type_combo.setCurrentIndex(panel.type_combo.findData("nuc_kb"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "point1_K.bin"
+            path.write_bytes(bytes(640 * 480 * 2))
+            with patch("thermal_toolkit.features.serial_terminal.file_transfer.QFileDialog.getOpenFileName",
+                       return_value=(str(path), "Binary Tables (*.bin)")):
+                panel.browse_btn.click()
+            self.assertEqual(panel.file_edit.text(), path.name)
+            self.assertEqual(panel.file_edit.toolTip(), str(path))
+            self.assertFalse(panel.size_valid)
+            b_path = Path(directory) / "point1_B.bin"
+            b_path.write_bytes(bytes(640 * 480 * 2))
+            with patch("thermal_toolkit.features.serial_terminal.file_transfer.QFileDialog.getOpenFileName",
+                       return_value=(str(b_path), "Binary Tables (*.bin)")):
+                panel.b_browse.click()
+            self.assertTrue(panel.size_valid)
+            self.assertEqual(panel.b_file.text(), b_path.name)
+            self.assertEqual(panel.size_label.text().count("614,400 bytes"), 2)
+            self.connect()
+            panel.send_btn.click()
+            self.assertFalse(panel.send_btn.isEnabled())
+            self.assertEqual(panel.progress.value(), 0)
+            self.assertEqual(p.port.writes, [b"@1 HELLO\r\n"])
+            self.assertEqual(path.stat().st_size, 614400)
+            b_path.write_bytes(bytes(640 * 512 * 2))
+            panel.refresh_validation()
+            self.assertFalse(panel.size_valid)
+            self.assertIn("614,400", panel.validation_label.text())
+            panel.type_combo.setCurrentIndex(panel.type_combo.findData("dpc"))
+            self.assertFalse(panel.size_valid)
+            dpc_path = Path(directory) / "dpc_table.bin"
+            dpc_path.write_bytes(bytes(16384))
+            panel.select_file(dpc_path)
+            self.assertTrue(panel.size_valid)
+            with patch("thermal_toolkit.features.serial_terminal.file_transfer.QFileDialog.getOpenFileName",
+                       return_value=("", "")):
+                panel.browse_btn.click()
+            self.assertEqual(panel.selected_path, dpc_path)
+
+    def test_table_invalid_extension_empty_and_missing_file(self):
+        panel = self.page.file_transfer
+        panel.type_combo.setCurrentIndex(panel.type_combo.findData("dpc"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "table.txt"
+            path.write_bytes(bytes(16384))
+            panel.select_file(str(path))
+            self.assertFalse(panel.size_valid)
+            self.assertIn(".bin", panel.validation_label.text())
+            path = Path(directory) / "table.BIN"
+            path.write_bytes(b"")
+            panel.select_file(str(path))
+            self.assertFalse(panel.size_valid)
+            self.assertIn("Size mismatch", panel.validation_label.text())
+            path.write_bytes(bytes(16384))
+            panel.refresh_validation()
+            self.assertTrue(panel.size_valid)
+            path.unlink()
+            panel.refresh_validation()
+            self.assertFalse(panel.size_valid)
+            self.assertIn("not found", panel.validation_label.text())
+
+    def test_terminal_bpr_settings_are_saved_independently_of_offline_settings(self):
+        from thermal_toolkit.core.settings import load_toolkit_settings
+        from thermal_toolkit.ui.main_window import ThermalRawToolkit
+        from thermal_toolkit.ui.settings_dialog import ToolkitSettingsDialog
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "toolkit_settings.json"
+            legacy = {"dc_sigma": 6.0, "response_percent": 7.0, "netd_sigma": 8.0, "window": 9}
+            path.write_text(json.dumps({"bad_pixel_calibration": legacy}), encoding="utf-8")
+            with patch("thermal_toolkit.core.settings.toolkit_settings_path", return_value=path), patch.object(
+                ThermalRawToolkit, "refresh_camera_devices"
+            ):
+                window = ThermalRawToolkit()
+                try:
+                    window.camera_refresh_timer.stop()
+                    page = window.serial_terminal
+                    self.connect_calibration(page)
+                    dialog = page.bpr_dialog
+                    page.device.action_buttons["BPR"].click()
+                    section = dialog.parameters
+                    fields = section.fields
+                    self.assertIs(section.parentWidget(), dialog)
+                    self.assertFalse(section.findChildren(QPushButton))
+                    self.assertTrue(all(field.isVisible() for field in fields.values()))
+                    self.assertEqual({key: field.value() for key, field in fields.items()}, legacy)
+                    offline = ToolkitSettingsDialog(window.app_settings, window)
+                    fields["window"].setValue(10)
+                    dialog.capture_button.click()
+                    self.assertIn("must be odd", section.status.text())
+                    self.assertEqual(dialog.phase, "confirm")
+                    self.assertNotIn("terminal_bpr_calibration", json.loads(path.read_text(encoding="utf-8")))
+                    fields["window"].setValue(11)
+                    fields["dc_sigma"].setValue(4.5)
+                    dialog.capture_button.click()
+                    self.assertEqual(dialog.phase, "low")
+
+                    saved = load_toolkit_settings()
+                    terminal_params = dict(legacy, window=11, dc_sigma=4.5)
+                    self.assertEqual(saved["bad_pixel_calibration"], legacy)
+                    self.assertEqual(saved["terminal_bpr_calibration"], terminal_params)
+
+                    stale_settings = offline.current_settings()
+                    stale_settings["bad_pixel_calibration"]["dc_sigma"] = 9.0
+                    window.apply_toolkit_settings(stale_settings, announce=False)
+                    saved = load_toolkit_settings()
+                    self.assertEqual(saved["bad_pixel_calibration"]["dc_sigma"], 9.0)
+                    self.assertEqual(saved["terminal_bpr_calibration"], terminal_params)
+                    dialog.reject()
+                    dialog.open_calibration((640, 480, 12))
+                    self.assertEqual({key: field.value() for key, field in fields.items()}, terminal_params)
+                    fields["window"].setValue(10)
+                    dialog.cancel_button.click()
+                    self.assertFalse(dialog.isVisible())
+                    self.assertEqual(load_toolkit_settings()["terminal_bpr_calibration"], terminal_params)
+                    dialog.open_calibration((640, 480, 12))
+                    fields["dc_sigma"].setValue(6.5)
+                    dialog.cancel_button.click()
+                    dialog.open_calibration((640, 480, 12))
+                    self.assertEqual(fields["dc_sigma"].value(), 6.5)
+                    self.assertEqual(load_toolkit_settings()["terminal_bpr_calibration"]["dc_sigma"], 6.5)
+                finally:
+                    window.close()
+
+    def test_terminal_nuc_parameters_restore_and_save_like_bpr(self):
+        from thermal_toolkit.core.settings import load_toolkit_settings
+        from thermal_toolkit.ui.main_window import ThermalRawToolkit
+        from thermal_toolkit.ui.settings_dialog import ToolkitSettingsDialog
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "toolkit_settings.json"
+            path.write_text(json.dumps({"log_font_size": 19}), encoding="utf-8")
+            with patch("thermal_toolkit.core.settings.toolkit_settings_path", return_value=path), patch.object(
+                ThermalRawToolkit, "refresh_camera_devices"
+            ):
+                window = ThermalRawToolkit()
+                try:
+                    window.camera_refresh_timer.stop()
+                    terminal_page = window.serial_terminal
+                    self.connect_calibration(terminal_page)
+                    dialog = terminal_page.nuc_dialog
+                    terminal_page.device.action_buttons["NUC"].click()
+                    section = dialog.parameters
+                    field = section.fields["average_frames"]
+                    self.assertIs(section.parentWidget(), dialog)
+                    self.assertIs(type(section), type(terminal_page.bpr_dialog.parameters))
+                    self.assertFalse(section.findChildren(QPushButton))
+                    self.assertTrue(field.isVisible())
+                    self.assertEqual((field.minimum(), field.value(), field.maximum()), (1, 4, 64))
+
+                    general_settings = ToolkitSettingsDialog(window.app_settings, window)
+                    field.lineEdit().setText("7")
+                    self.assertNotIn("terminal_nuc_calibration", json.loads(path.read_text(encoding="utf-8")))
+                    dialog.start.click()
+                    self.assertEqual(dialog._frame_count, 7)
+                    self.assertEqual(terminal_page.port.writes[-1], b"@4 NUC START\r\n")
+                    self.assertEqual(load_toolkit_settings()["terminal_nuc_calibration"], {"average_frames": 7})
+
+                    window.apply_toolkit_settings(general_settings.current_settings(), announce=False)
+                    self.assertEqual(load_toolkit_settings()["terminal_nuc_calibration"], {"average_frames": 7})
+                    self.assertEqual(field.value(), 7)
+                    denied = json.dumps({"ok": False, "error": "NUC_DPC_REQUIRED"}).encode()
+                    terminal_page.port.feed(encode_frame(RESPONSE, dialog.request_id, 0, 0, denied))
+
+                    field.setValue(9)
+                    with patch("thermal_toolkit.ui.settings.save_toolkit_settings", side_effect=OSError("Write failed")):
+                        dialog.start.click()
+                    self.assertIn("Could not save NUC parameters", section.status.text())
+                    self.assertEqual(dialog._frame_count, 9)
+                    terminal_page.port.feed(encode_frame(RESPONSE, dialog.request_id, 0, 0, denied))
+                    self.assertEqual(load_toolkit_settings()["terminal_nuc_calibration"], {"average_frames": 7})
+                    field.lineEdit().setText("11")
+                    dialog.cancel.click()
+                    self.assertFalse(dialog.isVisible())
+                    dialog.open_calibration()
+                    self.assertEqual(field.value(), 11)
+                    self.assertEqual(load_toolkit_settings()["terminal_nuc_calibration"], {"average_frames": 11})
+                finally:
+                    window.close()
+
+    def test_window_navigation_and_close_release_port(self):
+        from thermal_toolkit.ui.main_window import ThermalRawToolkit
+        with patch.object(ThermalRawToolkit, "refresh_camera_devices"):
+            window = ThermalRawToolkit()
+        try:
+            window.camera_refresh_timer.stop()
+            self.assertEqual(window.function_title.text(), "Serial Terminal")
+            self.assertIs(window.stack.currentWidget(), window.serial_terminal)
+            self.assertFalse(window.serial_terminal.port.isOpen())
+            self.assertEqual(window.stack.count(), len(window.FUNCTIONS))
+            self.assertEqual(len(window.PREVIEW_LAYOUTS), len(window.FUNCTIONS))
+            self.assertEqual(len(window.FUNCTION_DESCRIPTIONS), len(window.FUNCTIONS))
+            for index in range(len(window.FUNCTIONS)):
+                window.change_page(index)
+                self.assertEqual(window.stack.currentIndex(), index)
+            communication = window.navigation_menu.actions()[-1].menu()
+            self.assertEqual(communication.title(), "Communication")
+            serial_action = communication.actions()[0]
+            self.assertEqual(serial_action.text(), "Serial Terminal")
+            serial_action.trigger()
+            self.assertEqual(window.category_badge.text(), "Communication")
+            self.assertEqual(window.preview_content_stack.currentWidget(), window.serial_terminal.console_widget)
+            self.assertEqual(window.main_splitter.orientation(), Qt.Horizontal)
+            self.assertTrue(window.run_btn.isHidden())
+            self.assertTrue(window.save_current_btn.isHidden())
+            self.assertFalse(window.info_area.isHidden())
+            self.assertEqual(window.right_splitter.indexOf(window.info_area), 1)
+            window.serial_terminal.toggle_connection()
+            with tempfile.TemporaryDirectory() as directory:
+                window.serial_terminal.result_saved.emit(directory)
+                self.assertEqual(window.last_output_dir, directory)
+                self.assertTrue(window.open_result_btn.isEnabled())
+            window.change_page(window.FUNCTIONS.index("Image Algorithm Compare"))
+            self.assertTrue(window.serial_terminal.port.isOpen())
+            self.assertEqual(window.preview_content_stack.currentIndex(), 0)
+            self.assertEqual(window.main_splitter.orientation(), Qt.Horizontal)
+            self.assertFalse(window.info_area.isHidden())
+            self.assertIn("Select a RAW file", window.function_description.text())
+            window.close()
+            self.assertFalse(window.serial_terminal.port.isOpen())
+        finally:
+            window.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

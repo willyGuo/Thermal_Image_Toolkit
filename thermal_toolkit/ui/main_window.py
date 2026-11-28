@@ -49,6 +49,7 @@ from thermal_toolkit.features.image_statistics.page import ImageStatisticsPageMi
 from thermal_toolkit.features.nuc.analysis_page import NucAnalysisPageMixin
 from thermal_toolkit.features.nuc.calculation_page import NucCalculationPageMixin
 from thermal_toolkit.features.single_uvc.page import SingleUvcPageMixin
+from thermal_toolkit.features.serial_terminal.page import SerialTerminalPage
 from thermal_toolkit.features.single_uvc.recording import SingleUvcRecordingMixin
 from thermal_toolkit.features.temporal_drift.page import TemporalDriftPageMixin
 from thermal_toolkit.features.uvc_algorithm.page import UvcAlgorithmPageMixin
@@ -101,6 +102,7 @@ class ThermalRawToolkit(
         "Bad pixel calibration",
         "BPR Bad Pixel Marking",
         "Dual Image Compare",
+        "Serial Terminal",
         "Single UVC Statistic",
         "Dual UVC Compare",
         "Image Algorithm Compare",
@@ -140,6 +142,7 @@ class ThermalRawToolkit(
                 "UVC Algorithm Compare",
             ),
         ),
+        ("Communication", ("Serial Terminal",)),
     ]
     FUNCTION_DESCRIPTIONS = [
         "選擇 RAW 檔後立即顯示影像、RAW DN 統計、Histogram／CDF 與單張品質評分；Run／Save Analysis 會保存完整分析結果。",
@@ -180,15 +183,20 @@ class ThermalRawToolkit(
     )
     FUNCTION_DESCRIPTIONS.insert(
         9,
-        "Open two independent UVC cameras with per-camera Auto Detect for side-by-side monitoring, paired capture, and synchronized comparison recording.",
+        "Compare 2 to 4 independent UVC cameras with per-camera Auto Detect, capture, and comparison recording.",
     )
     FUNCTION_DESCRIPTIONS.insert(
         6,
         "Load two RAW captures at different temperatures. Run detects exactly unchanged DN pixels and generates Novatek dpc_table.bin.",
     )
+    FUNCTION_DESCRIPTIONS.insert(
+        FUNCTIONS.index("Serial Terminal"),
+        "Connect to USB Virtual COM, adjust NT533 device settings, and receive snapshot / recording RAW files on PC.",
+    )
+    PREVIEW_LAYOUTS.insert(FUNCTIONS.index("Serial Terminal"), (False, "", "Serial Terminal"))
     FUNCTION_DESCRIPTIONS[FUNCTIONS.index("Image Algorithm Compare")] = (
         "Select a RAW file to immediately compare the original image with the "
-        "selected pipeline output. Algorithm and mapping changes refresh the "
+        "Tone Mapping and optional enhancement result. Parameter changes refresh the "
         "preview automatically; Save Analysis Results writes the current analysis."
     )
     FUNCTION_DESCRIPTIONS[FUNCTIONS.index("Temporal Drift Analyzer")] = (
@@ -205,6 +213,19 @@ class ThermalRawToolkit(
         self.build_bad_pixel_calibration_page()
         self.build_bpr_page()
         self.build_dual_image_page()
+        self.serial_terminal = SerialTerminalPage(
+            self,
+            output_root_provider=lambda: self.output_root.text(),
+            bpr_params=self.app_settings["terminal_bpr_calibration"],
+            save_bpr_params=self.save_terminal_bpr_parameters,
+            nuc_params=self.app_settings["terminal_nuc_calibration"],
+            save_nuc_params=self.save_terminal_nuc_parameters,
+            firmware_folder=self.app_settings["terminal_firmware_folder"],
+            save_firmware_folder=self.save_terminal_firmware_folder,
+        )
+        self.serial_terminal.result_saved.connect(self.serial_result_saved)
+        self.stack.addWidget(self.serial_terminal)
+        self.preview_content_stack.addWidget(self.serial_terminal.console_widget)
         self.build_single_uvc_page()
         self.build_dual_uvc_page()
         self.build_image_algorithm_page()
@@ -222,7 +243,7 @@ class ThermalRawToolkit(
         self.current_original = None
         self.current_result = None
         self.last_output_dir = None
-        self.uvc_video_window = None
+        self.uvc_video_windows = {}
         self.viewer_uvc_histogram_window = None
         self.raw_viewer_histogram_window = None
         self.raw_viewer_stats = None
@@ -264,20 +285,13 @@ class ThermalRawToolkit(
         self.raw_pipeline_records = []
         self.raw_algorithm_quality_original = None
         self.raw_algorithm_quality_final = None
-        self.dual_uvc_worker_a = None
-        self.dual_uvc_worker_b = None
-        self.dual_uvc_frame_a = None
-        self.dual_uvc_frame_b = None
-        self.dual_uvc_frame_time_a = 0.0
-        self.dual_uvc_frame_time_b = 0.0
-        self.dual_uvc_actual_fps_a = 0.0
-        self.dual_uvc_actual_fps_b = 0.0
-        self.dual_uvc_output_fps_a = 0.0
-        self.dual_uvc_output_fps_b = 0.0
-        self.dual_uvc_frame_count_a = 0
-        self.dual_uvc_frame_count_b = 0
-        self.dual_uvc_fps_started_a = 0.0
-        self.dual_uvc_fps_started_b = 0.0
+        for key in self.CAMERA_KEYS:
+            for field, value in (('worker', None), ('frame', None), ('frame_time', 0.0),
+                                 ('actual_fps', 0.0), ('output_fps', 0.0),
+                                 ('frame_count', 0), ('fps_started', 0.0),
+                                 ('buffer_sequence', 0)):
+                self.dual_uvc_set(field, key, value)
+            self.dual_uvc_set('buffer', key, LatestFrameBuffer())
         self.dual_uvc_recording_worker = None
         self.dual_uvc_recording_output_dir = None
         self.dual_uvc_recording_manifest = None
@@ -285,10 +299,6 @@ class ThermalRawToolkit(
         self.dual_uvc_recording_started_perf = 0.0
         self.dual_uvc_restart_when_stopped = False
         self.dual_uvc_close_pending = False
-        self.dual_uvc_buffer_a = LatestFrameBuffer()
-        self.dual_uvc_buffer_b = LatestFrameBuffer()
-        self.dual_uvc_buffer_sequence_a = 0
-        self.dual_uvc_buffer_sequence_b = 0
         self.dual_uvc_display_timer = QTimer(self)
         self.dual_uvc_display_timer.setInterval(10)
         self.dual_uvc_display_timer.timeout.connect(
@@ -481,7 +491,9 @@ class ThermalRawToolkit(
         )
         self.dual_swipe_preview.position_changed.connect(self.sync_dual_swipe_position)
         self.dual_compare_mode.currentIndexChanged.connect(self.update_dual_compare_mode)
-        self.right_splitter.addWidget(preview_area)
+        self.preview_content_stack = QStackedWidget()
+        self.preview_content_stack.addWidget(preview_area)
+        self.right_splitter.addWidget(self.preview_content_stack)
 
         self.info_area = QWidget()
         self.info_area.setObjectName("infoPanel")
@@ -528,7 +540,7 @@ class ThermalRawToolkit(
         splitter.setSizes([350, 1050])
 
         self._create_pages()
-        self.change_page(self.FUNCTIONS.index("Image Algorithm Compare"))
+        self.change_page(self.FUNCTIONS.index("Serial Terminal"))
 
     def category_name_for_function(self, function_name):
         return next(
@@ -551,8 +563,6 @@ class ThermalRawToolkit(
         for window in self.image_preview_windows.values():
             window.hide()
             window.clear_frame()
-        self.close_uvc_video_window()
-        self.close_uvc_histogram_window()
         self.close_raw_histogram_window()
         if function_index is None:
             return
@@ -561,6 +571,8 @@ class ThermalRawToolkit(
             return
         self.active_function_index = index
         function_name = self.FUNCTIONS[index]
+        is_serial = function_name == "Serial Terminal"
+        self.preview_content_stack.setCurrentIndex(1 if is_serial else 0)
         category_name = self.category_name_for_function(function_name)
         self.function_actions[index].setChecked(True)
         single_raw_page_index = self.FUNCTIONS.index("Single Image Statistics")
@@ -568,20 +580,8 @@ class ThermalRawToolkit(
         uvc_page_index = len(self.FUNCTIONS) - 1
         raw_algorithm_page_index = len(self.FUNCTIONS) - 2
         dual_uvc_page_index = len(self.FUNCTIONS) - 3
-        if index != viewer_uvc_page_index and self.viewer_uvc_worker is not None:
-            self.viewer_uvc_restart_when_stopped = False
-            self.stop_uvc_viewer(log_message=False)
-        if index != uvc_page_index and (
-            self.uvc_worker is not None or self.uvc_processing_worker is not None
-        ):
-            self.uvc_restart_when_stopped = False
-            self.stop_uvc_camera(log_message=False)
-        if index != dual_uvc_page_index and (
-            self.dual_uvc_worker_a is not None
-            or self.dual_uvc_worker_b is not None
-        ):
-            self.dual_uvc_restart_when_stopped = False
-            self.stop_dual_uvc_cameras(log_message=False)
+        for uvc_index in (viewer_uvc_page_index, uvc_page_index, dual_uvc_page_index):
+            self.stop_uvc_without_preview(self.FUNCTIONS[uvc_index])
         self.stack.setCurrentIndex(index)
         self.category_badge.setText(category_name)
         self.function_title.setText(function_name)
@@ -592,7 +592,7 @@ class ThermalRawToolkit(
         elif index == uvc_page_index:
             result_title = self.uvc_result_title()
         elif index == dual_uvc_page_index:
-            original_title, result_title = self.dual_uvc_image_names()
+            original_title, result_title = self.dual_uvc_image_names()[:2]
         elif function_name == "Dual Image Compare":
             original_title, result_title = self.dual_image_names()
         self.preview_original_container.setVisible(show_comparison)
@@ -605,6 +605,7 @@ class ThermalRawToolkit(
         self.preview_original.set_array(None)
         self.preview_result.set_array(None)
         self.update_dual_compare_mode()
+        self.update_dual_uvc_preview_layout()
         action_labels = {
             "Single Image Statistics": "Save Analysis Results",
             "Average RAW Folder": "Average and Save",
@@ -615,6 +616,7 @@ class ThermalRawToolkit(
             "Temporal Drift Analyzer": "Save",
             "BPR Bad Pixel Marking": "Save",
             "Dual Image Compare": "Save Comparison Results",
+            "Serial Terminal": "Connect",
             "Single UVC Statistic": "Capture and Save Analysis",
             "Dual UVC Compare": "Start Cameras",
             "Image Algorithm Compare": "Save Analysis Results",
@@ -635,7 +637,7 @@ class ThermalRawToolkit(
             self.run_btn.style().unpolish(self.run_btn)
             self.run_btn.style().polish(self.run_btn)
         self.run_btn.setVisible(
-            index not in (
+            not is_serial and index not in (
                 dual_uvc_page_index,
                 uvc_page_index,
             )
@@ -659,7 +661,7 @@ class ThermalRawToolkit(
                     )
             )
         self.save_current_btn.setVisible(
-            index not in (3, viewer_uvc_page_index, dual_uvc_page_index)
+            not is_serial and index not in (3, viewer_uvc_page_index, dual_uvc_page_index)
             and function_name not in ("Temporal Drift Analyzer", "Bad pixel calibration")
         )
         self.log.clear()
@@ -718,6 +720,7 @@ class ThermalRawToolkit(
                 self.run_bad_pixel_calibration,
                 self.run_bpr_marking,
                 self.run_raw_quality_compare,
+                self.serial_terminal.toggle_connection,
                 self.capture_uvc_viewer,
                 self.start_dual_uvc_cameras,
                 self.run_raw_algorithm,
@@ -738,7 +741,15 @@ class ThermalRawToolkit(
         elif sys.platform=="darwin": os.system(f'open "{path}"')
         else: os.system(f'xdg-open "{path}" >/dev/null 2>&1 &')
 
+    def serial_result_saved(self, directory):
+        self.last_output_dir = directory
+        self.log.append(f"\nVirtual COM output: {directory}")
+
     def closeEvent(self, event):
+        if not self.serial_terminal.shutdown():
+            QTimer.singleShot(200, self.close)
+            event.ignore()
+            return
         self._drift_closing = True
         self.drift_preview_timer.stop()
         if self._drift_worker is not None:
@@ -750,7 +761,8 @@ class ThermalRawToolkit(
         self.uvc_restart_when_stopped = False
         self.dual_uvc_restart_when_stopped = False
         self.viewer_uvc_restart_when_stopped = False
-        self.close_uvc_video_window()
+        for function_name in self.uvc_video_windows:
+            self.close_uvc_video_window(function_name)
         self.close_uvc_histogram_window()
         self.close_raw_histogram_window()
         self.camera_refresh_timer.stop()
@@ -769,10 +781,7 @@ class ThermalRawToolkit(
             QTimer.singleShot(500, self.close)
             event.ignore()
             return
-        dual_workers = (
-            self.dual_uvc_worker_a,
-            self.dual_uvc_worker_b,
-        )
+        dual_workers = self.dual_uvc_workers()
         if any(
             worker is not None and worker.isRunning()
             for worker in dual_workers
@@ -784,12 +793,8 @@ class ThermalRawToolkit(
                 self.dual_uvc_capture_btn.setEnabled(False)
                 self.dual_uvc_record_start_btn.setEnabled(False)
                 self.dual_uvc_record_stop_btn.setEnabled(False)
-                self.dual_uvc_status_a.setText(
-                    f"Stopping {self.dual_uvc_image_name_a.currentText()} before exit..."
-                )
-                self.dual_uvc_status_b.setText(
-                    f"Stopping {self.dual_uvc_image_name_b.currentText()} before exit..."
-                )
+                for key in self.dual_uvc_active_keys():
+                    self.dual_uvc_get('status', key).setText(f'Stopping Camera {key.upper()} before exit...')
                 for dual_worker in dual_workers:
                     if dual_worker is not None:
                         dual_worker.stop()
@@ -799,8 +804,8 @@ class ThermalRawToolkit(
                 )
             event.ignore()
             return
-        self.dual_uvc_worker_a = None
-        self.dual_uvc_worker_b = None
+        for key in self.CAMERA_KEYS:
+            self.dual_uvc_set('worker', key, None)
         if not self.stop_uvc_recording(
             reason="Application closing", wait_ms=3000
         ):

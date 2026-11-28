@@ -3,7 +3,7 @@
 import numpy as np
 from thermal_toolkit.algorithms.mapping import raw_to_display_u8, signed_delta_to_display_u8
 from thermal_toolkit.core.opencv import cv2
-from thermal_toolkit.core.qt import QImage, QMessageBox, QPixmap
+from thermal_toolkit.core.qt import QImage, QMessageBox, QPixmap, QTimer
 from thermal_toolkit.io.export import save_png, save_rgb_png
 from thermal_toolkit.reports.pipeline import save_uvc_comparison_png
 from thermal_toolkit.ui.widgets.preview import SwipeCompareWidget, UvcVideoWindow
@@ -13,12 +13,8 @@ from thermal_toolkit.uvc.recording import UvcRecordingThread
 class PreviewWindowsMixin:
     """ui / preview_windows behavior composed by the main window."""
 
-    def current_uvc_recording_view(self):
-        function_index = self.current_function_index()
-        viewer_uvc_page_index = self.FUNCTIONS.index("Single UVC Statistic")
-        dual_uvc_page_index = len(self.FUNCTIONS) - 3
-        uvc_page_index = len(self.FUNCTIONS) - 1
-        if function_index == viewer_uvc_page_index:
+    def uvc_recording_view(self, function_name):
+        if function_name == "Single UVC Statistic":
             if self.viewer_uvc_frame is None:
                 return None, None
             return (
@@ -27,20 +23,14 @@ class PreviewWindowsMixin:
                 ),
                 "Single UVC Statistic",
             )
-        if function_index == dual_uvc_page_index:
-            if self.dual_uvc_frame_a is None or self.dual_uvc_frame_b is None:
+        if function_name == "Dual UVC Compare":
+            if not self.dual_uvc_frames_ready():
                 return None, None
-            label_a, label_b = self.dual_uvc_labels()
             return (
-                UvcRecordingThread._compose_frame(
-                    self.dual_uvc_frame_a,
-                    self.dual_uvc_frame_b,
-                    label_a,
-                    label_b,
-                ),
-                "Dual UVC Recording View",
+                UvcRecordingThread.compose_multi_frame(self.dual_uvc_frames(), self.dual_uvc_labels()),
+                'UVC Comparison Recording View',
             )
-        if function_index == uvc_page_index:
+        if function_name == "UVC Algorithm Compare":
             if self.uvc_original_frame is None or self.uvc_processed_frame is None:
                 return None, None
             return (
@@ -216,40 +206,59 @@ class PreviewWindowsMixin:
         window._rescale()
 
     def open_uvc_video_window(self):
-        function_index = self.current_function_index()
-        uvc_page_indexes = {
-            self.FUNCTIONS.index("Single UVC Statistic"),
-            len(self.FUNCTIONS) - 3,
-            len(self.FUNCTIONS) - 1,
-        }
-        if function_index not in uvc_page_indexes:
-            return
-        frame, title = self.current_uvc_recording_view()
+        function_name = self.FUNCTIONS[self.current_function_index()]
+        frame, title = self.uvc_recording_view(function_name)
         if frame is None:
             return
-        if self.uvc_video_window is None:
-            self.uvc_video_window = UvcVideoWindow(self)
-        self.uvc_video_window.setWindowTitle(title)
-        self.uvc_video_window.set_bgr_frame(frame)
-        self.uvc_video_window.show()
-        self.uvc_video_window.raise_()
-        self.uvc_video_window.activateWindow()
+        window = self.uvc_video_windows.get(function_name)
+        if window is None:
+            window = UvcVideoWindow(self)
+            window.closed.connect(lambda: self.on_uvc_preview_closed(function_name))
+            self.uvc_video_windows[function_name] = window
+        window.setWindowTitle(title)
+        window.set_bgr_frame(frame)
+        window.show()
+        window.raise_()
+        window.activateWindow()
 
-    def update_uvc_video_window(self):
-        window = self.uvc_video_window
+    def update_uvc_video_window(self, function_name):
+        window = self.uvc_video_windows.get(function_name)
         if window is None or not window.isVisible():
             return
-        frame, title = self.current_uvc_recording_view()
+        frame, title = self.uvc_recording_view(function_name)
         if frame is None:
             return
         window.setWindowTitle(title)
         window.set_bgr_frame(frame)
 
-    def close_uvc_video_window(self):
-        if self.uvc_video_window is None:
+    def close_uvc_video_window(self, function_name):
+        window = self.uvc_video_windows.get(function_name)
+        if window is None:
             return
-        self.uvc_video_window.hide()
-        self.uvc_video_window.clear_frame()
+        window.hide()
+        window.clear_frame()
+
+    def on_uvc_preview_closed(self, function_name):
+        # QWidget hides the window after its close event returns.
+        QTimer.singleShot(0, lambda: self.stop_uvc_without_preview(function_name))
+
+    def stop_uvc_without_preview(self, function_name):
+        if function_name == self.FUNCTIONS[self.current_function_index()]:
+            return
+        window = self.uvc_video_windows.get(function_name)
+        if window is not None and window.isVisible():
+            return
+        if function_name == "Single UVC Statistic":
+            histogram = self.viewer_uvc_histogram_window
+            if self.viewer_uvc_worker is not None and (histogram is None or not histogram.isVisible()):
+                self.stop_uvc_viewer(log_message=False)
+        elif function_name == "Dual UVC Compare":
+            if any(worker is not None for worker in self.dual_uvc_workers()):
+                self.stop_dual_uvc_cameras(log_message=False)
+        elif function_name == "UVC Algorithm Compare" and (
+            self.uvc_worker is not None or self.uvc_processing_worker is not None
+        ):
+            self.stop_uvc_camera(log_message=False)
 
     def open_raw_histogram_window(self):
         if self.current_function_index() != self.FUNCTIONS.index("Single Image Statistics"):

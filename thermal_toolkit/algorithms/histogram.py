@@ -5,6 +5,30 @@ from thermal_toolkit.algorithms.fieldscale import FIELDSCALE_RAW14_MAX
 from thermal_toolkit.algorithms.weighted_aci import weighted_aci_clip
 
 
+def build_weighted_histogram(source, input_max, histogram_bins=0):
+    """Group integer DN for Weighted statistics without changing the source."""
+    if histogram_bins not in (0, 1024):
+        raise ValueError("Weighted Histogram Bins must be Native or 1024.")
+    levels = int(input_max) + 1
+    width = (levels + histogram_bins - 1) // histogram_bins if histogram_bins else 1
+    values = source.ravel()
+    if width > 1:
+        values = values // width
+    return np.bincount(values, minlength=(levels + width - 1) // width), width
+
+
+def _histogram_percentile(histogram, percentile):
+    """Linear percentile of integer bin counts, without expanding the samples."""
+    cumulative = np.cumsum(histogram, dtype=np.int64)
+    total = int(cumulative[-1]) if cumulative.size else 0
+    if not total:
+        return 0.0
+    rank = (total - 1) * (percentile / 100.0)
+    lower, upper = int(np.floor(rank)), int(np.ceil(rank))
+    low_dn, high_dn = np.searchsorted(cumulative, [lower, upper], side="right")
+    return float(low_dn + (high_dn - low_dn) * (rank - lower))
+
+
 def histogram_equalization_native_u8(image, input_max, exclude_zero=False):
     source = np.clip(image, 0, input_max).astype(np.int64)
     valid = source != 0 if exclude_zero else np.ones(source.shape, dtype=bool)
@@ -33,29 +57,60 @@ def histogram_equalization_native_u8(image, input_max, exclude_zero=False):
 
 def histogram_weighted_mapping_native_u8(
     image, input_max, clip_limit=2.0, redistribute=True, bright_weight=1.0,
-    bright_percentile=80.0, interval_data=None, lut_data=None, gain_limit=0,
+    bright_percentile=80.0, interval_data=None, lut_data=None, gain_limit=0, lut_only=False,
+    linear_blend=False, linear_percent=30.0, linear_range=None, balanced_background=False,
+    histogram_bins=0,
 ):
     """Map native DN to 8-bit using adjacent-bin histogram weights.
 
     For adjacent native-DN bins i and i+1:
         W(i) = H(i) + H(i+1)
     Each interval receives a fraction W(i) / sum(W) of the 0..255 output
-    range. Without redistribution the first/last populated DN map to 0/255;
-    with redistribution, input DN 0/input_max map to 0/255.
+    range. The first/last populated DN map to 0/255 before gain limiting.
     When Clip Limit is positive, the histogram is clipped
     and, when redistribute is enabled, its excess is redistributed across the
-    full input DN range, including empty bins, before weights are calculated.
-    Intervals whose midpoint is >= the selected input percentile receive bright_weight;
+    originally populated bins only; empty bins remain empty. Unallocated excess is discarded.
+    Recalculate the bright percentile from the histogram after clipping/redistribution.
+    Intervals whose midpoint is >= that DN threshold receive bright_weight;
     the modified interval weights are then normalized to the full output range.
+    Gain Limit runs after Bright Weight and automatic linear/weighted blending.
     Optional gain_limit (0.0..4.0 Gray/DN in tenths; 0 disables) caps adjacent steps of
     the rounded LUT, preserving the original lower-median DN's output brightness.
     The limited LUT is clipped to 0..255 without rescaling. Outside the mapping
     range it holds the endpoint values. Empty inputs keep their zero output;
-    constant inputs use full-range mapping when automatic redistribution is active.
+    Automatic mode blends fixed-domain linear and weighted LUTs by the ACI ratio
+    before Gain Limit (0 = linear, 1 = weighted). Manual constant inputs stay zero.
     Fractional steps accumulate in exact tenths, then round half up to uint8.
     The fractional bound applies before output rounding, not to integer pixel steps.
+    Explicit linear_blend replaces ACI's mapping blend (ACI still sets Clip).
+    Mix the rounded weighted LUT with the float scene-Min/Max linear LUT,
+    round once, then apply Gain Limit. Tiles share the full-image linear_range.
+    A constant scene's undefined Min/Max linear map is neutral gray 128.
+    For grouped statistics, interpolate the weighted curve at original DN
+    between bin centers, anchoring the endpoints to the observed DN range.
     """
+    if balanced_background:
+        from thermal_toolkit.algorithms.balanced_background import balanced_background_mapping_u8
+        return balanced_background_mapping_u8(
+            image, input_max, clip_limit, redistribute, bright_weight, bright_percentile,
+            interval_data, lut_data, gain_limit, lut_only, linear_blend, linear_percent, linear_range,
+            histogram_bins=histogram_bins)
     source = np.clip(image, 0, input_max).astype(np.int64)
+    linear_percent = float(linear_percent)
+    if not np.isfinite(linear_percent) or not 0 <= linear_percent <= 100:
+        raise ValueError("Linear Percent must be between 0 and 100.")
+    linear_blend = bool(linear_blend)
+    scene_linear = None
+    linear_info = dict(linear_blend_enabled=linear_blend, linear_percent=linear_percent,
+                       linear_min_dn=None, linear_max_dn=None, linear_gain_gray_per_dn=None)
+    if linear_blend and source.size:
+        low, high = linear_range if linear_range is not None else (int(source.min()), int(source.max()))
+        if not 0 <= low <= high <= input_max:
+            raise ValueError("Linear range must satisfy 0 <= Min <= Max <= input_max.")
+        gain = 255.0 / (high - low) if high > low else 0.0
+        scene_linear = (np.clip((np.arange(int(input_max) + 1) - low) * 255.0 / (high - low), 0, 255)
+                        if high > low else np.full(int(input_max) + 1, 128.0))
+        linear_info.update(linear_min_dn=int(low), linear_max_dn=int(high), linear_gain_gray_per_dn=gain)
     gain_limit = float(gain_limit)
     if (not np.isfinite(gain_limit) or not 0.0 <= gain_limit <= 4.0
             or not np.isclose(gain_limit * 10, round(gain_limit * 10), rtol=0, atol=1e-9)):
@@ -63,30 +118,43 @@ def histogram_weighted_mapping_native_u8(
     gain_units = int(round(gain_limit * 10))
     gain_limit = gain_units / 10.0
     gain_info = {
+        **linear_info,
         "gain_limit": gain_limit,
         "gain_limit_domain": "before_output_rounding",
+        "processing_order": ["clip", "redistribution", "bright_weight", "weighted_lut", "automatic_blend", "gain_limit"],
         "gain_anchor_dn": None,
         "gain_anchor_gray": None,
         "first_output_gray": 0,
         "last_output_gray": 0,
     }
+    if linear_blend:
+        gain_info['processing_order'][-2] = 'scene_minmax_linear_blend'
     if lut_data is not None:
         lut_data.clear()
         lut_data["lut"] = np.zeros(int(input_max) + 1, dtype=np.uint8)
     bright_weight = float(bright_weight)
-    if bright_weight not in (1.0, 1.05, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0):
-        raise ValueError("Bright weight must be 1.05 or 1.0 to 2.0 in steps of 0.1.")
+    if not np.isfinite(bright_weight) or bright_weight < 1.0:
+        raise ValueError("Bright weight must be a finite number >= 1.")
     bright_percentile = float(bright_percentile)
     if not 0.0 <= bright_percentile <= 100.0:
         raise ValueError("Bright percentile must be between 0 and 100.")
-    bright_threshold = float(np.percentile(source, bright_percentile)) if source.size else 0.0
+    # Empty/constant inputs can return before histogram processing below.
+    bright_threshold = float(source.flat[0]) if source.size else 0.0
     bright_info = {"bright_percentile": bright_percentile, "bright_threshold_dn": bright_threshold,
                    "bright_weight": bright_weight}
     clip_limit = float(clip_limit)
     if clip_limit < 0.0:
         raise ValueError("Histogram-weighted Clip Limit must be non-negative.")
-    histogram = np.bincount(source.reshape(-1), minlength=int(input_max) + 1).astype(np.int64)
+    histogram, bin_width = build_weighted_histogram(source, input_max, histogram_bins)
+    gain_info.update(histogram_bins=int(histogram.size), histogram_bin_width_dn=bin_width)
+    if lut_data is not None:
+        lut_data["histogram"] = histogram
     populated = np.flatnonzero(histogram)
+    first = int(populated[0]) if populated.size else 0
+    last = int(populated[-1]) if populated.size else 0
+    mapping_first, mapping_last = (int(source.min()), int(source.max())) if source.size and bin_width > 1 else (first, last)
+    single_group = first == last and mapping_first < mapping_last
+    gain_info['single_bin_linear_fallback'] = single_group
     histogram_peak_count = int(histogram.max()) if histogram.size else 0
     aci_info = weighted_aci_clip(source, int(populated.size))
     if aci_info is not None:
@@ -108,12 +176,16 @@ def histogram_weighted_mapping_native_u8(
             before_gain_lut=np.zeros(int(input_max) + 1, dtype=np.uint8),
             final_lut=np.zeros(int(input_max) + 1, dtype=np.uint8),
             limited_lut_float=np.zeros(int(input_max) + 1, dtype=np.float64),
+            weighted_lut=np.zeros(int(input_max) + 1, dtype=np.uint8),
+            scene_linear_lut=scene_linear,
+            histogram_bins=int(histogram.size), histogram_bin_width_dn=bin_width,
+            **linear_info,
             **bright_info,
         )
-    if populated.size <= 1 and not (aci_info is not None and redistribute):
-        return np.zeros(source.shape, dtype=np.uint8), {
-            "first_populated_dn": int(populated[0]) if populated.size else 0,
-            "last_populated_dn": int(populated[0]) if populated.size else 0,
+    if not populated.size or (mapping_first == mapping_last and aci_info is None and not linear_blend):
+        return (None if lut_only else np.zeros(source.shape, dtype=np.uint8)), {
+            "first_populated_dn": mapping_first,
+            "last_populated_dn": mapping_last,
             **gain_info,
             **bright_info,
             "total_interval_weight": 0,
@@ -125,10 +197,7 @@ def histogram_weighted_mapping_native_u8(
             "peak_ratio": peak_ratio,
         }
 
-    first = int(populated[0])
-    last = int(populated[-1])
     weighted_histogram = histogram[first:last + 1]
-    mapping_first, mapping_last = first, last
     clip_count = None
     if clip_limit > 0.0 or aci_info is not None:
         clip_count = max(
@@ -137,27 +206,48 @@ def histogram_weighted_mapping_native_u8(
                       else clip_limit * source.size / populated.size)),
         )
         if redistribute:
-            weighted_histogram = _redistribute_histogram_with_cap(histogram, clip_count)
-            mapping_first, mapping_last = 0, int(input_max)
+            weighted_histogram = _redistribute_histogram_with_cap(histogram, clip_count)[first:last + 1]
         else:
             weighted_histogram = np.minimum(weighted_histogram, clip_count)
+    bright_bin = first + _histogram_percentile(weighted_histogram, bright_percentile)
+    knots = None
+    if bin_width > 1 and first != last:
+        knots = np.arange(first, last + 1, dtype=np.float64) * bin_width + (bin_width - 1) / 2.0
+        knots[0], knots[-1] = mapping_first, mapping_last
+    bright_threshold = bright_bin
+    if knots is not None:
+        bright_threshold = float(np.interp(bright_bin - first, np.arange(knots.size), knots))
+    elif bin_width > 1:
+        bright_threshold = float(mapping_first)
+    bright_info["bright_threshold_dn"] = bright_threshold
+    if interval_data is not None:
+        interval_data.update(bright_info)
     weights = weighted_histogram[:-1] + weighted_histogram[1:]
     if interval_data is not None:
-        interval_data["original_weights"][first:last] = (
-            histogram[first:last] + histogram[first + 1:last + 1]
-        )
-        interval_data["before_bright_weights"][mapping_first:mapping_last] = weights
+        original_weights = histogram[first:last] + histogram[first + 1:last + 1]
+        before_bright_weights = weights
     if bright_weight != 1.0:
         weights = weights.astype(np.float64)
-        interval_midpoints = np.arange(mapping_first, mapping_last, dtype=np.float64) + 0.5
-        weights[interval_midpoints >= bright_threshold] *= bright_weight
-    if interval_data is not None:
-        interval_data["adjusted_weights"][mapping_first:mapping_last] = weights
+        interval_midpoints = np.arange(first, last, dtype=np.float64) + 0.5
+        bright_intervals = interval_midpoints >= bright_bin
+        if bright_weight > np.finfo(np.float64).max / max(1.0, 512.0 * float(weights.sum())):
+            # Equivalent common scaling prevents overflow at extreme finite multipliers.
+            weights[~bright_intervals] /= bright_weight
+        else:
+            weights[bright_intervals] *= bright_weight
+    if interval_data is not None and first != last:
+        dn = np.arange(mapping_first, mapping_last + 1) if knots is not None else None
+        for key, values in (("original_weights", original_weights),
+                            ("before_bright_weights", before_bright_weights),
+                            ("adjusted_weights", weights)):
+            if knots is not None:
+                values = np.diff(np.interp(dn, knots, np.r_[0, np.cumsum(values)]))
+            interval_data[key][mapping_first:mapping_last] = values
     total_weight = float(weights.sum()) if bright_weight != 1.0 else int(weights.sum())
-    if total_weight <= 0:
-        return np.zeros(source.shape, dtype=np.uint8), {
-            "first_populated_dn": first,
-            "last_populated_dn": last,
+    if total_weight <= 0 and not single_group and aci_info is None and not linear_blend:
+        return (None if lut_only else np.zeros(source.shape, dtype=np.uint8)), {
+            "first_populated_dn": mapping_first,
+            "last_populated_dn": mapping_last,
             **gain_info,
             **bright_info,
             "total_interval_weight": 0,
@@ -171,9 +261,24 @@ def histogram_weighted_mapping_native_u8(
 
     lut = np.zeros(int(input_max) + 1, dtype=np.uint8)
     cumulative = np.concatenate(([0], np.cumsum(weights, dtype=np.float64 if bright_weight != 1.0 else np.int64)))
-    mapped_range = np.rint(cumulative * 255.0 / total_weight)
+    curve = cumulative * 255.0 / (total_weight if total_weight > 0 else 1.0)
+    if single_group:
+        curve = np.linspace(0.0, 255.0, mapping_last - mapping_first + 1)
+    elif knots is not None:
+        curve = np.interp(np.arange(mapping_first, mapping_last + 1), knots, curve)
+    mapped_range = np.rint(curve)
     lut[mapping_first:mapping_last + 1] = np.clip(mapped_range, 0, 255).astype(np.uint8)
     lut[mapping_last + 1:] = 255
+    if interval_data is not None:
+        interval_data['weighted_lut'] = lut.copy()
+    if linear_blend:
+        fraction = linear_percent / 100.0
+        lut = np.clip(np.rint(fraction * scene_linear + (1.0 - fraction) * lut), 0, 255).astype(np.uint8)
+    elif aci_info is not None:
+        ratio = aci_info['aci_ratio']
+        linear = np.arange(int(input_max) + 1) * (255.0 / max(1, input_max))
+        lut = np.clip(np.rint((1.0 - ratio) * linear + ratio * lut), 0, 255).astype(np.uint8)
+        gain_info.update(aci_mapping_blend=ratio, linear_input_max=int(input_max))
     if interval_data is not None:
         interval_data["before_gain_lut"] = lut
         interval_data["limited_lut_float"] = lut.astype(np.float64)
@@ -183,7 +288,9 @@ def histogram_weighted_mapping_native_u8(
         steps = np.minimum(np.diff(lut.astype(np.int64)) * 10, gain_units)
         limited = np.concatenate(([0], np.cumsum(steps)))
         # Use an actually populated DN, including for an even number of pixels.
-        anchor = int(np.searchsorted(np.cumsum(histogram), (source.size + 1) // 2))
+        rank = (source.size - 1) // 2
+        anchor = (int(np.partition(source.ravel(), rank)[rank]) if bin_width > 1 else
+                  int(np.searchsorted(np.cumsum(histogram), rank, side="right")))
         anchor_gray = int(lut[anchor])
         limited += anchor_gray * 10 - limited[anchor]
         limited = np.clip(limited, 0, 2550)
@@ -191,14 +298,14 @@ def histogram_weighted_mapping_native_u8(
             interval_data["limited_lut_float"] = limited / 10.0
         lut = ((limited + 5) // 10).astype(np.uint8)
         gain_info.update(gain_anchor_dn=anchor, gain_anchor_gray=anchor_gray)
-    gain_info.update(first_output_gray=int(lut[first]), last_output_gray=int(lut[last]))
+    gain_info.update(first_output_gray=int(lut[mapping_first]), last_output_gray=int(lut[mapping_last]))
     if interval_data is not None:
         interval_data["final_lut"] = lut
     if lut_data is not None:
         lut_data["lut"] = lut
-    return lut[source], {
-        "first_populated_dn": first,
-        "last_populated_dn": last,
+    return (None if lut_only else lut[source]), {
+        "first_populated_dn": mapping_first,
+        "last_populated_dn": mapping_last,
         **gain_info,
         **bright_info,
         "total_interval_weight": total_weight,
@@ -209,7 +316,8 @@ def histogram_weighted_mapping_native_u8(
         "histogram_average_count": histogram_average_count,
         "peak_ratio": peak_ratio,
         "histogram_peak_after_clip": int(weighted_histogram.max()),
-        "redistribution_scope": "full_input_range" if clip_count is not None and redistribute else "none",
+        "redistribution_scope": "populated_bins"
+        if clip_count is not None and redistribute else "none",
         "mapping_first_dn": mapping_first,
         "mapping_last_dn": mapping_last,
         "discarded_histogram_count": int(source.size - weighted_histogram.sum()),
@@ -217,12 +325,13 @@ def histogram_weighted_mapping_native_u8(
 
 
 def _redistribute_histogram_with_cap(histogram, clip_count):
-    """Fill all DN bins with spare capacity, preserving the clipping cap."""
+    """Fill originally populated DN bins with spare capacity, preserving the clipping cap."""
     result = np.minimum(histogram, clip_count).astype(np.int64)
     excess = int(np.sum(histogram) - np.sum(result))
-    excess = min(excess, int(np.sum(clip_count - result)))
+    eligible = histogram > 0
+    excess = min(excess, int(np.sum((clip_count - result)[eligible])))
     while excess:
-        available = np.flatnonzero(result < clip_count)
+        available = np.flatnonzero(eligible & (result < clip_count))
         batch, remainder = divmod(excess, available.size)
         increments = np.minimum(clip_count - result[available], batch)
         if remainder:

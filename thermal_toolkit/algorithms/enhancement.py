@@ -1,6 +1,7 @@
 """algorithms / enhancement."""
 
 import numpy as np
+from thermal_toolkit.algorithms.soc_large_scale import background_soc_u8
 from thermal_toolkit.algorithms.dde import dde_domain_transform_u8
 from thermal_toolkit.algorithms.fieldscale import fieldscale_firmware_preview_u8
 from thermal_toolkit.algorithms.mapping import percentile_preview_u8, percentile_stretch_gray, limit_percentile_gain
@@ -36,13 +37,25 @@ def apply_image_algorithm(
     dde_sigma_r=51,
     dde_gain_percent=200,
     dde_num_iters=3,
-    histogram_weighted_grid=1,
-    histogram_weighted_clip=2.0,
-    histogram_weighted_redistribute=True,
-    histogram_weighted_bright_weight=1.0,
-    histogram_weighted_bright_percentile=80.0,
-    histogram_weighted_gain_limit=0,
+    histogram_weighted_grid=None,
+    histogram_weighted_clip=None,
+    histogram_weighted_redistribute=None,
+    histogram_weighted_bright_weight=None,
+    histogram_weighted_bright_percentile=None,
+    histogram_weighted_gain_limit=None,
     percentile_gain_limit=0.0,
+    background_mode="classic",
+    background_protect_extremes=False,
+    background_low_percentile=10.0,
+    background_high_percentile=90.0,
+    background_target_gray=128.0,
+    background_output_span=120.0,
+    background_max_gain=1.0,
+    large_scale_gain=0.0,
+    histogram_weighted_linear_blend=None,
+    histogram_weighted_linear_percent=None,
+    histogram_weighted_balanced_background=None,
+    histogram_weighted_simple_mode=None,
 ):
     if cv2 is None:
         raise RuntimeError("OpenCV not installed. pip install opencv-python")
@@ -50,6 +63,32 @@ def apply_image_algorithm(
         raise ValueError("Image algorithm input must be a 2D grayscale image.")
 
     details = []
+
+    if algorithm_key == "background_soc":
+        processed, info = background_soc_u8(
+            gray, input_max,
+            background_mode=background_mode,
+            background_protect_extremes=background_protect_extremes,
+            background_low_percentile=background_low_percentile,
+            background_high_percentile=background_high_percentile,
+            background_target_gray=background_target_gray,
+            background_output_span=background_output_span,
+            background_max_gain=background_max_gain,
+            large_scale_gain=large_scale_gain,
+        )
+        adaptive_details = []
+        if background_mode == "adaptive_tail":
+            adaptive_details = [
+                f"Adaptive profile={info['adaptive_profile']}; tail active={info['tail_active']}; "
+                f"knee={info['knee_dn']} DN; tail={info['tail_fraction']*100:.3f}%; "
+                f"protect highlights/shadows={bool(background_protect_extremes)}",
+                f"Display clipping: black={info['black_percent']:.4f}%; white={info['white_percent']:.4f}%",
+            ]
+        return processed, adaptive_details + [
+            f"Background + Large Scale ({background_mode}): P50={info['background_median_dn']:.3f}; "
+            f"gain={info['background_gain']:.4f}; Large Scale Gain={large_scale_gain:g}; "
+            f"SoC reference={info['reference_version']}"
+        ]
 
     if algorithm_key == "raw_percentile_preview":
         processed, vmin, vmax = percentile_preview_u8(gray)
@@ -84,15 +123,22 @@ def apply_image_algorithm(
     processed = np.ascontiguousarray(np.clip(gray, 0, 255).astype(np.uint8))
 
     if algorithm_key == "histogram_weighted":
+        # Missing values inherit Tone Mapping defaults; explicit 0/False stay valid.
+        weighted_parameters = {
+            "histogram_weighted_simple_mode": histogram_weighted_simple_mode,
+            "histogram_weighted_balanced_background": histogram_weighted_balanced_background,
+            "histogram_weighted_grid": histogram_weighted_grid,
+            "histogram_weighted_clip": histogram_weighted_clip,
+            "histogram_weighted_redistribute": histogram_weighted_redistribute,
+            "histogram_weighted_bright_weight": histogram_weighted_bright_weight,
+            "histogram_weighted_bright_percentile": histogram_weighted_bright_percentile,
+            "histogram_weighted_gain_limit": histogram_weighted_gain_limit,
+            "histogram_weighted_linear_blend": histogram_weighted_linear_blend,
+            "histogram_weighted_linear_percent": histogram_weighted_linear_percent,
+        }
         processed, mapping_details, _, _ = apply_tone_mapping(
-            processed, "histogram_weighted", 255, {
-                "histogram_weighted_grid": histogram_weighted_grid,
-                "histogram_weighted_clip": histogram_weighted_clip,
-                "histogram_weighted_redistribute": histogram_weighted_redistribute,
-                "histogram_weighted_bright_weight": histogram_weighted_bright_weight,
-                "histogram_weighted_bright_percentile": histogram_weighted_bright_percentile,
-                "histogram_weighted_gain_limit": histogram_weighted_gain_limit,
-            },
+            processed, "histogram_weighted", 255,
+            {key: value for key, value in weighted_parameters.items() if value is not None},
         )
         return processed, ["8-bit enhancement input (0..255)", mapping_details]
 

@@ -5,10 +5,13 @@ import json
 import numpy as np
 import time
 from thermal_toolkit.algorithms.fieldscale import FIELDSCALE_RAW14_MAX
+from thermal_toolkit.algorithms.balanced_background import BALANCED_BACKGROUND_TOOLTIP
+from thermal_toolkit.algorithms.histogram import build_weighted_histogram
 from thermal_toolkit.algorithms.mapping import raw_to_display_u8
+from thermal_toolkit.algorithms.raw_shift import raw_right_shift
 from thermal_toolkit.algorithms.parameters import DEFAULT_TONE_MAPPING_PARAMETERS, TONE_MAPPING_OPTIONS
-from thermal_toolkit.algorithms.pipeline import apply_algorithm_pipeline, pipeline_execution_json, pipeline_record_image
 from thermal_toolkit.algorithms.weighted_grid import weighted_tiles
+from thermal_toolkit.algorithms.pipeline import apply_algorithm_pipeline, pipeline_execution_json, pipeline_record_image
 from thermal_toolkit.algorithms.tone_mapping import apply_tone_mapping, tone_mapping_parameters
 from thermal_toolkit.analysis.quality.api import quality_analysis_manifest
 from thermal_toolkit.analysis.quality.fieldscale_iqa import image_quality_analysis, quality_text
@@ -39,8 +42,11 @@ from thermal_toolkit.reports.pipeline import save_pipeline_overview_png
 from thermal_toolkit.reports.quality import save_quality_excel, write_quality_summary
 from thermal_toolkit.ui.pipeline_editor import AlgorithmPipelineEditor
 from thermal_toolkit.ui.weighted_mapping_details import weighted_mapping_details_html
+from thermal_toolkit.ui.multiscale_controls import create_multiscale_controls, MULTISCALE_CONTROL_LABELS
+from thermal_toolkit.ui.weighted_single_scale_controls import create_weighted_simple_control
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox, QualityScoreCheckBox
 from thermal_toolkit.ui.widgets.inputs import (
+    BrightWeightSpinBox,
     FocusWheelComboBox,
     FocusWheelDoubleSpinBox,
     FocusWheelSpinBox,
@@ -63,15 +69,29 @@ class ImageAlgorithmPageMixin:
         image_input_note.setWordWrap(True)
         image_input_note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         f.addRow(image_input_note)
+        self.raw_shift_bits = FocusWheelSpinBox()
+        self.raw_shift_bits.setRange(0, 15)
+        self.raw_shift_bits.setValue(0)
+        self.raw_shift_bits.setSuffix(" bits")
+        self.raw_shift_bits.setSpecialValueText("0 (Off)")
+        shift_tip = (
+            "Right-shift native input before Tone Mapping (discard low bits). 0 disables shifting. "
+            "For example, RAW16 >> 2 changes pixel values but keeps the "
+            "16-bit Tone Mapping range of 0..65535. "
+            "Original RAW and reference analysis are preserved."
+        )
+        self.raw_shift_bits.setToolTip(shift_tip)
         self.raw_input_mapping_combo = FocusWheelComboBox()
         for mapping_name, mapping_key in TONE_MAPPING_OPTIONS:
             self.raw_input_mapping_combo.addItem(mapping_name, mapping_key)
+        self.raw_input_mapping_combo.setCurrentIndex(
+            self.raw_input_mapping_combo.findData("histogram_weighted"))
         self.raw_input_mapping_combo.setSizePolicy(
             QSizePolicy.Expanding, QSizePolicy.Fixed
         )
         self.raw_input_mapping_note = QLabel(
             "Tone Mapping is the single native-DN to 8-bit conversion stage. "
-            "All Algorithm Pipeline steps below receive its 8-bit output."
+            "The selected Tone Mapping produces the input to the 8-bit Enhancement Pipeline."
         )
         self.raw_input_mapping_note.setWordWrap(True)
         self.raw_input_mapping_note.setSizePolicy(
@@ -118,20 +138,18 @@ class ImageAlgorithmPageMixin:
         self.tone_histogram_weighted_bright_percentile.setRange(0.0, 100.0)
         self.tone_histogram_weighted_bright_percentile.setDecimals(1)
         self.tone_histogram_weighted_bright_percentile.setSingleStep(1.0)
-        self.tone_histogram_weighted_bright_percentile.setValue(80.0)
+        self.tone_histogram_weighted_bright_percentile.setValue(
+            DEFAULT_TONE_MAPPING_PARAMETERS["histogram_weighted"]["histogram_weighted_bright_percentile"]
+        )
         self.tone_histogram_weighted_bright_percentile.setToolTip(
-            "Input percentile defining the bright threshold (0..100). "
-            "For example, 80 uses P80 before clipping; calculated independently "
+            "Percentile of the histogram after Clip/Redistribution defining the bright threshold (0..100). "
+            "For example, 80 uses the processed histogram's P80; calculated independently "
             "in each tile when Grid > 1."
         )
-        self.tone_histogram_weighted_bright_weight = QComboBox()
-        for weight in (1.0, 1.05, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0):
-            self.tone_histogram_weighted_bright_weight.addItem(
-                "1 (Off)" if weight == 1.0 else f"{weight:g}", weight
-            )
+        self.tone_histogram_weighted_bright_weight = BrightWeightSpinBox()
         self.tone_histogram_weighted_bright_weight.setToolTip(
             "Multiply interval weights at or above the selected input percentile, "
-            "then renormalize to 0..255. 1 preserves the original mapping."
+            "then normalize to 0..255 before Gain Limit. Enter any finite value >= 1; no fixed upper limit. 1 preserves the original mapping."
         )
         self.tone_histogram_weighted_grid = FocusWheelSpinBox()
         self.tone_histogram_weighted_gain_limit = FocusWheelDoubleSpinBox()
@@ -140,8 +158,8 @@ class ImageAlgorithmPageMixin:
         self.tone_histogram_weighted_gain_limit.setSingleStep(0.1)
         self.tone_histogram_weighted_gain_limit.setSpecialValueText("0.0 (Off)")
         self.tone_histogram_weighted_gain_limit.setToolTip(
-            "Limit the final LUT increase per 1 native DN. Off preserves the original output. "
-            "Keep the original brightness at the lower-median DN; do not stretch again. "
+            "Limit the final LUT increase per 1 native DN after Bright Weight. Off disables limiting. "
+            "Keep lower-median brightness without rescaling after limiting. "
             "With Grid > 1, limit each tile before interpolation. This does not bound "
             "brightness differences between tiles or later enhancement steps."
             " Enter 0.0..4.0 in steps of 0.1. Fractions accumulate before rounding; "
@@ -158,10 +176,30 @@ class ImageAlgorithmPageMixin:
         self.tone_histogram_weighted_clip.setDecimals(1)
         self.tone_histogram_weighted_clip.setSingleStep(0.1)
         self.tone_histogram_weighted_clip.setValue(2.0)
-        self.tone_histogram_weighted_redistribute = QualityScoreCheckBox("Redistribute Clipped Pixels")
+        self.tone_histogram_weighted_balanced_background = QualityScoreCheckBox("Balanced Background（平衡背景）")
+        self.tone_histogram_weighted_balanced_background.setMinimumWidth(0)
+        self.tone_histogram_weighted_balanced_background.setToolTip(BALANCED_BACKGROUND_TOOLTIP)
+        self.tone_histogram_weighted_linear_blend = QualityScoreCheckBox("Blend Linear (Scene Min/Max)")
+        self.tone_histogram_weighted_linear_blend.setMinimumWidth(0)
+        self.tone_histogram_weighted_linear_blend.setToolTip(
+            "Blend the weighted LUT with a linear LUT from the full image's Min/Max. "
+            "Replaces Automatic Clip's mapping blend; Automatic Clip still controls Clip. "
+            "Gain Limit is applied after mixing. A constant scene's linear result is 128."
+        )
+        self.tone_histogram_weighted_linear_percent = FocusWheelDoubleSpinBox()
+        self.tone_histogram_weighted_linear_percent.setRange(0.0, 100.0)
+        self.tone_histogram_weighted_linear_percent.setDecimals(1)
+        self.tone_histogram_weighted_linear_percent.setSingleStep(1.0)
+        self.tone_histogram_weighted_linear_percent.setSuffix(" %")
+        self.tone_histogram_weighted_linear_percent.setToolTip(
+            "0% = weighted LUT; 100% = scene-Min/Max linear LUT, before Gain Limit. "
+            "Final LUT = round(p * linear + (1-p) * weighted); p = Linear Percent / 100."
+        )
+        self.tone_histogram_weighted_redistribute = QualityScoreCheckBox("Redistribute")
+        self.tone_histogram_weighted_redistribute.setMinimumWidth(0)
         self.tone_histogram_weighted_redistribute.setChecked(True)
         self.tone_histogram_weighted_redistribute.setToolTip(
-            "Distribute excess across the full input DN range, including empty levels, below the "
+            "Distribute excess into the originally populated levels below the "
             "clip count. The clipping cap is preserved. "
             "Discard any excess that cannot fit. Uncheck to discard all excess."
         )
@@ -219,81 +257,40 @@ class ImageAlgorithmPageMixin:
             "border-radius:5px; padding:7px;"
         )
         self.tone_mapping_reset = QPushButton("Reset Mapping Parameters")
-        self.tone_plateau_weight_mode = FocusWheelComboBox()
-        self.tone_plateau_weight_mode.addItem("Adjacent Bins: H'(i) + H'(i+1)", "adjacent")
-        self.tone_plateau_weight_mode.addItem("Single Bin: H'(i)", "single")
-        self.tone_plateau_weight_mode.setToolTip(
-            "Choose the weight of each native-DN interval i to i+1 after plateau processing. "
-            "Single Bin uses only the left bin H'(i), without H'(i+1). "
-            "Both modes normalize over the observed input range after optional Bright Weight "
-            "and before Gain Limit; this is interval weighting, not an inclusive HE CDF."
+        self.tone_plateau_window = FocusWheelSpinBox()
+        self.tone_plateau_window.setRange(3, 101)
+        self.tone_plateau_window.setSingleStep(2)
+        self.tone_plateau_window.setValue(5)
+        self.tone_plateau_window.setToolTip(
+            "Odd peak-search window on the nonzero histogram. Liang et al. (2012) uses 5. "
+            "Upper = mean local peaks; Lower = min(pixel count, Upper * populated levels) / input levels."
         )
-        self.tone_plateau_upper = FocusWheelDoubleSpinBox()
-        self.tone_plateau_lower = FocusWheelDoubleSpinBox()
-        for widget, low, high, default in (
-            (self.tone_plateau_upper, 0.1, 100.0, 1.0),
-            (self.tone_plateau_lower, 0.0, 1.0, 0.1),
-        ):
-            widget.setRange(low, high)
-            widget.setDecimals(2)
-            widget.setSingleStep(0.05)
-            widget.setValue(default)
-            widget.setToolTip(
-                "Multiplier of pixel count / populated levels in the original input. "
-                "Counts round half up. Lower must not exceed Upper; 0 disables the lower floor."
-            )
-        self.tone_plateau_redistribute = QualityScoreCheckBox("Redistribute Within Populated Bins")
-        self.tone_plateau_redistribute.setChecked(False)
-        self.tone_plateau_redistribute.setToolTip(
-            "Redistribute upper-clipped counts only into originally populated bins below "
-            "the upper threshold. Empty bins remain empty. Discard excess that cannot fit; "
-            "apply the lower floor afterward. Off discards all upper-clipped counts."
-        )
-        self.tone_plateau_gain_limit = FocusWheelDoubleSpinBox()
-        self.tone_plateau_gain_limit.setRange(0.0, 4.0)
-        self.tone_plateau_gain_limit.setDecimals(1)
-        self.tone_plateau_gain_limit.setSingleStep(0.1)
-        self.tone_plateau_gain_limit.setSpecialValueText("0.0 (Off)")
-        self.tone_plateau_gain_limit.setToolTip(
-            "Limit the final LUT increase per native DN after plateau mapping. "
-            "Preserve the original lower-median DN's output brightness; "
-            "do not stretch again. 0.0 disables the limit. Fractional limits accumulate "
-            "before 8-bit rounding. Start with 0.2 Gray/DN for uniform blackbody images."
-        )
-        self.tone_plateau_bright_percentile = FocusWheelDoubleSpinBox()
-        self.tone_plateau_bright_percentile.setRange(0.0, 100.0)
-        self.tone_plateau_bright_percentile.setDecimals(1)
-        self.tone_plateau_bright_percentile.setSingleStep(1.0)
-        self.tone_plateau_bright_percentile.setValue(80.0)
-        self.tone_plateau_bright_percentile.setToolTip(
-            "Percentile of the original input before "
-            "plateau processing or weighting. Interval midpoints at/above this DN receive Bright Weight."
-        )
-        self.tone_plateau_bright_weight = FocusWheelComboBox()
-        for weight in (1.0, 1.05, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0):
-            self.tone_plateau_bright_weight.addItem("1 (Off)" if weight == 1.0 else f"{weight:g}", weight)
-        self.tone_plateau_bright_weight.setToolTip(
-            "Multiply bright interval weights after plateau processing, then renormalize "
-            "over the observed input range before Gain Limit. 1 preserves the unweighted mapping."
+        self.tone_histogram_weighted_simple_mode = create_weighted_simple_control()
+        self.tone_histogram_weighted_bins = FocusWheelComboBox()
+        self.tone_histogram_weighted_bins.addItem("Native (1 bin per DN)", 0)
+        self.tone_histogram_weighted_bins.addItem("1024 bins", 1024)
+        self.tone_histogram_weighted_bins.setToolTip(
+            "Group histogram counts only (16 DN per bin on RAW14). "
+            "Interpolate the map at original DN before rounding to 8-bit. "
+            "Inputs with at most 1024 levels always use their native histogram."
         )
         self.tone_mapping_parameter_widgets = {
-            "plateau_bright_weight": self.tone_plateau_bright_weight,
-            "plateau_bright_percentile": self.tone_plateau_bright_percentile,
-            "plateau_gain_limit": self.tone_plateau_gain_limit,
-            "plateau_weight_mode": self.tone_plateau_weight_mode,
-            "plateau_upper": self.tone_plateau_upper,
-            "plateau_lower": self.tone_plateau_lower,
-            "plateau_redistribute": self.tone_plateau_redistribute,
+            "histogram_weighted_bins": self.tone_histogram_weighted_bins,
+            "histogram_weighted_simple_mode": self.tone_histogram_weighted_simple_mode,
+            "plateau_window": self.tone_plateau_window,
             "black_dn": self.tone_black_dn,
             "white_dn": self.tone_white_dn,
             "low_percentile": self.tone_low_percentile,
             "high_percentile": self.tone_high_percentile,
             "percentile_gain_limit": self.tone_percentile_gain_limit,
             "histogram_weighted_grid": self.tone_histogram_weighted_grid,
+            "histogram_weighted_balanced_background": self.tone_histogram_weighted_balanced_background,
             "histogram_weighted_clip": self.tone_histogram_weighted_clip,
             "histogram_weighted_redistribute": self.tone_histogram_weighted_redistribute,
             "histogram_weighted_bright_weight": self.tone_histogram_weighted_bright_weight,
             "histogram_weighted_bright_percentile": self.tone_histogram_weighted_bright_percentile,
+            "histogram_weighted_linear_blend": self.tone_histogram_weighted_linear_blend,
+            "histogram_weighted_linear_percent": self.tone_histogram_weighted_linear_percent,
             "histogram_weighted_gain_limit": self.tone_histogram_weighted_gain_limit,
             "clahe_clip": self.tone_clahe_clip,
             "clahe_grid": self.tone_clahe_grid,
@@ -304,6 +301,8 @@ class ImageAlgorithmPageMixin:
             "message_passing_iterations": self.tone_fieldscale_message_iterations,
             "max_local_gain": self.tone_fieldscale_max_local_gain,
         }
+        self.tone_multiscale_controls = create_multiscale_controls(self)
+        self.tone_mapping_parameter_widgets.update(self.tone_multiscale_controls)
         # Initialize from the same defaults used by Reset and library Tone Mapping.
         # Signals are connected below, after all parameter controls are ready.
         for mapping_key in ("histogram_weighted", "weighted_plateau"):
@@ -316,24 +315,25 @@ class ImageAlgorithmPageMixin:
                 else:
                     widget.setValue(value)
         self.tone_mapping_parameter_rows = {}
-        for label, key in (
-            ("Histogram Interval Weight", "plateau_weight_mode"),
-            ("Upper Plateau (x Populated-bin Average)", "plateau_upper"),
-            ("Lower Plateau (x Populated-bin Average)", "plateau_lower"),
-            ("Redistribution", "plateau_redistribute"),
-            ("Bright Threshold Percentile", "plateau_bright_percentile"),
-            ("Bright Weight", "plateau_bright_weight"),
-            ("Gain Limit (Gray / DN)", "plateau_gain_limit"),
+        parameter_order = {key: index for index, key in enumerate(
+            DEFAULT_TONE_MAPPING_PARAMETERS["histogram_weighted"])}
+        for label, key in sorted((
+            ("Histogram Bins", "histogram_weighted_bins"),
+            ("Brightness + Local Contrast", "histogram_weighted_simple_mode"),
+            ("Peak Search Window (odd; paper: 5)", "plateau_window"),
             ("Black DN", "black_dn"),
             ("White DN", "white_dn"),
             ("Low Percentile", "low_percentile"),
             ("High Percentile", "high_percentile"),
             ("Gain Limit (Gray / DN)", "percentile_gain_limit"),
             ("Weighted Mapping Grid Size", "histogram_weighted_grid"),
+            ("Background Balance", "histogram_weighted_balanced_background"),
             ("Histogram-weighted Clip Limit (Unique Levels)", "histogram_weighted_clip"),
             ("Clip Redistribution", "histogram_weighted_redistribute"),
             ("Bright Threshold Percentile", "histogram_weighted_bright_percentile"),
             ("Bright Weight", "histogram_weighted_bright_weight"),
+            ("Linear Mixing", "histogram_weighted_linear_blend"),
+            ("Linear Percent", "histogram_weighted_linear_percent"),
             ("Gain Limit (Gray / DN)", "histogram_weighted_gain_limit"),
             ("CLAHE Clip Limit (Tile Unique Levels)", "clahe_clip"),
             ("CLAHE Grid Size", "clahe_grid"),
@@ -343,12 +343,15 @@ class ImageAlgorithmPageMixin:
             ("Message Passing Distance", "message_passing_distance"),
             ("Message Passing Iterations", "message_passing_iterations"),
             ("Max Local Gain", "max_local_gain"),
-        ):
+        ) + MULTISCALE_CONTROL_LABELS, key=lambda spec: parameter_order.get(spec[1], len(parameter_order))):
             row = QWidget()
             row_layout = QVBoxLayout(row)
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.setSpacing(4)
-            row_layout.addWidget(QLabel(label))
+            label_widget = QLabel(label)
+            label_widget.setWordWrap(True)
+            label_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            row_layout.addWidget(label_widget)
             row_layout.addWidget(self.tone_mapping_parameter_widgets[key])
             self.tone_mapping_parameter_layout.addWidget(row)
             self.tone_mapping_parameter_rows[key] = row
@@ -356,9 +359,10 @@ class ImageAlgorithmPageMixin:
         self.tone_mapping_parameter_layout.addWidget(self.tone_mapping_reset)
         self.raw_pipeline_editor = AlgorithmPipelineEditor(
             allow_step_algorithm_change=False,
-            title_text="8-bit Enhancement Pipeline (top to bottom)",
+            title_text="8-bit Enhancement Pipeline",
             title_pixel_size=19,
         )
+        # Keep enhancement stages empty so users can add Gamma or other steps.
         self.raw_left_preview_stage_combo = FocusWheelComboBox()
         self.raw_preview_stage_combo = FocusWheelComboBox()
         for combo in (
@@ -367,7 +371,8 @@ class ImageAlgorithmPageMixin:
         ):
             combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         f.addRow("RAW / Image File", self.raw_algorithm_file)
-        f.addRow("RAW to 8-bit Tone Mapping", self.raw_input_mapping_combo)
+        f.addRow("Right Shift", self.raw_shift_bits)
+        f.addRow("Tone Mapping", self.raw_input_mapping_combo)
         f.addRow(self.raw_input_mapping_note)
         f.addRow(self.tone_mapping_parameter_group)
         comparison_section = QWidget()
@@ -435,19 +440,18 @@ class ImageAlgorithmPageMixin:
         self.raw_algorithm_file.edit.returnPressed.connect(
             self.auto_preview_raw_algorithm
         )
+        self.raw_shift_bits.valueChanged.connect(self.update_raw_pipeline_ui)
         self.raw_input_mapping_combo.currentIndexChanged.connect(
             self.update_raw_pipeline_ui
         )
         for widget in (
             self.tone_black_dn,
-            self.tone_plateau_upper,
-            self.tone_plateau_lower,
-            self.tone_plateau_gain_limit,
-            self.tone_plateau_bright_percentile,
+            self.tone_plateau_window,
             self.tone_white_dn,
             self.tone_low_percentile,
             self.tone_high_percentile,
             self.tone_percentile_gain_limit,
+            self.tone_histogram_weighted_linear_percent,
             self.tone_histogram_weighted_grid,
             self.tone_histogram_weighted_clip,
             self.tone_histogram_weighted_bright_percentile,
@@ -459,11 +463,10 @@ class ImageAlgorithmPageMixin:
             self.tone_fieldscale_message_iterations,
         ):
             widget.valueChanged.connect(self.update_raw_pipeline_ui)
+        self.tone_histogram_weighted_linear_blend.toggled.connect(self.update_raw_pipeline_ui)
+        self.tone_histogram_weighted_balanced_background.toggled.connect(self.update_raw_pipeline_ui)
         self.tone_histogram_weighted_redistribute.toggled.connect(self.update_raw_pipeline_ui)
-        self.tone_plateau_redistribute.toggled.connect(self.update_raw_pipeline_ui)
-        self.tone_plateau_weight_mode.currentIndexChanged.connect(self.update_raw_pipeline_ui)
-        self.tone_plateau_bright_weight.currentIndexChanged.connect(self.update_raw_pipeline_ui)
-        self.tone_histogram_weighted_bright_weight.currentIndexChanged.connect(
+        self.tone_histogram_weighted_bright_weight.valueChanged.connect(
             self.update_raw_pipeline_ui
         )
         self.tone_histogram_weighted_gain_limit.valueChanged.connect(
@@ -475,10 +478,15 @@ class ImageAlgorithmPageMixin:
         self.tone_fieldscale_max_local_gain.currentIndexChanged.connect(
             self.update_raw_pipeline_ui
         )
+        for widget in self.tone_multiscale_controls.values():
+            if isinstance(widget, QComboBox):
+                widget.currentIndexChanged.connect(self.update_raw_pipeline_ui)
+            else:
+                widget.valueChanged.connect(self.update_raw_pipeline_ui)
+        self.tone_histogram_weighted_simple_mode.currentIndexChanged.connect(self.update_raw_pipeline_ui)
+        self.tone_histogram_weighted_bins.currentIndexChanged.connect(self.update_raw_pipeline_ui)
         self.tone_mapping_reset.clicked.connect(self.reset_tone_mapping_parameters)
-        self.raw_pipeline_editor.pipeline_changed.connect(
-            self.update_raw_pipeline_ui
-        )
+        self.raw_pipeline_editor.pipeline_changed.connect(self.update_raw_pipeline_ui)
         self.raw_preview_stage_combo.currentIndexChanged.connect(
             self.update_raw_stage_preview
         )
@@ -522,7 +530,18 @@ class ImageAlgorithmPageMixin:
         ):
             self.auto_preview_raw_algorithm()
 
+    def shifted_tone_mapping_input(self, raw, info):
+        bits = self.raw_shift_bits.value()
+        shifted, maximum = raw_right_shift(raw, info["value_max"], bits)
+        shifted_info = dict(info, value_max=maximum)
+        return shifted, shifted_info, bits
+
     def configure_tone_mapping_input_range(self, info, source=None):
+        self.raw_shift_bits.blockSignals(True)
+        self.raw_shift_bits.setMaximum(max(1, int(info["bit_depth"]) - 1))
+        self.raw_shift_bits.blockSignals(False)
+        if source is not None:
+            source, info, _ = self.shifted_tone_mapping_input(source, info)
         value_max = max(1, int(info["value_max"]))
         previous_max = getattr(self, "_tone_mapping_input_max", None)
         previous_white = self.tone_white_dn.value()
@@ -541,18 +560,20 @@ class ImageAlgorithmPageMixin:
             source_values = np.clip(source, 0, value_max).astype(
                 np.int64, copy=False
             )
-            source_histogram = np.bincount(
-                source_values.reshape(-1), minlength=value_max + 1
-            )
+            hist_bins = self.tone_histogram_weighted_bins.currentData()
+            source_histogram, _ = build_weighted_histogram(source_values, value_max, hist_bins)
             histogram_peak = int(source_histogram.max())
             unique_levels = int(np.count_nonzero(source_histogram))
             histogram_average = source_values.size / unique_levels
             peak_ratio = histogram_peak / histogram_average
             grid = self.tone_histogram_weighted_grid.value()
+            if (self.tone_histogram_weighted_balanced_background.isChecked()
+                    or self.tone_histogram_weighted_simple_mode.currentData() != 'off'):
+                grid = 1
             if grid > 1:
                 peak_ratio = 0.0
                 for _, _, tile in weighted_tiles(source_values, grid):
-                    histogram = np.bincount(tile.ravel(), minlength=value_max + 1)
+                    histogram, _ = build_weighted_histogram(tile, value_max, hist_bins)
                     tile_ratio = histogram.max() * np.count_nonzero(histogram) / histogram.sum()
                     peak_ratio = max(peak_ratio, float(tile_ratio))
             maximum_clip_limit = max(
@@ -585,10 +606,11 @@ class ImageAlgorithmPageMixin:
         self.tone_histogram_weighted_clip.setEnabled(not automatic_clip)
         method = self.raw_input_mapping_combo.currentData() or "linear"
         visible_keys = {
+            "multiscale": set(DEFAULT_TONE_MAPPING_PARAMETERS["multiscale"]),
             "weighted_plateau": set(DEFAULT_TONE_MAPPING_PARAMETERS["weighted_plateau"]),
             "linear": {"black_dn", "white_dn"},
             "percentile": {"low_percentile", "high_percentile", "percentile_gain_limit"},
-            "histogram_weighted": {"histogram_weighted_grid", "histogram_weighted_clip", "histogram_weighted_redistribute", "histogram_weighted_bright_weight", "histogram_weighted_bright_percentile", "histogram_weighted_gain_limit"},
+            "histogram_weighted": set(DEFAULT_TONE_MAPPING_PARAMETERS["histogram_weighted"]),
             "clahe": {"clahe_clip", "clahe_grid"},
             "fieldscale": {
                 "grid_count", "les_distance", "les_threshold_raw14",
@@ -598,9 +620,6 @@ class ImageAlgorithmPageMixin:
         }.get(method, set())
         for key, row in self.tone_mapping_parameter_rows.items():
             self.tone_mapping_parameter_group.set_body_widget_visible(row, key in visible_keys)
-        self.tone_mapping_parameter_rows["plateau_bright_percentile"].setEnabled(
-            self.tone_plateau_bright_weight.currentData() != 1.0
-        )
         fieldscale_local_controls_enabled = (
             self.tone_fieldscale_grid.currentData() != 1
         )
@@ -615,61 +634,83 @@ class ImageAlgorithmPageMixin:
             automatic_clip or self.tone_histogram_weighted_clip.value() > 0
         )
         self.tone_mapping_parameter_rows["histogram_weighted_bright_percentile"].setEnabled(
-            self.tone_histogram_weighted_bright_weight.currentData() != 1.0
+            self.tone_histogram_weighted_bright_weight.value() != 1.0
         )
+        self.tone_mapping_parameter_rows["histogram_weighted_linear_percent"].setEnabled(
+            self.tone_histogram_weighted_linear_blend.isChecked()
+            and not self.tone_histogram_weighted_balanced_background.isChecked()
+        )
+        balanced = self.tone_histogram_weighted_balanced_background.isChecked()
+        simple = self.tone_histogram_weighted_simple_mode.currentData() != 'off'
+        self.tone_histogram_weighted_simple_mode.setEnabled(not balanced)
+        self.tone_histogram_weighted_balanced_background.setEnabled(not simple)
+        self.tone_mapping_parameter_rows['histogram_weighted_grid'].setEnabled(not balanced and not simple)
+        self.tone_mapping_parameter_rows['histogram_weighted_linear_blend'].setEnabled(not balanced)
         descriptions = {
+            "multiscale": (
+                "Split native input into a brightness base, two medium-scale bands and fine detail. "
+                "Map the base separately, lift shadows/midtones, then recombine bounded detail "
+                "with smooth highlight/shadow headroom. Medium Background Lift matches the "
+                "brighter-background prototype. No tiles, subject masks or added sharpening. "
+                "Manual uses actual input DN with fixed thresholds/gains. Auto (Scene + Noise) "
+                "adapts the DN scale to scene P1/P99 and a spatial noise proxy; effective "
+                "native-DN thresholds are reported below. No temporal adaptation is applied."
+            ),
             "weighted_plateau": (
-                "Global Double Plateau mapping using "
-                "the observed input minimum/maximum. Upper/Lower thresholds "
-                "scale with pixel count / populated levels of the original input. The lower "
-                "floor and optional redistribution affect populated bins only; empty bins remain "
-                "empty. Interval weights use either H'(i)+H'(i+1) or only the left bin H'(i), "
-                "and are normalized over the observed input range only; this is not an inclusive HE CDF. "
-                "Bright Weight multiplies intervals whose midpoint is at/above the selected "
-                "original-input percentile before normalization and Gain Limit. "
-                "Independent of Setting > Weighted mapping Automatic Clip. Constant input "
-                "ranges output 128. Gain Limit optionally caps the final LUT's adjacent-DN "
-                "increase while preserving original lower-median brightness; "
-                "no rescaling after limiting. Fractional bounds apply before 8-bit rounding."
+                "Liang et al. (2012) ADPHE. Search local peaks in the nonzero histogram "
+                "with an odd window (paper: 5). Upper = mean peak counts; "
+                "Lower = min(N, Upper * L) / M. Clamp nonzero bins between these thresholds, "
+                "discard clipped counts, and map the inclusive CDF in the original gray-level domain. "
+                "Convert the native result to 8-bit for display. No CDF-min subtraction or additional "
+                "weighting/gain limit. When no complete-window peak exists, use the global peak "
+                "and report the fallback. A constant input maps to white. "
+                "Independent of Setting > Weighted mapping Automatic Clip."
             ),
             "linear": "Original values between Black DN and White DN are mapped linearly to 0..255.",
             "percentile": "Percentiles are calculated from original values. Gain Limit optionally caps the stretch per native DN, preserving lower-median brightness without rescaling to the full range; fractional limits apply before 8-bit rounding.",
-            "histogram_weighted": "Grid 1 uses the global mapping; larger grids use per-tile histograms, clipping and bright percentiles with bilinear LUT interpolation. Edge pixels pad incomplete tiles. Adjacent native-DN histogram bins are weighted by W(i)=H(i)+H(i+1). Clip Limit 0 keeps the original histogram; positive values use pixel count / Unique Levels and the maximum is at least 2, or the largest tile PeakRatio rounded up to 0.1 if higher. Redistribution fills all input DN levels, including empty levels, below the cap. Unallocated excess is discarded. Intervals at or above the selected original input percentile receive the selected Bright Weight, then all weights are normalized by their actual sum.",
+            "histogram_weighted": "Grid 1 uses the global mapping; larger grids use per-tile histograms, clipping and bright percentiles with bilinear LUT interpolation. Edge pixels pad incomplete tiles. Adjacent native-DN histogram bins are weighted by W(i)=H(i)+H(i+1). Clip Limit 0 keeps the original histogram; positive values use pixel count / Unique Levels and the maximum is at least 2, or the largest tile PeakRatio rounded up to 0.1 if higher. Redistribution fills only originally populated levels below the cap; empty levels remain empty. Unallocated excess is discarded. Bright Weight recalculates the selected percentile from the histogram after Clip/Redistribution and reweights intervals at or above that DN threshold before normalization to 0..255. Optional Linear Mixing uses full-image Min/Max and replaces automatic mapping blending. Gain Limit is applied last.",
             "clahe": "CLAHE calculates each tile independently. Clip Limit 0 disables histogram clipping; positive values use Clip Limit x tile pixel count / that tile's Unique Levels, then redistribute excess across all bins before tile-LUT interpolation.",
             "fieldscale": "Fieldscale receives original values and produces the 8-bit pipeline input.",
         }
         if automatic_clip:
-            descriptions['histogram_weighted'] += " Automatic Clip is enabled in Setting > Weighted mapping; the manual Clip value is overridden."
+            descriptions['histogram_weighted'] += " Automatic Clip is enabled in Setting > Weighted mapping; the manual Clip value is overridden. The selected ratio also blends fixed-domain linear mapping (ratio 0) with Weighted mapping (ratio 1) before Gain Limit."
+        if balanced:
+            descriptions['histogram_weighted'] = BALANCED_BACKGROUND_TOOLTIP
+        if simple:
+            descriptions['histogram_weighted'] += (
+                " Brightness + Local Contrast uses a global Weighted LUT followed by a brightness "
+                "curve and optional one-scale residual. Grid is bypassed. Gain Limit and the "
+                "interval CSV describe the Weighted LUT before brightness/local correction."
+            )
         self.raw_input_mapping_note.setText(
             descriptions.get(method, "")
             + (
-                " Gain Limit caps each final LUT's adjacent-DN step after weighting, "
-                "preserving its lower-median DN brightness without rescaling."
-                if method == "histogram_weighted" else ""
+                " Gain Limit caps each final LUT adjacent-DN step after Bright Weight, "
+                "preserving lower-median DN brightness without rescaling."
+                if method == "histogram_weighted" and not balanced else ""
             )
-            + " All Algorithm Pipeline steps below receive 8-bit input."
+
         )
         return method
 
     def current_tone_mapping_parameters(self):
         values = {
-            "plateau_weight_mode": self.tone_plateau_weight_mode.currentData(),
-            "plateau_upper": self.tone_plateau_upper.value(),
-            "plateau_lower": self.tone_plateau_lower.value(),
-            "plateau_redistribute": self.tone_plateau_redistribute.isChecked(),
-            "plateau_gain_limit": self.tone_plateau_gain_limit.value(),
-            "plateau_bright_weight": self.tone_plateau_bright_weight.currentData(),
-            "plateau_bright_percentile": self.tone_plateau_bright_percentile.value(),
+            "histogram_weighted_bins": self.tone_histogram_weighted_bins.currentData(),
+            "histogram_weighted_simple_mode": self.tone_histogram_weighted_simple_mode.currentData(),
+            "plateau_window": self.tone_plateau_window.value(),
             "black_dn": self.tone_black_dn.value(),
             "white_dn": self.tone_white_dn.value(),
             "low_percentile": self.tone_low_percentile.value(),
             "high_percentile": self.tone_high_percentile.value(),
             "percentile_gain_limit": self.tone_percentile_gain_limit.value(),
             "histogram_weighted_grid": self.tone_histogram_weighted_grid.value(),
+            "histogram_weighted_balanced_background": self.tone_histogram_weighted_balanced_background.isChecked(),
             "histogram_weighted_clip": self.tone_histogram_weighted_clip.value(),
             "histogram_weighted_redistribute": self.tone_histogram_weighted_redistribute.isChecked(),
-            "histogram_weighted_bright_weight": self.tone_histogram_weighted_bright_weight.currentData(),
+            "histogram_weighted_bright_weight": self.tone_histogram_weighted_bright_weight.value(),
             "histogram_weighted_bright_percentile": self.tone_histogram_weighted_bright_percentile.value(),
+            "histogram_weighted_linear_blend": self.tone_histogram_weighted_linear_blend.isChecked(),
+            "histogram_weighted_linear_percent": self.tone_histogram_weighted_linear_percent.value(),
             "histogram_weighted_gain_limit": self.tone_histogram_weighted_gain_limit.value(),
             "clahe_clip": self.tone_clahe_clip.value(),
             "clahe_grid": self.tone_clahe_grid.value(),
@@ -682,6 +723,8 @@ class ImageAlgorithmPageMixin:
                 self.tone_fieldscale_max_local_gain.currentData()
             ),
         }
+        values.update({key: widget.currentData() if isinstance(widget, QComboBox) else widget.value()
+                       for key, widget in self.tone_multiscale_controls.items()})
         method = self.raw_input_mapping_combo.currentData() or "linear"
         return {
             key: values[key]
@@ -705,16 +748,28 @@ class ImageAlgorithmPageMixin:
                 widget.setValue(value)
         self.update_raw_pipeline_ui()
 
-    def prepare_raw_pipeline_input(self, raw):
+    def prepare_raw_pipeline_input(self, raw, capture_components=False):
         method = self.sync_image_input_mapping()
         self.update_image_preview_titles()
-        info = self.raw_algorithm_info
+        raw, info, shift_bits = self.shifted_tone_mapping_input(raw, self.raw_algorithm_info)
+        self.raw_tone_mapping_input = raw
+        self.raw_tone_mapping_input_info = info
+        self.raw_shift_details = {
+            "enabled": shift_bits > 0,
+            "configured_bits": self.raw_shift_bits.value(),
+            "bits": shift_bits,
+            "input_max": self.raw_algorithm_info["value_max"],
+            "output_max": info["value_max"],
+            "output_bit_depth": info["bit_depth"],
+        }
+        self.raw_tone_mapping_stages = {}
         mapped, details, calculated, used_parameters = apply_tone_mapping(
             raw,
             method,
             info["value_max"],
             self.current_tone_mapping_parameters(),
             pad_fieldscale_input=info["source_type"] == "image",
+            stage_data=self.raw_tone_mapping_stages if capture_components else None,
         )
         self.raw_tone_mapping_calculated = calculated
         self.raw_tone_mapping_parameters = used_parameters
@@ -722,10 +777,22 @@ class ImageAlgorithmPageMixin:
             f"Input: {info['bit_depth']}-bit {info['value_name']} 0..{info['value_max']}\n"
             f"Used: {details}\nOutput: 8-bit 0..255"
         )
-        if method in ("histogram_weighted", "percentile", "weighted_plateau"):
+        if method in ("histogram_weighted", "percentile", "weighted_plateau", "multiscale"):
             calculated_text += f"; actual range {calculated['output_min']}..{calculated['output_max']}"
         if method == "histogram_weighted":
             calculated_text = weighted_mapping_details_html(info, calculated, used_parameters)
+        shift_text = f"RAW Right Shift: >> {shift_bits}; Tone Mapping input 0..{info['value_max']}"
+        if shift_bits:
+            details = shift_text + "; " + details
+            separator = "<br>" if method == "histogram_weighted" else "\n"
+            calculated_text = shift_text + separator + calculated_text
+        first = next((s for s in self.raw_pipeline_editor.stages() if s.enabled), None)
+        self.raw_background_uses_native = bool(first and first.algorithm_key == "background_soc"
+                                             and first.parameters.get("background_mode") == "adaptive_tail")
+        if self.raw_background_uses_native:
+            details = "Reference preview only; final output uses native-DN Adaptive Tail Background. " + details
+            calculated_text = ("Adaptive Tail Background uses native DN; Tone Mapping below is "
+                               "a reference preview and is bypassed for the final output.\n" + calculated_text)
         self.tone_mapping_calculated.setText(calculated_text)
         self.tone_mapping_calculated.setStyleSheet(
             "color:#c8d0d9; background:#292d33; border-left:3px solid #79afd3; "
@@ -737,20 +804,15 @@ class ImageAlgorithmPageMixin:
         if self.raw_algorithm_source is not None:
             self.configure_tone_mapping_input_range(self.raw_algorithm_info, self.raw_algorithm_source)
         self.sync_image_input_mapping()
+        self.rebuild_pipeline_preview_combo(self.raw_pipeline_editor, self.raw_left_preview_stage_combo,
+                                            include_original=True)
+        self.rebuild_pipeline_preview_combo(self.raw_pipeline_editor, self.raw_preview_stage_combo)
         self.raw_algorithm_quality_original = None
         self.raw_algorithm_quality_final = None
         if hasattr(self, "raw_algorithm_quality_labels"):
             self.update_quality_score_labels(
                 self.raw_algorithm_quality_labels, None, None
             )
-        self.rebuild_pipeline_preview_combo(
-            self.raw_pipeline_editor,
-            self.raw_left_preview_stage_combo,
-            include_original=True,
-        )
-        self.rebuild_pipeline_preview_combo(
-            self.raw_pipeline_editor, self.raw_preview_stage_combo
-        )
         if self.current_function_index() == len(self.FUNCTIONS) - 2:
             self.run_btn.setEnabled(
                 self.raw_algorithm_source is not None
@@ -766,11 +828,10 @@ class ImageAlgorithmPageMixin:
                 self.prepare_raw_pipeline_input(self.raw_algorithm_source)
             )
             final_image, records = apply_algorithm_pipeline(
-                pipeline_input,
-                self.raw_pipeline_editor.stages(),
-                input_max=input_max, allow_empty=True,
-                pad_fieldscale_input=self.raw_algorithm_info["source_type"] == "image",
-            )
+                pipeline_input, self.raw_pipeline_editor.stages(), input_max=input_max,
+                native_source=self.raw_tone_mapping_input,
+                native_input_max=self.raw_tone_mapping_input_info["value_max"],
+                allow_empty=True, pad_fieldscale_input=self.raw_algorithm_info["source_type"] == "image")
             quality_original = image_quality_analysis(
                 self.raw_algorithm_source, self.raw_algorithm_info["value_max"],
                 reference=self.raw_algorithm_source, reference_max=self.raw_algorithm_info["value_max"]
@@ -841,18 +902,14 @@ class ImageAlgorithmPageMixin:
             return self.current_original
         if selected_pipeline_index == 0:
             return self.raw_pipeline_input
-        return pipeline_record_image(
-            self.raw_pipeline_records,
-            selected_pipeline_index,
-            self.raw_pipeline_final,
-        )
+        return pipeline_record_image(self.raw_pipeline_records, selected_pipeline_index, self.raw_pipeline_final)
 
     def algorithm_image_names(self):
         kind = "RAW" if getattr(self, "raw_algorithm_info", {}).get("source_type") == "raw" else "Image"
         defaults = (
             self.raw_left_preview_stage_combo.currentText()
             or f"Original {kind} (Fixed Scale)",
-            self.raw_preview_stage_combo.currentText() or "Final Pipeline",
+            self.raw_preview_stage_combo.currentText() or "Tone Mapping Result",
         )
         return tuple(
             (custom.text().strip() or default) if combo.currentData() == "custom"
@@ -895,7 +952,7 @@ class ImageAlgorithmPageMixin:
                 return
             self.log.append(f"\n[{self.raw_algorithm_info['source_type'].title()}] Preview loaded: {raw_path}")
             self.log.append(
-                f"Pipeline preview: {self.raw_pipeline_editor.summary()}"
+                f"Tone Mapping preview: {self.raw_input_mapping_combo.currentText()}"
             )
             self.log.append("Image Quality A: " + quality_text(self.raw_algorithm_quality_original))
             self.log.append("Image Quality B: " + quality_text(self.raw_algorithm_quality_final))
@@ -914,17 +971,15 @@ class ImageAlgorithmPageMixin:
         self.configure_tone_mapping_input_range(self.raw_algorithm_info, raw)
         self.update_raw_algorithm_statistics(raw)
         raw8 = raw_to_display_u8(raw, self.raw_algorithm_info["value_max"])
-        stages = self.raw_pipeline_editor.stages()
-        pipeline_input, input_max, mapping_details = (
-            self.prepare_raw_pipeline_input(raw)
-        )
         total_started = time.perf_counter()
-        processed, records = apply_algorithm_pipeline(
-            pipeline_input,
-            stages,
-            input_max=input_max, allow_empty=True,
-            pad_fieldscale_input=self.raw_algorithm_info["source_type"] == "image",
+        pipeline_input, input_max, mapping_details = (
+            self.prepare_raw_pipeline_input(raw, capture_components=True)
         )
+        processed, records = apply_algorithm_pipeline(
+            pipeline_input, self.raw_pipeline_editor.stages(), input_max=input_max,
+            native_source=self.raw_tone_mapping_input,
+            native_input_max=self.raw_tone_mapping_input_info["value_max"],
+            allow_empty=True, pad_fieldscale_input=self.raw_algorithm_info["source_type"] == "image")
         total_ms = (time.perf_counter() - total_started) * 1000.0
 
         # Both displayed outputs are evaluated against the same native reference.
@@ -970,49 +1025,52 @@ class ImageAlgorithmPageMixin:
         if mapping_method == "histogram_weighted":
             weighted_intervals_path = out / "histogram_weighted_intervals.csv"
             save_histogram_weighted_intervals(
-                weighted_intervals_path, raw, self.raw_algorithm_info["value_max"],
+                weighted_intervals_path, self.raw_tone_mapping_input, self.raw_tone_mapping_input_info["value_max"],
                 self.raw_tone_mapping_parameters,
             )
             self.log.append(f"Saved interval ratios: {weighted_intervals_path}")
         elif mapping_method == "weighted_plateau":
             weighted_intervals_path = out / "weighted_plateau_intervals.csv"
             save_weighted_plateau_intervals(
-                weighted_intervals_path, raw, self.raw_algorithm_info["value_max"],
+                weighted_intervals_path, self.raw_tone_mapping_input, self.raw_tone_mapping_input_info["value_max"],
                 self.raw_tone_mapping_parameters,
             )
-            self.log.append(f"Saved interval ratios: {weighted_intervals_path}")
+            self.log.append(f"Saved ADPHE histogram/CDF: {weighted_intervals_path}")
         for record in records:
-            step_path = out / (
-                f"step_{record['pipeline_index']:02d}_"
-                f"{record['algorithm']}.png"
-            )
-            save_png(step_path, record["image"])
-            record["output_file"] = step_path.name
+            step_path = out / f"step_{record['pipeline_index']:02d}_{record['algorithm']}.png"
+            save_png(step_path, record['image'])
+            record['output_file'] = step_path.name
         save_png(result_path, processed)
         save_png(display_original_path, quality_original["display_u8"])
         save_png(display_final_path, quality_final["display_u8"])
 
         mapping_label = self.raw_input_mapping_combo.currentText()
+        if self.raw_background_uses_native:
+            mapping_label += " (reference only; Adaptive Background uses native DN)"
         overview_items = [
             ("00 Linear Reference", raw8, 255),
             (f"01 Tone Mapping - {mapping_label}", pipeline_input, input_max),
         ]
-        for overview_index, record in enumerate(records, start=2):
-            overview_items.append(
-                (
-                    f"{overview_index:02d} Step {record['pipeline_index']:02d} "
-                    f"{record['name']}",
-                    record["image"],
-                    255,
-                )
-            )
+        if self.raw_shift_details["enabled"]:
+            shifted_preview = raw_to_display_u8(
+                self.raw_tone_mapping_input, self.raw_tone_mapping_input_info["value_max"])
+            overview_items.insert(1, (f"RAW Right Shift >> {self.raw_shift_details['bits']}", shifted_preview, 255))
+        component_files = {}
+        for key, component in self.raw_tone_mapping_stages.items():
+            component_path = out / f"tone_component_{key}.png"
+            save_png(component_path, component)
+            component_files[key] = component_path.name
+            if key != "final":
+                overview_items.insert(-1, (f"Tone Component - {key}", component, 255))
+        for record in records:
+            overview_items.append((f"Enhancement {record['pipeline_index']}: {record['name']}", record['image'], 255))
         save_pipeline_overview_png(overview_path, overview_items)
         self.raw_algorithm_source = raw
         self.raw_pipeline_input = pipeline_input
         self.raw_pipeline_input_max = input_max
         self.raw_pipeline_final = processed
-        self.update_raw_algorithm_statistics(raw)
         self.raw_pipeline_records = records
+        self.update_raw_algorithm_statistics(raw)
         self.current_original = raw8
         self.update_image_preview_titles()
         self.update_raw_stage_preview()
@@ -1033,7 +1091,7 @@ class ImageAlgorithmPageMixin:
         self.log.append(f"Saved comparison preview: {comparison_path}")
 
         manifest = {
-            "format_version": 3,
+            "format_version": 4,
             "mode": "raw_algorithm_compare",
             "comparison_view": self.algorithm_compare_mode.currentText(),
             "swipe_position": self.dual_swipe_preview.position,
@@ -1048,7 +1106,9 @@ class ImageAlgorithmPageMixin:
             "source_info": self.raw_algorithm_info,
             "bit_depth": self.raw_algorithm_info["bit_depth"],
             "quality_profile": "Fieldscale IQA",
+            "raw_shift": dict(self.raw_shift_details),
             "tone_mapping": {
+                "used_by_pipeline": not self.raw_background_uses_native,
                 "method": mapping_method,
                 "name": self.raw_input_mapping_combo.currentText(),
                 "input_domain": "native_dn",
@@ -1056,9 +1116,14 @@ class ImageAlgorithmPageMixin:
                 "parameters": dict(self.raw_tone_mapping_parameters),
                 "calculated": dict(self.raw_tone_mapping_calculated),
                 "details": mapping_details,
-                "input_max": self.raw_algorithm_info["value_max"],
+                "input_max": self.raw_tone_mapping_input_info["value_max"],
                 "output_max": 255,
                 "output_file": mapping_path.name,
+                "components": component_files,
+                "interval_ratios_domain": (
+                    "weighted_before_brightness_and_local_contrast"
+                    if self.raw_tone_mapping_calculated.get('simple_mode') else "selected mapping"
+                ),
                 "interval_ratios_output": (
                     weighted_intervals_path.name if weighted_intervals_path else None
                 ),
@@ -1082,9 +1147,8 @@ class ImageAlgorithmPageMixin:
             "raw_analysis_excel_output": raw_analysis_excel_path.name,
             "image_analysis_excel_output": image_analysis_excel_path.name,
         }
-        for execution, record in zip(manifest["execution"], records):
-            if "output_file" in record:
-                execution["output_file"] = record["output_file"]
+        for execution, record in zip(manifest['execution'], records):
+            execution['output_file'] = record['output_file']
         analysis_metadata = {
             key: value
             for key, value in manifest.items()
@@ -1124,7 +1188,7 @@ class ImageAlgorithmPageMixin:
         with open(out / "pipeline_summary.txt", "w", encoding="utf-8") as summary:
             summary.write(f"Source: {manifest['source']}\n")
             summary.write(f"Tone Mapping: {mapping_details}\n")
-            summary.write(f"Pipeline: {self.raw_pipeline_editor.summary()}\n")
+            summary.write(f"Enhancement: {self.raw_pipeline_editor.summary()}\n")
             summary.write(f"Overview: {overview_path.name}\n")
             summary.write(
                 "Quality: Gradient/Entropy and reference-based contrast loss/TMQI; no total score.\n"
@@ -1134,12 +1198,6 @@ class ImageAlgorithmPageMixin:
             summary.write(f"Quality Excel: {quality_excel_path.name}\n")
             summary.write(f"Original RAW analysis: {raw_analysis_excel_path.name}\n")
             summary.write(f"Final 8-bit analysis: {image_analysis_excel_path.name}\n")
-            for execution in manifest["execution"]:
-                summary.write(
-                    f"Step {execution['pipeline_index']}: {execution['name']} - "
-                    f"{execution['elapsed_ms']:.3f} ms - "
-                    f"{' | '.join(execution['details'])}\n"
-                )
             summary.write(f"Pipeline Total: {total_ms:.3f} ms\n")
 
         save_quality_excel(
@@ -1165,13 +1223,6 @@ class ImageAlgorithmPageMixin:
         )
 
         self.log.append(f"Tone Mapping: {mapping_details}")
-        self.log.append(f"Pipeline: {self.raw_pipeline_editor.summary()}")
-        for record in records:
-            self.log.append(
-                f"Step {record['pipeline_index']} {record['name']}: "
-                f"{record['elapsed_ms']:.3f} ms | "
-                f"{' | '.join(record['details'])}"
-            )
         self.log.append(f"Pipeline total: {total_ms:.3f} ms")
         self.log.append("Image Quality A: " + quality_text(quality_original))
         self.log.append("Image Quality B: " + quality_text(quality_final))

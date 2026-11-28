@@ -2,9 +2,8 @@
 from datetime import datetime
 import json
 import time
-from thermal_toolkit.core.constants import DEFAULT_UVC_FPS, UVC_RECORDING_FOURCC
+from thermal_toolkit.core.constants import DEFAULT_UVC_FPS
 from thermal_toolkit.core.qt import QMessageBox
-from thermal_toolkit.io.export import save_png
 from thermal_toolkit.uvc.recording import UvcRecordingThread
 
 class DualUvcRecordingMixin:
@@ -15,22 +14,19 @@ class DualUvcRecordingMixin:
             QMessageBox.information(self, 'Recording Active', 'Dual UVC recording is already active.')
             return
         if not self.dual_uvc_frames_ready():
-            QMessageBox.information(self, 'No Dual UVC Frames', 'Start both cameras and wait for Camera A and Camera B frames.')
+            QMessageBox.information(self, 'No Dual UVC Frames', 'Start all selected cameras and wait for their frames.')
             return
-        fps_a = self.dual_uvc_actual_fps_a if 1.0 <= self.dual_uvc_actual_fps_a <= 240.0 else float(DEFAULT_UVC_FPS)
-        fps_b = self.dual_uvc_actual_fps_b if 1.0 <= self.dual_uvc_actual_fps_b <= 240.0 else float(DEFAULT_UVC_FPS)
-        recording_fps = min(fps_a, fps_b)
+        fps_values = [self.dual_uvc_get('actual_fps', key) for key in self.dual_uvc_active_keys()]
+        recording_fps = min(fps if 1.0 <= fps <= 240.0 else float(DEFAULT_UVC_FPS) for fps in fps_values)
         out = self.make_output('dual_uvc_recording')
-        file_tag_a, file_tag_b = self.dual_uvc_image_file_tags()
         video_path = out / 'dual_uvc_comparison.avi'
-        overview_path = out / '00_dual_uvc_overview.png'
+        overview_path = out / self.dual_uvc_overview_filename()
         self.save_dual_uvc_overview(overview_path)
         started_at = datetime.now().astimezone().isoformat(timespec='seconds')
-        manifest = {'format_version': 1, 'mode': 'dual_uvc_recording', 'started_at': started_at, 'pairing': 'latest-frame software pairing; not hardware synchronized', **self.dual_uvc_camera_manifest(), 'recording_fps': round(recording_fps, 3), 'recording_output': video_path.name, 'overview_output': overview_path.name}
+        manifest = {'format_version': 2, 'mode': 'dual_uvc_recording', 'started_at': started_at, 'pairing': 'latest-frame software pairing; not hardware synchronized', **self.dual_uvc_camera_manifest(), 'recording_fps': round(recording_fps, 3), 'recording_output': video_path.name, 'overview_output': overview_path.name}
         with open(out / 'recording.json', 'w', encoding='utf-8') as destination:
             json.dump(manifest, destination, ensure_ascii=False, indent=2)
-        label_a, label_b = self.dual_uvc_labels()
-        worker = UvcRecordingThread(video_path, recording_fps, self, left_label=label_a, right_label=label_b)
+        worker = UvcRecordingThread(video_path, recording_fps, self, labels=self.dual_uvc_labels())
         worker.finished.connect(self.handle_dual_uvc_recording_finished)
         worker.finished.connect(worker.deleteLater)
         self.dual_uvc_recording_worker = worker
@@ -40,7 +36,7 @@ class DualUvcRecordingMixin:
         self.dual_uvc_recording_started_perf = time.perf_counter()
         self.update_dual_uvc_button_states()
         worker.start()
-        worker.submit(self.dual_uvc_frame_a, self.dual_uvc_frame_b, self.dual_uvc_recording_started_perf)
+        worker.submit_frames(self.dual_uvc_frames(), self.dual_uvc_recording_started_perf)
 
     def write_dual_uvc_recording_summary(self, worker, reason):
         out = self.dual_uvc_recording_output_dir
@@ -48,10 +44,6 @@ class DualUvcRecordingMixin:
         if out is None or manifest is None:
             return
         stats = worker.result_summary or {}
-        name_a = manifest['camera_a']['image_name']
-        name_b = manifest['camera_b']['image_name']
-        file_tag_a = manifest['camera_a']['image_name_file_tag']
-        file_tag_b = manifest['camera_b']['image_name_file_tag']
         manifest['ended_at'] = datetime.now().astimezone().isoformat(timespec='seconds')
         manifest['stop_reason'] = reason
         manifest['success'] = worker.error_message is None and bool(stats.get('written_frames', 0))
@@ -66,7 +58,9 @@ class DualUvcRecordingMixin:
             summary.write(f"Success: {manifest['success']}\n")
             if worker.error_message:
                 summary.write(f'Error: {worker.error_message}\n')
-            summary.write(f"Images: {name_a} (index {manifest['camera_a']['camera_index']}) / {name_b} (index {manifest['camera_b']['camera_index']})\n")
+            for key in ('a', 'b', 'c', 'd')[:manifest['camera_count']]:
+                camera = manifest[f'camera_{key}']
+                summary.write(f"Camera {key.upper()}: {camera['image_name']} (index {camera['camera_index']})\n")
             summary.write(f"Recording FPS: {manifest['recording_fps']:.3f}\n")
             summary.write(f"Duration: {stats.get('duration_seconds', 0.0):.3f} s\n")
             summary.write(f"Submitted / written / duplicate frames: {stats.get('submitted_frames', 0)} / {stats.get('written_frames', 0)} / {stats.get('duplicate_frames', 0)}\n")

@@ -9,11 +9,40 @@ from unittest.mock import Mock
 import numpy as np
 
 from thermal_toolkit.core.qt import QApplication, QFormLayout, QStackedWidget, QWidget
-from thermal_toolkit.features.nuc.calibration import build_novatek_nuc_tables, apply_novatek_nuc
+from thermal_toolkit.features.nuc.calibration import (
+    apply_novatek_nuc, build_novatek_nuc_tables, build_nt533_nuc_pair,
+)
 from thermal_toolkit.features.nuc.calculation_page import NucCalculationPageMixin
 
 
 class NucTablesTests(unittest.TestCase):
+    def test_nt533_q7_ties_preserve_fractional_means(self):
+        low = np.resize(np.array([1000, 1001], dtype="<u2"), 640 * 480)
+        payload = build_nt533_nuc_pair(low.tobytes(), (low + 128).astype("<u2").tobytes())
+        k = np.frombuffer(payload, dtype="<u2", count=low.size)
+        b = np.frombuffer(payload, dtype="<i2", offset=low.nbytes)
+        self.assertTrue(np.all(k == 128))
+        np.testing.assert_array_equal(b, np.resize([1, -1], low.size))
+
+        low.fill(1000)
+        high = low + np.resize(np.array([128, 129], dtype="<u2"), low.size)
+        payload = build_nt533_nuc_pair(low.tobytes(), high.astype("<u2").tobytes())
+        self.assertEqual(payload[:4], b"\x81\0\x80\0")
+        self.assertEqual(payload[low.nbytes:low.nbytes + 4], b"\xf8\xff\0\0")
+        # Preserve valid negative sensor polarity.
+        self.assertTrue(build_nt533_nuc_pair(high.astype("<u2").tobytes(), low.tobytes()))
+
+    def test_nt533_rejects_invalid_points_and_q7_gain_rounded_to_256(self):
+        low = np.full(640 * 480, 1000, dtype="<u2")
+        for delta, error in (
+            ([0, 0], "same mean"),
+            ([128, -1], "wrong direction"),
+            ([128, 383], "Q7 range"),
+        ):
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, error):
+                high = (low + np.resize(delta, low.size)).astype("<u2")
+                build_nt533_nuc_pair(low.tobytes(), high.tobytes())
+
     def test_q8_and_q14_known_gain_and_b(self):
         low = np.array([[100, 220]], dtype=np.uint16)
         high = np.array([[300, 620]], dtype=np.uint16)

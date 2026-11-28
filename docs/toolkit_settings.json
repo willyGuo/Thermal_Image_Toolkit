@@ -5,6 +5,16 @@
     "netd_sigma": 5.0,
     "window": 9
   },
+  "terminal_bpr_calibration": {
+    "dc_sigma": 5.0,
+    "response_percent": 5.0,
+    "netd_sigma": 5.0,
+    "window": 9
+  },
+  "terminal_nuc_calibration": {
+    "average_frames": 4
+  },
+  "terminal_firmware_folder": "",
   "weighted_mapping": {
     "enabled": false,
     "range_thl": 25.0,
@@ -13,8 +23,8 @@
     "sigma_thh": 71.9,
     "ratio_mode": "max",
     "parameter_mode": "single",
-    "relative_range_thl": 0.016,
-    "relative_range_thh": 0.018
+    "relative_range_thl": 0.0157,
+    "relative_range_thh": 0.0201
   },
   "log_font_size": 17,
   "raw_input": {
@@ -32,7 +42,9 @@
   },
   "camera_mirror": {
     "camera_a": true,
-    "camera_b": false
+    "camera_b": false,
+    "camera_c": false,
+    "camera_d": false
   },
   "quality_weights": {
     "spatial": {

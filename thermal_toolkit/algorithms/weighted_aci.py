@@ -115,5 +115,9 @@ def describe_weighted_aci(info):
                  f"{info['unique_levels']} UniqueLevels={maximum:.3f} px/bin.")
     lines.append(f"Clip={minimum:g} + {ratio:.4f} * ({maximum:.3f}-{minimum:g})"
                  f"={info['aci_clip_count']:.3f} -> {info['clip_count_per_bin']} px/bin (rounded); manual Clip overridden.")
-    lines.append("The selected ratio controls histogram Clip; LUT Gain Limit below is a separate output-slope limit.")
+    if info.get('linear_blend_enabled', False):
+        lines.append("ACI mapping blend replaced by explicit Scene Min/Max Linear Percent; ACI still controls Clip.")
+    else:
+        lines.append(f"Mapping blend: {1-ratio:.4f} * fixed-domain linear LUT + {ratio:.4f} * weighted LUT before Gain Limit.")
+        lines.append("Ratio 0 uses round(input * 255 / input_max); ratio 1 uses Weighted mapping. LUT Gain Limit is applied afterward.")
     return '\n'.join(lines)

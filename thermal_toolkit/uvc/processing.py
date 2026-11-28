@@ -22,15 +22,18 @@ def process_uvc_pipeline_frame(
     first_enabled = next(
         (stage for stage in config["stages"] if stage.enabled), None
     )
-    use_native_fieldscale = (
+    use_native_mapping = (
         first_enabled is not None
-        and first_enabled.algorithm_key == "fieldscale"
+        and (first_enabled.algorithm_key == "fieldscale"
+             or (first_enabled.algorithm_key == "background_soc"
+                 and first_enabled.parameters.get("background_mode") == "adaptive_tail"))
         and original_gray.dtype.itemsize > 1
     )
-    if use_native_fieldscale:
+    if use_native_mapping:
         pipeline_input = original_gray.copy()
         pipeline_input_max = config["raw_max"]
-        preprocessing_details.append("Native DN input for first Fieldscale step")
+        label = "Fieldscale" if first_enabled.algorithm_key == "fieldscale" else "Adaptive Tail Background"
+        preprocessing_details.append(f"Native DN input for first {label} step")
     elif original_gray.dtype == np.uint8:
         pipeline_input = original_gray.copy()
     else:

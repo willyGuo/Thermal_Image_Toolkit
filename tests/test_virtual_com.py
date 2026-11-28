@@ -1,0 +1,925 @@
+"""Framed RAW reception, disk failures and end-to-end Qt fake-port integration."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+import zlib
+
+import numpy as np
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from thermal_toolkit.features.serial_terminal.protocol import (
+    Frame, FrameParser, ProtocolFault, encode_frame, RESPONSE, EVENT, RAW_BEGIN, RAW_DATA, RAW_END,
+)
+from thermal_toolkit.features.serial_terminal.raw_receiver import RawReceiver
+from thermal_toolkit.core.qt import QApplication
+from thermal_toolkit.features.serial_terminal import page as terminal
+from test_serial_terminal import FakePort, PortInfo
+
+
+def js(value):
+    return json.dumps(value).encode()
+
+
+def raw_frames(transfer=7, name="snapshot_0001_corrected_raw16_2x2.raw", session=1, link=5, request=4):
+    # Includes values above the nominal RAW12 range; transport must preserve all bits.
+    data = b"\0\0\xff\x0f\x60\xea\xff\xff"
+    metadata = {"kind": "snapshot", "stage": "corrected", "filename": name,
+                "session_id": session, "link_session": link, "width": 2, "height": 2,
+                "bytes": len(data), "format": "u16le", "container_bits": 16, "sensor_bits": 12,
+                "timestamp_us": 1234, "frame_index": 1}
+    return data, [Frame(RAW_BEGIN, request, transfer, 0, js(metadata)),
+                  Frame(RAW_DATA, request, transfer, 1, data[:3]),
+                  Frame(RAW_DATA, request, transfer, 2, data[3:]),
+                  Frame(RAW_END, request, transfer, 3, js({"bytes": len(data), "crc32": zlib.crc32(data)}))]
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_every_byte_boundary_and_binary_magic(self):
+        payload = bytes(range(256)) + b"NVC1\r\n\0"
+        wire = encode_frame(RAW_DATA, 4, 9, 2, payload)
+        for split in range(len(wire) + 1):
+            parser = FrameParser()
+            result = parser.feed(wire[:split]) + parser.feed(wire[split:])
+            self.assertEqual(result, [Frame(RAW_DATA, 4, 9, 2, payload)])
+        parser = FrameParser()
+        parts = []
+        for byte in b"[CDC Echo] hello\r\n" + wire + wire:
+            parts.extend(parser.feed(bytes([byte])))
+        self.assertEqual(b"".join(x for x in parts if isinstance(x, bytes)), b"[CDC Echo] hello\r\n")
+        self.assertEqual([x.payload for x in parts if isinstance(x, Frame)], [payload, payload])
+
+    def test_crc_resynchronization_and_bounded_length(self):
+        wire = bytearray(encode_frame(RAW_DATA, 1, 2, 1, b"abc"))
+        wire[-1] ^= 1
+        good = encode_frame(RESPONSE, 3, 0, 0, b'{"ok":true}')
+        result = FrameParser().feed(wire + good)
+        self.assertIsInstance(result[0], ProtocolFault)
+        self.assertEqual(result[0].transfer_id, 2)
+        self.assertEqual(result[-1].request_id, 3)
+        wire[20:24] = b"\xff" * 4
+        parser = FrameParser()
+        result = parser.feed(wire + good)
+        self.assertTrue(any(isinstance(x, ProtocolFault) for x in result))
+        self.assertEqual(result[-1].request_id, 3)
+        self.assertEqual(parser.buffer, b"")
+
+    def test_short_raw_payload_does_not_swallow_next_status_frame(self):
+        incomplete = encode_frame(RAW_DATA, 4, 9, 25, bytes(range(256)))[:-16]
+        status = encode_frame(RESPONSE, 6, 0, 0, b'{"ok":true,"recording":false}')
+        parser = FrameParser()
+        self.assertEqual(parser.feed(incomplete), [])
+        result = parser.feed(status)
+        self.assertEqual(result[0].transfer_id, 9)
+        self.assertIn("packet 25", result[0].message)
+        self.assertEqual(result[1], Frame(RESPONSE, 6, 0, 0, b'{"ok":true,"recording":false}'))
+
+
+class ReceiverTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "Thermal_RAW_Results"
+        self.acks, self.saved = [], []
+        self.receiver = RawReceiver(lambda *args: self.acks.append(args), lambda *args: self.saved.append(args), lambda *args: None)
+
+    def tearDown(self):
+        self.receiver.abort()
+        self.tmp.cleanup()
+
+    def feed(self, frames):
+        for frame in frames:
+            self.receiver.accept(frame, str(self.root), {"agc_weighted_clip_limit": "2.0"})
+
+    def test_recording_stop_cleans_partial_and_preserves_reason(self):
+        _, frames = raw_frames(name="frame_000029_original.raw")
+        metadata = dict(frames[0].json(), kind="recording")
+        self.feed([Frame(RAW_BEGIN, 4, 7, 0, js(metadata)), frames[1]])
+        self.assertEqual(len(list(self.root.rglob("*.part"))), 1)
+        self.receiver.event({"event": "recording", "session_id": 1, "link_session": 5,
+                             "active": False, "saved": 29, "target": 30, "reason": "USB CDC write failed"})
+        self.assertFalse(list(self.root.rglob("*.part")))
+        manifest = json.loads(next(self.root.rglob("manifest.json")).read_text())
+        self.assertEqual(manifest["interrupted_reason"], "USB CDC write failed")
+
+    def test_full_file_ack_after_commit_and_session_metadata(self):
+        data, frames = raw_frames()
+        self.feed(frames[:-1])
+        self.assertEqual(self.acks, [])
+        self.assertEqual(list(self.root.rglob("*.raw")), [])
+        self.feed(frames[-1:])
+        self.assertEqual(self.acks, [(7, True)])
+        directory, filename = map(Path, self.saved[0])
+        self.assertEqual(filename.read_bytes(), data)
+        self.assertEqual(directory.parent, (self.root / "virtual_com").resolve())
+        self.assertEqual(list(directory.glob("*.part")), [])
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertEqual(manifest["files_saved"], 1)
+        self.assertEqual(manifest["settings"]["agc_weighted_clip_limit"], "2.0")
+        metadata = json.loads((directory / "frames.jsonl").read_text())
+        self.assertEqual(metadata["crc32"], zlib.crc32(data))
+        self.receiver.event({"event": "snapshot_complete", "session_id": 1, "link_session": 5, "ok": True})
+        self.assertEqual(json.loads((directory / "manifest.json").read_text())["state"], "complete")
+        _, next_frames = raw_frames(transfer=8, name="snapshot_0001_input_raw16_2x2.raw")
+        self.feed(next_frames)
+        self.assertEqual(len(list((self.root / "virtual_com").iterdir())), 1)
+        self.assertEqual(len(list(directory.glob("*.raw"))), 2)
+
+    def test_sequence_crc_size_filename_errors_and_disconnect_remove_partial(self):
+        _, frames = raw_frames()
+        self.feed(frames[:1])
+        bad = Frame(RAW_DATA, 4, 7, 9, b"abc")
+        with self.assertRaises(ValueError):
+            self.feed([bad])
+        self.assertEqual(self.acks[-1], (7, False))
+        self.assertEqual(list(self.root.rglob("*.part")), [])
+        self.feed(frames[:2])
+        self.receiver.abort()
+        self.assertEqual(list(self.root.rglob("*.part")), [])
+        self.assertEqual(list(self.root.rglob("*.raw")), [])
+        for name in ("../outside.raw", "C:\\outside.raw", "CON.raw", "snapshot_bad.raw:ads", "snapshot_a.raw."):
+            _, bad_frames = raw_frames(name=name)
+            with self.assertRaises(ValueError):
+                self.feed(bad_frames[:1])
+        self.feed(frames[:-1])
+        with self.assertRaises(ValueError):
+            self.feed([Frame(RAW_END, 4, 7, 3, js({"bytes": 8, "crc32": 0}))])
+        self.assertEqual(list(self.root.rglob("*.raw")), [])
+
+    def test_disk_sync_failure_nacks_and_preserves_existing_file(self):
+        data, frames = raw_frames()
+        self.feed(frames)
+        filename = Path(self.saved[0][1])
+        with self.assertRaises(ValueError):
+            self.feed(frames[:1])
+        self.assertEqual(filename.read_bytes(), data)
+        _, more = raw_frames(transfer=8, name="snapshot_0002_input_raw16_2x2.raw")
+        self.feed(more[:-1])
+        with patch("thermal_toolkit.features.serial_terminal.raw_receiver.os.fsync", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.feed(more[-1:])
+        self.assertEqual(self.acks[-1], (8, False))
+        self.assertEqual(len(list(self.root.rglob("*.raw"))), 1)
+        self.assertEqual(list(self.root.rglob("*.part")), [])
+
+
+class QtProtocolTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ports = patch.object(terminal.QSerialPortInfo, "availablePorts", return_value=[PortInfo()])
+        self.driver = patch.object(terminal, "QSerialPort", FakePort)
+        self.ports.start()
+        self.driver.start()
+        self.page = terminal.SerialTerminalPage(output_root_provider=lambda: self.tmp.name)
+        self.page.toggle_connection()
+
+    def tearDown(self):
+        until = time.monotonic() + 3
+        while not self.page.shutdown() and time.monotonic() < until:
+            self.app.processEvents()
+        self.page.console_widget.deleteLater()
+        self.page.deleteLater()
+        self.app.processEvents()
+        self.driver.stop()
+        self.ports.stop()
+        self.tmp.cleanup()
+
+    def response(self, request, value):
+        self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, js(value)))
+
+    def handshake(self, *, nuc_calibration=False, bpr_capture=False, firmware=None, initial_status=None):
+        hello = {"ok": True, "protocol": 1, "raw_ack": True, "link_session": 5, "device": "NT533"}
+        if firmware is not None:
+            hello["firmware"] = firmware
+        if bpr_capture:
+            hello.update(bpr_capture=True, width=640, height=480, sensor_bits=12,
+                         table_upload=True, table_targets={"dpc": "/mnt/userdata/thermal_op/dpc_table.bin"})
+        if nuc_calibration:
+            hello.update(nuc_raw_calibration=True, width=640, height=480, container_bits=16, table_upload=True)
+            hello.setdefault("table_targets", {})["nuc_kb"] = "/mnt/userdata/thermal_op"
+        self.response(1, hello)
+        schema = [{"key": "agc_weighted_clip_limit", "group": "Weighted", "value": "2.0", "min": 0, "max": 100, "step": 0.1, "apply": "frame"},
+                  {"key": "raw_temporal_denoise_spatial_kernel_size", "group": "Denoise", "value": "3", "min": 3, "max": 9, "step": 1, "apply": "frame"}]
+        self.response(2, {"ok": True, "settings": schema})
+        self.response(3, {"ok": True, "liveview": True, "recording": False, "capture_busy": False,
+                          **(initial_status or {})})
+        self.assertTrue(self.page.device.snapshot.isEnabled())
+
+    def pump_until(self, predicate, timeout=3):
+        until = time.monotonic() + timeout
+        while not predicate() and time.monotonic() < until:
+            self.app.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(predicate())
+
+    def test_gui_schema_settings_raw_file_and_saved_signal(self):
+        self.handshake()
+        p = self.page
+        p.device.value.setValue(2.3)
+        p.device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@4 SET agc_weighted_clip_limit 2.3\r\n")
+        self.response(4, {"ok": True, "key": "agc_weighted_clip_limit", "value": "2.3", "apply": "frame"})
+        p.device.snapshot.click()  # request 6 (SET triggers LIST 5)
+        self.assertEqual(p.port.writes[-1], b"@6 SNAPSHOT all\r\n")
+        self.response(6, {"ok": True, "accepted": "snapshot"})
+        directories = []
+        p.result_saved.connect(directories.append)
+        data, frames = raw_frames(request=6)
+        for frame in frames:
+            wire = encode_frame(frame.kind, frame.request_id, frame.transfer_id, frame.sequence, frame.payload)
+            for offset in range(0, len(wire), 11):
+                p.port.feed(wire[offset:offset + 11])
+        self.pump_until(lambda: b"@0 ACK 7 OK\r\n" in p.port.writes)
+        self.assertEqual(len(directories), 1)
+        files = list(Path(directories[0]).glob("*.raw"))
+        self.assertEqual(files[0].read_bytes(), data)
+        self.assertNotIn("\ufffd", p.console.toPlainText())
+        p.port.feed(encode_frame(EVENT, 6, 0, 0, js({"event": "snapshot_complete", "session_id": 1, "link_session": 5, "ok": True})))
+        self.assertFalse(p.device.capture_active)
+        self.assertIn("Snapshot saved", p.device.capture_status.text())
+
+    def test_device_settings_separate_each_denoise_mode(self):
+        self.handshake()
+        p = self.page
+        device = p.device
+        prefix = "raw_temporal_denoise_"
+        descriptors = [
+            {"key": prefix + suffix, "group": "Denoise", "value": str(value),
+             "min": minimum, "max": maximum, "step": 1, "apply": "frame"}
+            for suffix, value, minimum, maximum in (
+                ("enable", 1, 0, 1),
+                ("spatial_enable", 0, 0, 1),
+                ("spatial_kernel_size", 3, 3, 9),
+                ("legacy_enable", 0, 0, 1),
+                ("threshold_dn", 12, 1, 16383),
+                ("history_shift", 2, 1, 3),
+                ("legacy_history_limit_dn", 0, 0, 16383),
+                ("motion_protection_enable", 0, 0, 1),
+                ("motion_history_permille", 875, 0, 990),
+                ("motion_strong_threshold_dn", 8, 2, 16383),
+                ("motion_hysteresis_dn", 1, 0, 16383),
+                ("motion_hold_frames", 3, 0, 255),
+                ("motion_history_limit_dn", 1, 0, 16383),
+            )
+        ]
+        device.refresh.click()
+        self.response(4, {"ok": True, "settings": descriptors})
+        self.assertEqual(
+            [device.group.itemText(i) for i in range(device.group.count())],
+            ["Spatial Denoise", "Legacy Temporal", "Motion Protection", "Shutter"],
+        )
+        self.assertNotIn(prefix + "enable", device.saved_cfg_settings())
+        for group, suffixes in (
+            ("Legacy Temporal", ["legacy_enable", "threshold_dn", "history_shift", "legacy_history_limit_dn"]),
+            ("Motion Protection", ["motion_protection_enable", "motion_history_permille",
+                                   "motion_strong_threshold_dn", "motion_hysteresis_dn",
+                                   "motion_hold_frames", "motion_history_limit_dn"]),
+            ("Spatial Denoise", ["spatial_enable", "spatial_kernel_size"]),
+        ):
+            device.group.setCurrentText(group)
+            self.assertEqual(
+                [device.key.itemData(i) for i in range(device.key.count())],
+                [prefix + suffix for suffix in suffixes],
+            )
+        device.key.setCurrentIndex(device.key.findData(prefix + "spatial_kernel_size"))
+        device.choice.setCurrentIndex(device.choice.findData("5"))
+        device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@5 SET raw_temporal_denoise_spatial_kernel_size 5\r\n")
+        kernel = next(item for item in descriptors if item["key"] == prefix + "spatial_kernel_size")
+        kernel["value"] = "5"
+        self.response(5, {"ok": True, "key": kernel["key"], "value": "5", "apply": "frame"})
+        self.response(6, {"ok": True, "settings": descriptors})
+        self.assertEqual(device.group.currentText(), "Spatial Denoise")
+        self.assertEqual(device.key.currentText(), "Mean Filter Size")
+        self.assertEqual(device.choice.currentText(), "5 x 5")
+
+        toggles = (
+            ("Spatial Denoise", "spatial_enable", "1"),
+            ("Legacy Temporal", "legacy_enable", "1"),
+            ("Motion Protection", "motion_protection_enable", "1"),
+            ("Legacy Temporal", "legacy_enable", "0"),
+        )
+        expected = {prefix + suffix: "0" for _, suffix, _ in toggles}
+        for request_id, (group, suffix, value) in zip(range(7, 15, 2), toggles):
+            key = prefix + suffix
+            device.group.setCurrentText(group)
+            device.key.setCurrentIndex(device.key.findData(key))
+            self.assertEqual([device.choice.itemText(i) for i in range(device.choice.count())],
+                             ["Off", "On"])
+            device.choice.setCurrentIndex(device.choice.findData(value))
+            device.apply.click()
+            self.assertEqual(p.port.writes[-1], f"@{request_id} SET {key} {value}\r\n".encode())
+            next(item for item in descriptors if item["key"] == key)["value"] = value
+            self.response(request_id, {"ok": True, "key": key, "value": value, "apply": "frame"})
+            self.response(request_id + 1, {"ok": True, "settings": descriptors})
+            expected[key] = value
+            saved = device.saved_cfg_settings()
+            self.assertEqual({key: saved[key] for key in expected}, expected)
+
+    def test_device_settings_list_switches_before_other_settings(self):
+        self.handshake()
+        device = self.page.device
+        settings = [
+            {"key": key, "group": group, "value": str(minimum), "min": minimum,
+             "max": maximum, "step": 1, "apply": "frame"}
+            for key, group, minimum, maximum in (
+                ("shutter_interval_sec", "FFC", 0, 600),
+                ("ffc_correction", "FFC", 0, 1),
+                ("shutter_close_wait_ms", "FFC", 1, 1000),
+                ("ffc_startup_enable", "FFC", 0, 1),
+                ("ffc_shading_enable", "FFC", 0, 1),
+                ("fps", "Liveview", 1, 30),
+                ("output_mode", "Liveview", 0, 1),
+            )
+        ]
+        device.refresh.click()
+        self.response(4, {"ok": True, "settings": settings})
+        device.group.setCurrentText("FFC")
+        self.assertEqual(device.key.currentData(), "ffc_correction")
+        self.assertEqual([device.key.itemData(i) for i in range(device.key.count())],
+                         ["ffc_correction", "ffc_startup_enable", "ffc_shading_enable",
+                          "shutter_interval_sec", "shutter_close_wait_ms"])
+        self.assertEqual(device.choice.currentText(), "Off")
+        device.group.setCurrentText("Liveview")
+        self.assertEqual([device.key.itemData(i) for i in range(device.key.count())],
+                         ["fps", "output_mode"])
+
+    def test_gamma_settings_reads_and_applies_runtime_state(self):
+        self.handshake()
+        p = self.page
+        device = p.device
+        self.assertNotIn("GAMMA 1", device.action_buttons)
+        self.assertNotIn("GAMMA 0", device.action_buttons)
+        p.send_command("STATUS")
+        self.response(4, {"ok": True, "gamma": False})
+        device.group.setCurrentText("Display")
+        self.assertEqual(device.key.currentData(), "gamma")
+        self.assertEqual(device.choice.currentText(), "Off")
+        self.assertIn("ISP CFG", device.apply_hint.text())
+        self.assertNotIn("gamma", device.saved_cfg_settings())
+
+        device.read.click()
+        self.assertEqual(p.port.writes[-1], b"@5 STATUS\r\n")
+        self.response(5, {"ok": True, "gamma": True})
+        self.assertEqual(device.choice.currentText(), "On")
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@6 GAMMA 0\r\n")
+        self.response(6, {"ok": False, "error": "GAMMA_FAILED_OR_UNAVAILABLE"})
+        self.assertEqual(p.port.writes[-1], b"@7 STATUS\r\n")
+        self.response(7, {"ok": True, "gamma": True})
+        self.assertEqual(device.choice.currentText(), "On")
+
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.response(8, {"ok": True, "apply": "runtime_only"})
+        self.assertEqual(p.port.writes[-1], b"@9 STATUS\r\n")
+        self.response(9, {"ok": True, "gamma": False})
+        device.refresh.click()
+        self.response(10, {"ok": True, "settings": []})
+        self.assertEqual(device.key.currentData(), "gamma")
+        self.assertEqual(device.choice.currentText(), "Off")
+
+    def test_shutter_position_moves_into_runtime_settings(self):
+        self.handshake()
+        p = self.page
+        device = p.device
+        self.assertNotIn("SHUTTER OPEN", device.action_buttons)
+        self.assertNotIn("SHUTTER CLOSE", device.action_buttons)
+        device.group.setCurrentText("Shutter")
+        self.assertEqual(device.key.currentText(), "Position")
+        self.assertEqual(device.choice.currentText(), "Unknown")
+        self.assertFalse(device.apply.isEnabled())
+        self.assertNotIn("shutter", device.saved_cfg_settings())
+
+        device.choice.setCurrentIndex(device.choice.findData("closed"))
+        device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@4 SHUTTER CLOSE\r\n")
+        self.response(4, {"ok": True, "completed": "shutter"})
+        self.assertEqual(p.port.writes[-1], b"@5 STATUS\r\n")
+        self.response(5, {"ok": True})
+        self.assertEqual(device.choice.currentText(), "Closed")
+
+        device.read.click()
+        self.assertEqual(p.port.writes[-1], b"@6 STATUS\r\n")
+        self.response(6, {"ok": True, "shutter": "open"})
+        self.assertEqual(device.choice.currentText(), "Open")
+        device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@7 SHUTTER OPEN\r\n")
+        self.response(7, {"ok": False, "error": "SHUTTER_FAILED_OR_BUSY"})
+        self.assertEqual(p.port.writes[-1], b"@8 STATUS\r\n")
+        self.response(8, {"ok": True, "shutter": "unknown"})
+        self.assertEqual(device.choice.currentText(), "Unknown")
+        self.assertFalse(device.apply.isEnabled())
+
+    def test_device_settings_hide_retired_bpr_keys_from_older_firmware(self):
+        self.handshake()
+        device = self.page.device
+        settings = [
+            {"key": key, "group": "BPR", "value": str(value), "min": 0, "max": maximum,
+             "step": 1, "apply": apply}
+            for key, value, maximum, apply in (
+                ("bpr_correction", 1, 1, "immediate"),
+                ("bpr_threshold", 15, 100, "restart"),
+                ("runtime_bpr_enable", 1, 1, "restart"),
+                ("runtime_bpr_threshold", 15, 100, "restart"),
+            )
+        ]
+        device.refresh.click()
+        self.response(4, {"ok": True, "settings": settings})
+        device.group.setCurrentText("BPR")
+        self.assertEqual(list(device.saved_cfg_settings()), ["bpr_correction", "bpr_threshold"])
+        self.assertEqual([device.key.itemData(i) for i in range(device.key.count())],
+                         ["bpr_correction", "bpr_threshold"])
+        device.read.click()
+        self.assertEqual(self.page.port.writes[-1], b"@5 GET bpr_correction\r\n")
+
+    def test_bad_crc_nacks_and_stale_worker_ack_after_disconnect_ignored(self):
+        self.handshake()
+        p = self.page
+        _, frames = raw_frames()
+        p.port.feed(encode_frame(RAW_BEGIN, 4, 7, 0, frames[0].payload))
+        corrupt = bytearray(encode_frame(RAW_DATA, 4, 7, 1, frames[1].payload))
+        corrupt[-1] ^= 1
+        p.port.feed(corrupt)
+        self.assertIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 OK\r\n", p.port.writes)
+        p.port.feed(encode_frame(EVENT, 4, 0, 0, js({"event": "recording", "session_id": 1, "link_session": 5,
+                    "active": False, "saved": 29, "target": 30, "reason": "user requested stop"})))
+        self.assertIn("CRC mismatch", p.device.capture_status.text())
+        self.assertNotIn("user requested stop", p.device.capture_status.text())
+        self.assertEqual(p.device.progress.value(), 0)
+        token = p.writer.generation
+        p.disconnect_port()
+        count = len(p.port.writes)
+        p._writer_acknowledged(token, 7, True)
+        p._writer_failed(token, "old connection disk error")
+        self.assertEqual(count, len(p.port.writes))
+        self.assertEqual(list(Path(self.tmp.name).rglob("*.raw")), [])
+
+    def test_read_all_shows_cfg_values_in_console(self):
+        self.handshake()
+        p = self.page
+        self.assertNotIn("@2 LIST", p.console.toPlainText())
+        p.device.refresh.click()
+        self.assertEqual(p.port.writes[-1], b"@4 LIST\r\n")
+        settings = [
+            {"key": "agc_weighted_clip_limit", "group": "Weighted", "value": "2.3",
+             "min": 0, "max": 100, "step": 0.1, "apply": "frame"},
+            {"key": "fps", "group": "Liveview", "value": "25",
+             "min": 1, "max": 30, "step": 1, "apply": "restart"},
+        ]
+        self.response(4, {"ok": True, "settings": settings})
+        console = p.console.toPlainText()
+        self.assertIn("RX  @4 LIST (2 device settings)", console)
+        self.assertIn("agc_weighted_clip_limit = 2.3", console)
+        self.assertIn("fps = 25", console)
+        self.assertNotIn("shutter =", console)
+        self.assertEqual(p.device.value.value(), 2.3)
+
+    def test_manual_status_displays_reply_in_console(self):
+        self.handshake(firmware="v3.5.0")
+        p = self.page
+        self.assertFalse(p.device.action_buttons["NUC"].isEnabled())
+        self.assertFalse(p.device.action_buttons["BPR"].isEnabled())
+        self.assertIn("NT533 / v3.5.0", p.status_label.text())
+        self.assertNotIn("@3 STATUS", p.console.toPlainText())
+        p.device.read_status.click()
+        self.assertEqual(p.port.writes[-1], b"@4 STATUS\r\n")
+        self.response(4, {"ok": True, "liveview": True, "agc": "off"})
+        self.assertIn('RX  @4 STATUS {"firmware": "v3.5.0", "ok": true, "liveview": true, "agc": "off"}',
+                      p.console.toPlainText())
+
+        p.message_edit.setText("STATUS")
+        p.send_btn.click()
+        self.assertEqual(p.port.writes[-1], b"@5 STATUS\r\n")
+        self.response(5, {"ok": True, "liveview": True, "firmware": "v3.5.1"})
+        self.assertIn('RX  @5 STATUS {"firmware": "v3.5.1", "ok": true, "liveview": true}', p.console.toPlainText())
+        p.disconnect_port()
+        self.assertIsNone(p._firmware_version)
+        self.assertNotIn("v3.5.0", p.status_label.text())
+        self.assertFalse(p.device.read_status.isEnabled())
+
+    def feed_bpr_frames(self, request, session, dn):
+        p = self.page
+        self.response(request, {"ok": True, "accepted": "recording"})
+        for index in range(12):
+            transfer = session * 100 + index
+            image = np.full((480, 640), dn + index, dtype="<u2")
+            image[13, 11] += 100
+            data = image.tobytes()
+            metadata = {"kind": "recording", "stage": "original", "frame_index": index,
+                        "filename": f"frame_{index:06}_original.raw", "session_id": session,
+                        "link_session": 5, "width": 640, "height": 480, "bytes": len(data),
+                        "format": "u16le", "container_bits": 16, "sensor_bits": 12}
+            frames = [encode_frame(RAW_BEGIN, request, transfer, 0, js(metadata))]
+            for seq, offset in enumerate(range(0, len(data), 32768), 1):
+                frames.append(encode_frame(RAW_DATA, request, transfer, seq, data[offset:offset + 32768]))
+            frames.append(encode_frame(RAW_END, request, transfer, len(frames),
+                          js({"bytes": len(data), "crc32": zlib.crc32(data)})))
+            p.port.feed(b"".join(frames))
+            self.pump_until(lambda: p.port.writes[-1] == f"@0 ACK {transfer} OK\r\n".encode())
+        self.bpr_recording_end(request, session, 12, "requested image count reached")
+
+    def bpr_recording_end(self, request, session, saved, reason):
+        self.page.port.feed(encode_frame(EVENT, request, 0, 0, js(dict(
+            event="recording", link_session=5, session_id=session, active=False,
+            saved=saved, target=12, reason=reason,
+        ))))
+
+    def test_bpr_calibration_from_raw_to_automatic_dpc_upload(self):
+        self.handshake(nuc_calibration=True, bpr_capture=True)
+        p = self.page
+        device = p.device
+        device.action_buttons["BPR"].click()
+        dialog = p.bpr_dialog
+        self.assertTrue(dialog.parameters.isVisible())
+        fields = dialog.parameters.fields
+        parameters = {"dc_sigma": 4.75, "response_percent": 6.0, "netd_sigma": 4.5, "window": 11}
+        for key, value in parameters.items():
+            fields[key].setValue(value)
+        self.assertEqual(dialog.capture_button.text(), "Start Calibration")
+        writes = list(p.port.writes)
+        dialog.capture_button.click()
+        self.assertEqual(p.port.writes, writes)
+        self.assertFalse(dialog.parameters.isEnabled())
+        self.assertEqual(fields["dc_sigma"].value(), parameters["dc_sigma"])
+        self.assertEqual(dialog.capture_button.text(), "Capture Low")
+        self.assertIn("25 °C", dialog.instruction.text())
+        dialog.capture_button.click()
+        self.assertEqual(p.port.writes[-1], b"@4 RECORD START original 12 BPR\r\n")
+        self.feed_bpr_frames(4, 1, 1000)
+        self.pump_until(lambda: dialog.phase == "high")
+        self.assertIn("50 °C", dialog.instruction.text())
+        dialog.capture_button.click()
+        self.assertEqual(p.port.writes[-1], b"@5 RECORD START original 12 BPR\r\n")
+        self.feed_bpr_frames(5, 2, 2000)
+        self.pump_until(lambda: p.uploader.phase == "begin", timeout=15)
+
+        out, = (Path(self.tmp.name) / "bad_pixel_calibration").iterdir()
+        table = (out / "dpc_table.bin").read_bytes()
+        report = json.loads((out / "calibration_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["temporal_count"], 12)
+        self.assertEqual(report["source_a"], report["temporal_sources"][0])
+        self.assertEqual(Path(report["source_a"]).name, "frame_000000_original.raw")
+        self.assertEqual(Path(report["source_b"]).name, "frame_000000_original.raw")
+        self.assertEqual(np.fromfile(out / "temperature_a.raw", dtype="<u2")[0], 1000)
+        self.assertEqual(np.fromfile(out / "temperature_b.raw", dtype="<u2")[0], 2000)
+        self.assertEqual(report["parameters"]["temperature_a"], 25)
+        self.assertEqual(report["parameters"]["temperature_b"], 50)
+        self.assertEqual({key: report["parameters"][key] for key in parameters}, parameters)
+        self.assertEqual(report["union_count"], 1)
+        self.assertEqual(len(table), 16384)
+        self.assertEqual(len(list((Path(self.tmp.name) / "virtual_com").rglob("*.raw"))), 24)
+        self.assertEqual(p.port.writes[-1], f"@6 FILE BEGIN dpc 16384 {zlib.crc32(table)}\r\n".encode())
+        device_path = "/mnt/userdata/thermal_op/dpc_table.bin"
+        self.response(6, dict(ok=True, upload_id=7, chunk=256, path=device_path))
+        for seq in range(64):
+            data = table[seq * 256:(seq + 1) * 256]
+            self.assertEqual(p.port.writes[-1], f"@{7 + seq} FILE DATA 7 {seq} {data.hex()}\r\n".encode())
+            self.response(7 + seq, dict(ok=True, upload_id=7, received=(seq + 1) * 256, next_sequence=seq + 1))
+        self.assertEqual(p.port.writes[-1], b"@71 FILE END 7\r\n")
+        self.response(71, dict(ok=True, upload_id=7, completed="dpc_upload", bytes=len(table),
+                               crc32=zlib.crc32(table), path=device_path))
+        self.assertIn(device_path, dialog.notice.text())
+        self.assertFalse(dialog.phase)
+
+    def test_bpr_incomplete_capture_can_retry_and_cancel_without_upload(self):
+        self.handshake(bpr_capture=True)
+        p = self.page
+        p.open_bpr_calibration()
+        dialog = p.bpr_dialog
+        writes = list(p.port.writes)
+        dialog.capture_button.click()
+        dialog.cancel_button.click()
+        self.assertEqual(p.port.writes, writes)
+        p.open_bpr_calibration()
+        self.assertEqual(dialog.capture_button.text(), "Start Calibration")
+        dialog.capture_button.click()
+        dialog.capture_button.click()
+        self.response(4, {"ok": True, "accepted": "recording"})
+        self.bpr_recording_end(98, 7, 4, "Unrelated recording")
+        self.assertEqual(dialog.capture_request, 4)
+        self.bpr_recording_end(4, 1, 11, "PC save acknowledgement timed out")
+        self.assertEqual(dialog.phase, "low")
+        self.assertIn("timed out", dialog.notice.text())
+        dialog.capture_button.click()
+        self.assertEqual(p.port.writes[-1], b"@5 RECORD START original 12 BPR\r\n")
+        self.response(5, {"ok": True, "accepted": "recording"})
+        dialog.cancel_button.click()
+        self.assertEqual(p.port.writes[-1], b"@6 RECORD STOP\r\n")
+        self.response(6, {"ok": True, "accepted": "record_stop"})
+        self.bpr_recording_end(5, 2, 0, "user requested stop")
+        self.assertFalse(dialog.phase)
+        self.assertIn("cancelled", dialog.notice.text())
+        self.assertFalse(any(b"FILE BEGIN" in line for line in p.port.writes))
+
+    def _nuc_command(self, command):
+        rid, sent = self.page.port.writes[-1].decode().strip().split(" ", 1)
+        self.assertEqual(sent, command)
+        return int(rid[1:])
+
+    def _begin_nuc_raw(self, request, point, transfer):
+        metadata = dict(kind="nuc", stage=f"nuc_{point.lower()}", link_session=5, session_id=transfer,
+                        width=640, height=480, container_bits=16, format="u16le", bytes=640 * 480 * 2)
+        self.page.port.feed(encode_frame(RAW_BEGIN, request, transfer, 0, js(metadata)))
+
+    def _send_nuc_raw(self, point, transfer, pixel_values, *, corrupt=False):
+        request = self._nuc_command(f"NUC CAPTURE {point}")
+        data = np.resize(np.array(pixel_values, dtype="<u2"), 640 * 480).tobytes()
+        self._begin_nuc_raw(request, point, transfer)
+        chunk = 16 * 1024
+        for sequence, offset in enumerate(range(0, len(data), chunk), 1):
+            self.page.port.feed(encode_frame(RAW_DATA, request, transfer, sequence, data[offset:offset + chunk]))
+        crc = zlib.crc32(data) ^ int(corrupt)
+        self.page.port.feed(encode_frame(RAW_END, request, transfer, sequence + 1,
+                                        js(dict(bytes=len(data), crc32=crc))))
+        status = "ERROR" if corrupt else "OK"
+        self.assertEqual(self.page.port.writes[-1], f"@0 ACK {transfer} {status}\r\n".encode())
+        return request
+
+    def test_two_point_nuc_dialog_averages_raw_calculates_and_uploads_pair(self):
+        self.handshake(nuc_calibration=True)
+        p = self.page
+        p.device.action_buttons["NUC"].click()
+        dialog = p.nuc_dialog
+        self.assertTrue(dialog.isVisible())
+        self.assertTrue(dialog.start.isEnabled())
+        self.assertFalse(dialog.high.isEnabled())
+        self.assertTrue(dialog.parameters.isVisible())
+        field = dialog.parameters.fields["average_frames"]
+        self.assertEqual((field.minimum(), field.value(), field.maximum()), (1, 4, 64))
+        field.lineEdit().setText("2")
+        dialog.start.click()
+        self.assertEqual(p.port.writes[-1], b"@4 NUC START\r\n")
+        self.assertEqual(field.value(), 2)
+        self.assertFalse(dialog.parameters.isEnabled())
+        self.response(4, {"ok": True, "nuc_phase": 1, "nuc_active": False, "nuc_table_loaded": False})
+        self.assertTrue(dialog.low.isEnabled())
+        self.assertFalse(p.device.start.isEnabled())
+        dialog.low.click()
+        request = self._send_nuc_raw("LOW", 45, [39998, 40001])
+        self.response(request, {"ok": True, "nuc_phase": 1})
+        self.assertFalse(dialog.high.isEnabled())
+        self.assertIn("2 / 2", dialog.notice.text())
+        request = self._send_nuc_raw("LOW", 46, [40001, 40000])
+        self.response(request, {"ok": True, "nuc_phase": 1})
+        request = self._nuc_command("NUC FINISH LOW")
+        self.response(request, {"ok": True, "nuc_phase": 2})
+        pixels = 640 * 480
+        np.testing.assert_array_equal(np.frombuffer(dialog.low_raw, dtype="<u2"), np.resize([40000, 40001], pixels))
+        self.assertIn("Toolkit averaged 2 low-temperature RAW frames", dialog.notice.text())
+        self.assertTrue(dialog.high.isEnabled())
+        self.assertFalse(field.isEnabled())
+        dialog.high.click()
+        request = self._send_nuc_raw("HIGH", 47, [40126, 40132])
+        self.response(request, {"ok": True, "nuc_phase": 2})
+        request = self._send_nuc_raw("HIGH", 48, [40129, 40125])
+        self.response(request, {"ok": True, "nuc_phase": 2})
+        request = self._nuc_command("NUC FINISH HIGH")
+        self.response(request, {"ok": True, "nuc_phase": 3})
+        pair = (b"\x80\0" * pixels) + (b"\x01\0\xff\xff" * (pixels // 2))
+        crc = zlib.crc32(pair)
+        request = self._nuc_command(f"FILE BEGIN nuc_kb {len(pair)} {crc}")
+        path = "/mnt/userdata/thermal_op"
+        self.response(request, dict(ok=True, upload_id=89, chunk=256, path=path))
+        for sequence, offset in enumerate(range(0, len(pair), 256)):
+            block = pair[offset:offset + 256]
+            request = self._nuc_command(f"FILE DATA 89 {sequence} {block.hex()}")
+            self.response(request, dict(ok=True, upload_id=89, received=offset + len(block),
+                                        next_sequence=sequence + 1))
+        request = self._nuc_command("FILE END 89")
+        self.assertFalse(dialog.cancel.isEnabled())
+        self.response(request, dict(ok=True, completed="nuc_kb_upload", upload_id=89, path=path,
+                                    bytes=len(pair), crc32=crc, apply="loaded"))
+        self.assertIn("K/B saved and NUC active", dialog.notice.text())
+        self.response(request + 1, {"ok": True, "nuc_phase": 0, "nuc_active": True, "nuc_table_loaded": True})
+        self.response(request + 2, {"ok": True, "settings": []})
+        self.assertIn("NUC: On", dialog.table_status.text())
+        self.assertTrue(p.device.start.isEnabled())
+        self.assertTrue(dialog.parameters.isEnabled())
+        self.assertFalse(Path(self.tmp.name, "virtual_com").exists())
+        dialog.cancel.click()
+        self.assertFalse(dialog.isVisible())
+
+    def test_two_point_nuc_dialog_reports_missing_dpc_and_cancels(self):
+        self.handshake(nuc_calibration=True)
+        p = self.page
+        dialog = p.nuc_dialog
+        dialog.start.click()
+        self.response(4, {"ok": False, "error": "NUC_DPC_REQUIRED"})
+        self.assertIn("Run Calibrate BPR first", dialog.notice.text())
+        self.assertEqual(p.port.writes[-1], b"@5 STATUS\r\n")
+        self.response(5, {"ok": True, "nuc_phase": 0, "nuc_active": False, "nuc_table_loaded": False})
+        dialog.start.click()
+        self.response(6, {"ok": True, "nuc_phase": 1, "nuc_active": False, "nuc_table_loaded": True})
+        dialog.cancel.click()
+        self.assertEqual(p.port.writes[-1], b"@7 NUC CANCEL\r\n")
+        self.response(7, {"ok": True, "nuc_phase": 0, "nuc_active": True, "nuc_table_loaded": True})
+        self.assertIn("Calibration cancelled", dialog.notice.text())
+        self.assertIn("NUC: On", dialog.table_status.text())
+        self.assertTrue(p.device.snapshot.isEnabled())
+
+    def test_nuc_bad_frame_crc_cancels_without_uploading_pair(self):
+        self.handshake(nuc_calibration=True)
+        dialog = self.page.nuc_dialog
+        dialog.start.click()
+        self.response(4, dict(ok=True, nuc_phase=1))
+        dialog.low.click()
+        request = self._send_nuc_raw("LOW", 45, [1000, 1001], corrupt=True)
+        self.response(request, dict(ok=False, error="NUC_RAW_TRANSFER_FAILED"))
+        request = self._nuc_command("NUC CANCEL")
+        self.response(request, dict(ok=True, nuc_phase=0))
+        self.assertIn("CRC mismatch", dialog.notice.text())
+        self.assertFalse(dialog.active)
+        self.assertFalse(any(b"FILE BEGIN" in command for command in self.page.port.writes))
+
+    def test_nuc_cancel_rejects_in_progress_raw(self):
+        self.handshake(nuc_calibration=True)
+        dialog = self.page.nuc_dialog
+        dialog.start.click()
+        self.response(4, dict(ok=True, nuc_phase=1))
+        dialog.low.click()
+        request = self._nuc_command("NUC CAPTURE LOW")
+        self._begin_nuc_raw(request, "LOW", 45)
+        dialog.cancel.click()
+        self.assertEqual(self.page.port.writes[-1], b"@0 ACK 45 ERROR\r\n")
+        self.response(request, dict(ok=False, error="NUC_RAW_TRANSFER_FAILED"))
+        request = self._nuc_command("NUC CANCEL")
+        self.response(request, dict(ok=True, nuc_phase=0))
+        self.assertIn("Calibration cancelled", dialog.notice.text())
+        self.assertFalse(dialog.active)
+        self.assertFalse(any(b"NUC FINISH" in command for command in self.page.port.writes))
+
+    def test_manual_disconnect_cancels_pending_nuc(self):
+        self.handshake(nuc_calibration=True)
+        p = self.page
+        p.nuc_dialog.start.click()
+        self.assertEqual(p.port.writes[-1], b"@4 NUC START\r\n")
+        p.connect_btn.click()
+        self.assertEqual(p.port.writes[-1], b"@5 NUC CANCEL\r\n")
+        self.assertTrue(p.port.isOpen())
+        self.response(4, {"ok": True, "nuc_phase": 1})
+        self.assertEqual(p.port.writes[-1], b"@5 NUC CANCEL\r\n")
+        self.response(5, {"ok": True, "nuc_phase": 0})
+        self.assertFalse(p.port.isOpen())
+
+    def test_recording_progress_ignores_old_counters_on_connect_and_reconnect(self):
+        previous = {"ok": True, "recording": False, "capture_busy": False, "saved": 30, "target": 30,
+                    "skipped": 51, "reason": "requested image count reached"}
+        self.handshake(initial_status=previous)
+        p = self.page
+        device = p.device
+        self.assertEqual(device.progress.value(), 0)
+        self.assertTrue(device.capture_status.text().startswith("Ready."))
+        device.read_status.click()
+        self.response(4, previous)
+        self.assertEqual(device.progress.value(), 0)
+        self.assertTrue(device.capture_status.text().startswith("Ready."))
+
+        device.read_status.click()
+        device.record_count.setValue(2)
+        device.start.click()
+        self.response(5, previous)
+        self.assertEqual(device.progress.value(), 0)
+        self.assertTrue(device.capture_active)
+        self.response(6, {"ok": True, "accepted": "recording"})
+        p.send_command("STATUS", quiet=True)
+        self.response(7, {**previous, "saved": 2, "target": 2, "skipped": 0})
+        self.assertEqual(device.progress.value(), 100)
+        self.assertIn("2 / 2 images", device.capture_status.text())
+
+        p.disconnect_port()
+        p.toggle_connection()
+        self.response(8, {"ok": True, "protocol": 1, "raw_ack": True, "link_session": 6, "device": "NT533"})
+        self.response(9, {"ok": True, "settings": []})
+        self.response(10, {**previous, "saved": 2, "target": 2, "skipped": 0})
+        self.assertEqual(device.progress.value(), 0)
+        self.assertTrue(device.capture_status.text().startswith("Ready."))
+
+    def test_shutter_calibration_heartbeat_keeps_recording_active(self):
+        self.handshake()
+        p = self.page
+        p.send_command("RECORD START original 30")
+        self.response(4, {"ok": True, "accepted": "recording"})
+        console_before_poll = p.console.toPlainText()
+        p._last_status_sent = time.monotonic() - 3
+        p._check_timeouts()
+        self.assertEqual(p.port.writes[-1], b"@5 STATUS\r\n")
+        p._last_capture_rx = time.monotonic() - 21
+        self.response(5, {"ok": True, "recording": True, "shutter_calibrating": True, "saved": 29, "target": 30})
+        p._check_timeouts()
+        self.assertTrue(p._connected and p.device.capture_active)
+        self.assertIn("Paused for shutter calibration", p.device.capture_status.text())
+        self.assertEqual(p.console.toPlainText(), console_before_poll)
+        p.port.feed(encode_frame(EVENT, 4, 0, 0, js({"event": "recording", "session_id": 1, "link_session": 5,
+                    "active": False, "saved": 30, "target": 30, "reason": "requested image count reached"})))
+        self.assertFalse(p.device.capture_active)
+        self.assertEqual(p.device.progress.value(), 100)
+
+    def test_collapsed_sections_keep_updating_until_reopened(self):
+        p = self.page
+        device = p.device
+        settings = device.settings_section
+        files = p.file_transfer
+        settings.set_expanded(False)
+        files.set_expanded(False)
+        self.handshake()
+        device.load_schema([{
+            "key": "output_mode", "group": "Liveview", "value": "0",
+            "min": 0, "max": 1, "step": 1, "apply": "restart_disconnect",
+        }])
+        files.type_combo.setCurrentIndex(files.type_combo.findData("nuc_kb"))
+        files.transfer_state("Receiving tables", 40, True, True)
+        self.assertTrue(device.choice.isHidden())
+        self.assertTrue(device.choice_label.isHidden())
+        self.assertTrue(files.b_row.isHidden())
+        self.assertTrue(files.transfer_status.isHidden())
+
+        settings.set_expanded(True)
+        files.set_expanded(True)
+        self.assertFalse(device.choice.isHidden())
+        self.assertFalse(device.choice_label.isHidden())
+        self.assertTrue(device.value.isHidden())
+        self.assertFalse(files.b_row.isHidden())
+        self.assertFalse(files.transfer_status.isHidden())
+        self.assertEqual(files.progress.value(), 40)
+        self.assertTrue(files.cancel_btn.isEnabled())
+
+    def test_visible_sections_lock_conflicting_controls_during_recording(self):
+        self.handshake(nuc_calibration=True)
+        p = self.page
+        device = p.device
+        p.resize(350, 600)
+        p.show()
+        self.addCleanup(p.hide)
+        self.app.processEvents()
+        sections = device.layout()
+        self.assertEqual([sections.itemAt(i).widget().title() for i in range(sections.count() - 1)],
+                         ["-  Connection", "-  Device Settings", "-  RAW Capture to PC",
+                          "-  Calibration", "-  Maintenance", "-  File Transfer"])
+        for control in (device.start, device.apply, device.action_buttons["NUC"], p.file_transfer):
+            self.assertTrue(control.isVisible())
+        device.record_count.setValue(12)
+        device.start.click()
+        self.assertEqual(p.port.writes[-1], b"@4 RECORD START corrected 12\r\n")
+        self.response(4, {"ok": True, "accepted": "recording"})
+        self.assertFalse(device.apply.isEnabled())
+        self.assertFalse(device.action_buttons["NUC"].isEnabled())
+        self.assertFalse(device.read_status.isEnabled())
+        self.assertTrue(p.file_transfer.blocked)
+        self.assertTrue(device.stop.isEnabled())
+        self.assertEqual(device.record_count.value(), 12)
+        p.port.feed(encode_frame(EVENT, 4, 0, 0, js({
+            "event": "recording", "link_session": 5, "session_id": 1, "active": False,
+            "saved": 12, "target": 12, "reason": "requested image count reached",
+        })))
+        self.assertEqual(device.progress.value(), 100)
+        self.assertTrue(device.apply.isEnabled())
+        self.assertTrue(device.action_buttons["NUC"].isEnabled())
+        self.assertTrue(device.read_status.isEnabled())
+        self.assertFalse(p.file_transfer.blocked)
+
+    def test_recording_reports_disabled_selected_stage(self):
+        self.handshake()
+        p = self.page
+        p.device.record_stage.setCurrentIndex(p.device.record_stage.findData("agc"))
+        p.device.start.click()
+        self.assertEqual(p.port.writes[-1], b"@4 RECORD START agc 30\r\n")
+        self.response(4, {"ok": False, "error": "RAW_AGC_DISABLED"})
+        self.assertFalse(p.device.capture_active)
+        self.assertTrue(p.device.start.isEnabled())
+        self.assertIn("Enable Histogram AGC or Weighted Mapping AGC", p.device.capture_status.text())
+        p.device.record_stage.setCurrentIndex(p.device.record_stage.findData("dns"))
+        p.device.start.click()
+        self.response(5, {"ok": False, "error": "RAW_DENOISE_DISABLED"})
+        self.assertIn("Enable Spatial Denoise, Legacy Temporal, or Motion Protection",
+                      p.device.capture_status.text())
+
+    def test_full_640x480_raw_in_one_receive_burst(self):
+        self.handshake()
+        p = self.page
+        data = bytes(range(256)) * 2400
+        _, tiny = raw_frames()
+        metadata = tiny[0].json()
+        metadata.update(width=640, height=480, bytes=len(data), filename="snapshot_0001_corrected_raw16_640x480.raw")
+        wire = encode_frame(RAW_BEGIN, 4, 7, 0, js(metadata))
+        sequence = 1
+        for offset in range(0, len(data), 16384):
+            wire += encode_frame(RAW_DATA, 4, 7, sequence, data[offset:offset + 16384])
+            sequence += 1
+        wire += encode_frame(RAW_END, 4, 7, sequence, js({"bytes": len(data), "crc32": zlib.crc32(data)}))
+        p.port.feed(wire)
+        self.pump_until(lambda: b"@0 ACK 7 OK\r\n" in p.port.writes)
+        self.assertEqual(next(Path(self.tmp.name).rglob("*.raw")).read_bytes(), data)
+        self.assertNotIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
+
+
+if __name__ == "__main__":
+    unittest.main()

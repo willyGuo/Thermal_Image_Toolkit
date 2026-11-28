@@ -172,6 +172,8 @@ class SwipeCompareWidget(QWidget):
 class UvcVideoWindow(QWidget):
     """Resizable image-only window for UVC views and recording layouts."""
 
+    closed = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Window)
         self._pixmap = None
@@ -231,3 +233,8 @@ class UvcVideoWindow(QWidget):
     def resizeEvent(self, event):
         self._rescale()
         super().resizeEvent(event)
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if event.isAccepted():
+            self.closed.emit()

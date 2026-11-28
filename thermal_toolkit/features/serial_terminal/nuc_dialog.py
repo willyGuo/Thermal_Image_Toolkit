@@ -1,0 +1,373 @@
+"""Acquire two sets of RAW frames and compute the NT533 NUC pair on the PC."""
+
+import numpy as np
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QLayout, QPushButton, QVBoxLayout
+
+from thermal_toolkit.core.constants import NUC_AVERAGE_FRAME_RANGE
+from thermal_toolkit.features.nuc.calibration import build_nt533_nuc_pair
+from thermal_toolkit.ui.widgets.inputs import FocusWheelSpinBox
+
+from .calibration_parameters import CalibrationParameters
+from .cfg_upload import FileUploadClient, NUC_TABLE_BYTES
+from .protocol import RAW_BEGIN, RAW_DATA
+from .raw_receiver import RawTransfer
+
+
+class NucCalibrationDialog(QDialog):
+    state_changed = pyqtSignal()
+    errors = {
+        "NUC_BUSY": "Wait for the current RAW capture or calibration to finish.",
+        "NUC_LIVEVIEW_REQUIRED": "Start Liveview, then try again.",
+        "NUC_DPC_REQUIRED": "Run Calibrate BPR first, or upload a valid DPC table in File Transfer.",
+        "NUC_LAYOUT_UNAVAILABLE": "The device RAW layout does not support NT533 NUC calibration.",
+        "NUC_MEMORY_FAILED": "The device could not allocate a RAW buffer.",
+        "NUC_SHUTTER_FAILED": "The device could not open the shutter.",
+        "NUC_LOW_CAPTURE_FAILED": "The device could not capture the low-temperature RAW frame.",
+        "NUC_HIGH_CAPTURE_FAILED": "The device could not capture the high-temperature RAW frame.",
+        "NUC_RAW_TRANSFER_FAILED": "The device did not complete the RAW transfer.",
+        "NUC_IDLE_TIMEOUT": "Calibration timed out while waiting for the next point.",
+        "NUC_WRONG_PHASE": "The device is waiting for a different calibration step.",
+    }
+
+    def __init__(self, send, acknowledge, params, save_params, parent):
+        super().__init__(parent)
+        self.send = send
+        self.acknowledge = acknowledge
+        self.phase = 0
+        self.available = False
+        self.pending = ""
+        self.request_id = None
+        self._online = False
+        self._cancel_result = ""
+        self._transfer_cancellable = False
+        self._reset_samples()
+        self.uploader = FileUploadClient(send, self._upload_changed)
+        self.setObjectName("calibrationDialog")
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        self.setWindowTitle("Calibrate NUC (Two-Point)")
+        layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SetFixedSize)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        self.instruction = QLabel()
+        self.instruction.setObjectName("calibrationInstruction")
+        self.instruction.setMinimumWidth(440)
+        self.instruction.setWordWrap(True)
+        layout.addWidget(self.instruction)
+
+        frames = FocusWheelSpinBox()
+        frames.setRange(*NUC_AVERAGE_FRAME_RANGE)
+        frames.setKeyboardTracking(False)
+        frames.setToolTip("Number of RAW frames Toolkit averages at each blackbody temperature.")
+        self.parameters = CalibrationParameters(
+            "NUC", [("average_frames", "Average Frames per Point", frames)], params, save_params,
+        )
+        layout.addWidget(self.parameters)
+
+        self.table_status = QLabel()
+        self.table_status.setObjectName("calibrationStatus")
+        self.table_status.setWordWrap(True)
+        layout.addWidget(self.table_status)
+        self.notice = QLabel()
+        self.notice.setObjectName("calibrationStatus")
+        self.notice.setMinimumWidth(440)
+        self.notice.setWordWrap(True)
+        self.notice.setTextFormat(Qt.PlainText)
+        self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.notice)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.start = QPushButton("Start Calibration")
+        self.low = QPushButton("Capture Low")
+        self.high = QPushButton("Capture High")
+        self.cancel = QPushButton("Close")
+        for button in (self.start, self.low, self.high, self.cancel):
+            if button is not self.cancel:
+                button.setObjectName("primaryButton")
+            button.setAutoDefault(False)
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        self.start.clicked.connect(self.start_calibration)
+        self.low.clicked.connect(lambda: self.capture("LOW"))
+        self.high.clicked.connect(lambda: self.capture("HIGH"))
+        self.cancel.clicked.connect(self.reject)
+        self.refresh()
+
+    @property
+    def transfer(self):
+        return self.uploader if self.uploader.active else None
+
+    @property
+    def receiving_raw(self):
+        return self._sum is not None and self.pending.startswith("NUC CAPTURE ")
+
+    @property
+    def active(self):
+        return bool(self.phase or self.pending or self.transfer)
+
+    def open_calibration(self):
+        if not self.active:
+            self.parameters.restore()
+        self.show()
+
+    def refresh(self):
+        instructions = {
+            0: "Start Liveview and save a BPR (DPC) table on the device before calibration.",
+            1: "Fill the image with the low-temperature blackbody. Wait until stable, then click Capture Low.",
+            2: "Fill the image with the high-temperature blackbody. Wait until stable, then click Capture High.",
+            3: "Toolkit is preparing the new K/B pair for the device.",
+        }
+        self.instruction.setText(instructions.get(self.phase, instructions[0]))
+        self.parameters.setEnabled(not self.active)
+        self.table_status.setVisible(bool(self.table_status.text()))
+        self.notice.setVisible(bool(self.notice.text()))
+        enabled = self.available and not self.pending and self.transfer is None
+        for phase, button in enumerate((self.start, self.low, self.high)):
+            button.setVisible(self.phase == phase)
+            button.setEnabled(enabled and self.phase == phase)
+        self.cancel.setText("Cancel Calibration" if self.active else "Close")
+        can_stop_raw = self.receiving_raw and not self._capture_cancelled
+        self.cancel.setEnabled(can_stop_raw or
+                               (not self.pending and (self.transfer is None or self._transfer_cancellable)))
+
+    def start_calibration(self):
+        parameters = self.parameters.save_for_calibration()
+        if parameters is None:
+            return
+        self._reset_samples()
+        self._frame_count = parameters["average_frames"]
+        self._cancel_result = ""
+        self.request("NUC START", "Checking the BPR table and opening the shutter…")
+
+    def capture(self, point):
+        if point == "HIGH" and self.low_raw is None:
+            self._cancel("The low-temperature RAW is unavailable. Start a new calibration.")
+            return
+        if self._frame_count is None:
+            self.parameters.restore()
+            self._frame_count = self.parameters.saved["average_frames"]
+        try:
+            self._sum = np.zeros(NUC_TABLE_BYTES // 2, dtype=np.uint32)
+        except MemoryError:
+            self._cancel("Toolkit could not allocate memory to average the RAW frames.")
+            return
+        self._collected = 0
+        self._request_frame(point)
+
+    def _request_frame(self, point):
+        self._raw_transfer = self._frame = None
+        self._raw_error = ""
+        self._rejected_transfer = 0
+        message = f"Receiving {point.lower()} RAW frame {self._collected + 1} / {self._frame_count}…"
+        if not self.request(f"NUC CAPTURE {point}", message, quiet=bool(self._collected)):
+            self._cancel("Toolkit could not request the next RAW frame.")
+
+    def request(self, command, message, *, quiet=False):
+        if not self._online:
+            return False
+        self.pending = command
+        self.request_id = self.send(command, quiet=quiet)
+        if not self.request_id:
+            self.pending = ""
+            self.refresh()
+            return False
+        self.notice.setText(message)
+        self.state_changed.emit()
+        return True
+
+    def update_status(self, value):
+        self.phase = value["nuc_phase"]
+        tables = "Loaded" if value.get("nuc_table_loaded") else "Unavailable"
+        state = "On" if value.get("nuc_active") else "Off"
+        self.table_status.setText(f"K/B tables: {tables}    NUC: {state}")
+        self.refresh()
+
+    def reply(self, request_id, command, value):
+        if request_id != self.request_id or command != self.pending:
+            return
+        self.pending = ""
+        self.request_id = None
+        if command.startswith("NUC CAPTURE "):
+            if self._capture_cancelled:
+                self._cancel()
+            elif self._raw_error or not value.get("ok"):
+                error = value.get("error", "NUC_FAILED")
+                self._cancel(self._raw_error or self.errors.get(error, error))
+            elif self._frame is None or self._raw_transfer is not None:
+                self._cancel("The device replied before the RAW frame was verified.")
+            else:
+                self._accumulate_frame(command.rsplit(" ", 1)[-1])
+            return
+        if not value.get("ok"):
+            error = value.get("error", "NUC_FAILED")
+            message = self.errors.get(error, error)
+            if command.startswith("NUC FINISH "):
+                self._cancel(message)
+                return
+            self.notice.setText(message)
+        elif command == "NUC START":
+            self.notice.setText("BPR table loaded. Ready for low-temperature capture.")
+        elif command.startswith("NUC FINISH "):
+            self._point_finished(command.endswith(" HIGH"))
+        elif command == "NUC CANCEL":
+            self.notice.setText(self._cancel_result or "Calibration cancelled.")
+            self._cancel_result = ""
+        self.state_changed.emit()
+
+    def receive_raw(self, frame, link_session):
+        if self._capture_cancelled or self._raw_error:
+            self.raw_failed(self._raw_error, frame.transfer_id)
+            return
+        try:
+            if frame.kind == RAW_BEGIN:
+                metadata = frame.json()
+                point = self.pending.rsplit(" ", 1)[-1].lower()
+                if (self._frame is not None or metadata.get("kind") != "nuc"
+                    or metadata.get("stage") != f"nuc_{point}" or metadata.get("link_session") != link_session
+                    or (metadata.get("width"), metadata.get("height"), metadata.get("container_bits")) != (640, 480, 16)):
+                    raise ValueError("Unexpected RAW metadata for NUC calibration.")
+                self._raw_transfer = RawTransfer(frame, metadata, NUC_TABLE_BYTES)
+                self._frame = bytearray()
+            else:
+                if self._raw_transfer is None:
+                    raise ValueError("NUC RAW packet arrived before RAW_BEGIN.")
+                self._raw_transfer.accept(frame)
+                if frame.kind == RAW_DATA:
+                    self._frame.extend(frame.payload)
+                else:
+                    self._raw_transfer = None
+                    self.acknowledge(frame.transfer_id, True)
+        except (ValueError, MemoryError) as exc:
+            self.raw_failed(str(exc) or "Toolkit could not buffer the RAW frame.", frame.transfer_id)
+
+    def raw_failed(self, message, transfer_id=0):
+        if message and not self._raw_error:
+            self._raw_error = message
+        if self._raw_transfer is not None:
+            transfer_id = self._raw_transfer.transfer_id
+        self._raw_transfer = self._frame = None
+        if transfer_id and not self._rejected_transfer:
+            self._rejected_transfer = transfer_id
+            self.acknowledge(transfer_id, False)
+
+    def cancel_raw(self):
+        if self.receiving_raw:
+            self._capture_cancelled = True
+            self.raw_failed("")
+            if self._online:
+                self.notice.setText("Cancelling RAW capture…")
+                self.state_changed.emit()
+
+    def _accumulate_frame(self, point):
+        self._sum += np.frombuffer(self._frame, dtype="<u2")
+        self._frame = None
+        self._collected += 1
+        if self._collected < self._frame_count:
+            self._request_frame(point)
+            return
+        try:
+            # Round the nonnegative per-pixel mean to nearest, with halves rounded up.
+            self._sum += self._collected // 2
+            self._sum //= self._collected
+            self._average = self._sum.astype("<u2").tobytes()
+        except MemoryError:
+            self._cancel("Toolkit could not allocate memory for the averaged RAW.")
+            return
+        self._sum = None
+        if not self.request(f"NUC FINISH {point}", f"Toolkit averaged {self._collected} {point.lower()} RAW frames."):
+            self._cancel("Toolkit could not confirm the completed RAW capture.")
+
+    def _point_finished(self, high):
+        average, self._average = self._average, None
+        if not high:
+            self.low_raw = average
+            self.notice.setText(f"Toolkit averaged {self._collected} low-temperature RAW frames.")
+            return
+        self.notice.setText("Calculating Q7 K and B in Toolkit…")
+        try:
+            payload = build_nt533_nuc_pair(self.low_raw, average)
+        except (ValueError, MemoryError) as exc:
+            self._cancel(str(exc) or "Toolkit could not allocate memory for the K/B calculation.")
+            return
+        self.low_raw = None
+        self.uploader.start_payload(payload, "nuc_kb", self.chunk, require_loaded=True)
+
+    def _upload_changed(self, message, percent, busy, cancellable):
+        self._transfer_cancellable = cancellable
+        if not self._online:
+            return
+        if busy:
+            self.notice.setText(message)
+        elif percent == 100:
+            self._reset_samples()
+            self.phase = 0
+            self.notice.setText("Calibration complete. K/B saved and NUC active.")
+            self.send("STATUS", quiet=True)
+            self.send("LIST", quiet=True)
+        else:
+            self._cancel(message)
+            return
+        self.state_changed.emit()
+
+    def _reset_samples(self):
+        self.low_raw = self._sum = self._average = self._raw_transfer = self._frame = None
+        self._collected = self._rejected_transfer = 0
+        self._frame_count = None
+        self._raw_error = ""
+        self._capture_cancelled = False
+
+    def _cancel(self, result=""):
+        self.raw_failed("")
+        self._reset_samples()
+        self._cancel_result = result
+        if not self.request("NUC CANCEL", "Cancelling calibration…"):
+            if self._online:
+                self.notice.setText(result or "Could not cancel. Check device status.")
+            self.state_changed.emit()
+
+    def connected(self, chunk):
+        self._online = True
+        self.chunk = chunk
+        self.notice.clear()
+        self.refresh()
+
+    def expired(self, reason):
+        self._online = False
+        self.uploader.disconnected()
+        self._online = True
+        self.phase = 0
+        self.pending = ""
+        self.request_id = None
+        self._reset_samples()
+        self._cancel_result = ""
+        self.notice.setText(self.errors.get(reason, reason))
+        self.state_changed.emit()
+
+    def disconnected(self):
+        self._online = False
+        self.uploader.disconnected()
+        self.available = False
+        self.pending = ""
+        self.request_id = None
+        self.phase = 0
+        self._reset_samples()
+        self._cancel_result = ""
+        self.table_status.clear()
+        self.notice.setText("Device disconnected.")
+        self.refresh()
+
+    def reject(self):
+        if self.receiving_raw:
+            self.cancel_raw()
+            return
+        if self.pending:
+            return
+        transfer = self.transfer
+        if transfer is not None:
+            transfer.cancel()
+        elif self.phase:
+            self._cancel()
+        else:
+            self.parameters.save_on_close()
+            super().reject()
