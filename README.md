@@ -63,7 +63,7 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 
 在 **File Transfer** 選 **FFC Shading (ffc_shading.bin)**，可用 **Receive File** 備份，或用 **Send File** 還原。檔案共 614,432 bytes，包含校正檔頭及校驗值。533 會在驗證後保存，並依現有 FFC Shading、NUC 及 TDC 設定套用。
 
-**Receive File** 可下載 CFG、DPC、NUC K/B 或 FFC Shading。Toolkit 驗證後保存到輸出根目錄的 `virtual_com/download_<timestamp>_…`，可用 **Open Last Result Folder** 開啟。
+**Receive File** 可下載 CFG、DPC、NUC K/B 或 FFC Shading。Toolkit 驗證後存到 `virtual_com/download_YYYYMMDD_HHMMSS_<項目>`，例如 `download_20261127_165556_ffc_shading`。同名時依序加上 `_01`、`_02`。可用 **Open Last Result Folder** 開啟。
 
 主機驗證：
 

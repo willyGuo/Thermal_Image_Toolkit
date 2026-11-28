@@ -29,6 +29,9 @@ class Frame:
 class ProtocolFault:
     message: str
     transfer_id: int = 0
+    kind: int = 0
+    request_id: int = 0
+    payload_crc: bool = False
 
 
 def encode_frame(kind, request_id, transfer_id, sequence, payload):
@@ -82,7 +85,9 @@ class FrameParser:
             payload = bytes(self.buffer[HEADER.size:HEADER.size + size])
             if zlib.crc32(payload) != crc:
                 if not self._resync:
-                    result.append(ProtocolFault(f"Frame payload CRC mismatch (transfer {transfer}, packet {sequence})", transfer))
+                    result.append(ProtocolFault(
+                        f"Frame payload CRC mismatch (transfer {transfer}, packet {sequence})",
+                        transfer, kind, request, True))
                 # A short USB write can put the next valid header inside the
                 # failed payload range. Keep it available for resynchronization.
                 self._resync = True

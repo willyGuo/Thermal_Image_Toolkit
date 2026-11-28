@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -59,6 +60,9 @@ class ProtocolTests(unittest.TestCase):
         result = FrameParser().feed(wire + good)
         self.assertIsInstance(result[0], ProtocolFault)
         self.assertEqual(result[0].transfer_id, 2)
+        self.assertEqual(result[0].kind, RAW_DATA)
+        self.assertEqual(result[0].request_id, 1)
+        self.assertTrue(result[0].payload_crc)
         self.assertEqual(result[-1].request_id, 3)
         wire[20:24] = b"\xff" * 4
         parser = FrameParser()
@@ -164,6 +168,23 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(len(list(self.root.rglob("*.raw"))), 1)
         self.assertEqual(list(self.root.rglob("*.part")), [])
 
+    def test_recording_retry_discards_partial_without_interrupting_manifest(self):
+        data, frames = raw_frames(name="frame_000001_corrected.raw")
+        metadata = dict(frames[0].json(), kind="recording")
+        frames[0] = Frame(RAW_BEGIN, 4, 7, 0, js(metadata))
+        self.feed(frames[:2])
+        manifest_path = next(self.root.rglob("manifest.json"))
+        before = manifest_path.read_bytes()
+        self.receiver.retry(7)
+        self.assertEqual(manifest_path.read_bytes(), before)
+        self.assertFalse(list(self.root.rglob("*.part")))
+        self.assertEqual(self.acks, [])
+        self.feed([Frame(f.kind, f.request_id, 8, f.sequence, f.payload) for f in frames])
+        self.assertEqual(self.acks, [(8, True)])
+        self.assertEqual(next(self.root.rglob("*.raw")).read_bytes(), data)
+        self.assertEqual(len(list(self.root.rglob("manifest.json"))), 1)
+        self.assertEqual(json.loads(manifest_path.read_text())["files_saved"], 1)
+
 
 class QtProtocolTests(unittest.TestCase):
     @classmethod
@@ -193,8 +214,11 @@ class QtProtocolTests(unittest.TestCase):
     def response(self, request, value):
         self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, js(value)))
 
-    def handshake(self, *, nuc_calibration=False, bpr_capture=False, firmware=None, initial_status=None):
+    def handshake(self, *, nuc_calibration=False, bpr_capture=False, firmware=None, initial_status=None,
+                  record_crc_retry=False):
         hello = {"ok": True, "protocol": 1, "raw_ack": True, "link_session": 5, "device": "NT533"}
+        if record_crc_retry:
+            hello["record_crc_retry"] = True
         if firmware is not None:
             hello["firmware"] = firmware
         if bpr_capture:
@@ -462,6 +486,221 @@ class QtProtocolTests(unittest.TestCase):
         p._writer_failed(token, "old connection disk error")
         self.assertEqual(count, len(p.port.writes))
         self.assertEqual(list(Path(self.tmp.name).rglob("*.raw")), [])
+
+    def _retry_recording_frames(self, *, count=1, capability=True):
+        self.handshake(record_crc_retry=capability)
+        self.assertTrue(self.page.send_command(f"RECORD START corrected {count}"))
+        self.response(4, {"ok": True, "accepted": "recording"})
+        data, frames = raw_frames(name="frame_000031_corrected.raw")
+        metadata = dict(frames[0].json(), kind="recording", frame_index=31)
+        frames[0] = Frame(RAW_BEGIN, 4, 7, 0, js(metadata))
+        return data, frames
+
+    @staticmethod
+    def _wire(frame, corrupt=False):
+        wire = bytearray(encode_frame(frame.kind, frame.request_id, frame.transfer_id,
+                                      frame.sequence, frame.payload))
+        if corrupt:
+            wire[-1] ^= 1
+        return bytes(wire)
+
+    def _record_crc_retry_success(self, failed_kind):
+        data, frames = self._retry_recording_frames()
+        p = self.page
+        fault_index = 1 if failed_kind == RAW_DATA else 3
+        packets = [self._wire(frame) for frame in frames]
+        if failed_kind == RAW_DATA:
+            # Match the board's short CDC write: the next valid header lands
+            # inside the advertised payload range of this truncated record.
+            packets[fault_index] = packets[fault_index][:-2]
+        else:
+            packets[fault_index] = self._wire(frames[fault_index], True)
+        p.port.feed(b"".join(packets))
+        self.pump_until(lambda: b"@0 ACK 7 RETRY\r\n" in p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 OK\r\n", p.port.writes)
+        self.assertTrue(p._recording)
+        self.assertEqual(p._capture_error, "")
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.part")))
+        manifest_path = next(Path(self.tmp.name).rglob("manifest.json"))
+        manifest = json.loads(manifest_path.read_text())
+        self.assertEqual((manifest["state"], manifest["files_saved"]), ("receiving", 0))
+        # Old-ID valid packets and repeated CRC faults stay rejected, including after retry begins.
+        p.port.feed(self._wire(frames[1]) + self._wire(frames[1], True))
+        retried = [Frame(f.kind, f.request_id, 8, f.sequence, f.payload) for f in frames]
+        p.port.feed(self._wire(retried[0]) + self._wire(frames[2])
+                    + self._wire(frames[2], True) + b"".join(map(self._wire, retried[1:])))
+        self.pump_until(lambda: b"@0 ACK 8 OK\r\n" in p.port.writes)
+        self.assertEqual(p.port.writes.count(b"@0 ACK 7 RETRY\r\n"), 1)
+        self.assertNotIn(b"@0 ACK 8 RETRY\r\n", p.port.writes)
+        p.port.feed(encode_frame(EVENT, 4, 0, 0, js(dict(
+            event="recording", link_session=5, session_id=1, active=False,
+            saved=1, target=1, reason="requested image count reached"))))
+        self.pump_until(lambda: json.loads(manifest_path.read_text())["state"] == "complete")
+        self.assertEqual(next(Path(self.tmp.name).rglob("*.raw")).read_bytes(), data)
+        self.assertEqual(len(list(Path(self.tmp.name).rglob("manifest.json"))), 1)
+        index = json.loads(manifest_path.with_name("frames.jsonl").read_text())
+        self.assertEqual((index["frame_index"], index["filename"]), (31, "frame_000031_corrected.raw"))
+        self.assertFalse(any(b"RECORD STOP" in write for write in p.port.writes))
+
+    def test_short_recording_data_retries_same_image_after_partial_cleanup(self):
+        self._record_crc_retry_success(RAW_DATA)
+
+    def test_recording_end_packet_crc_retries_same_image(self):
+        self._record_crc_retry_success(RAW_END)
+
+    def test_recording_second_crc_failure_stops_without_second_retry(self):
+        _, frames = self._retry_recording_frames()
+        p = self.page
+        p.port.feed(self._wire(frames[0]) + self._wire(frames[1], True))
+        self.pump_until(lambda: b"@0 ACK 7 RETRY\r\n" in p.port.writes)
+        retried = [Frame(f.kind, f.request_id, 8, f.sequence, f.payload) for f in frames]
+        p.port.feed(self._wire(retried[0]) + self._wire(retried[1], True))
+        self.assertIn(b"@0 ACK 8 ERROR\r\n", p.port.writes)
+        self.assertNotIn(b"@0 ACK 8 RETRY\r\n", p.port.writes)
+        self.assertTrue(any(b"RECORD STOP" in write for write in p.port.writes))
+        self.pump_until(lambda: not list(Path(self.tmp.name).rglob("*.part")))
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.raw")))
+
+    def test_recording_crc_retry_requires_negotiated_current_normal_recording(self):
+        _, frames = self._retry_recording_frames()
+        p = self.page
+        p.port.feed(self._wire(frames[0]))
+        for capability, stop, kind, request, transfer, payload_crc, bpr, raw_kind in (
+            (False, False, RAW_DATA, 4, 7, True, None, "recording"),
+            (True, True, RAW_DATA, 4, 7, True, None, "recording"),
+            (True, False, RESPONSE, 4, 7, True, None, "recording"),
+            (True, False, EVENT, 4, 7, True, None, "recording"),
+            (True, False, RAW_BEGIN, 4, 7, True, None, "recording"),
+            (True, False, RAW_DATA, 4, 7, False, None, "recording"),
+            (True, False, RAW_DATA, 8, 7, True, None, "recording"),
+            (True, False, RAW_DATA, 4, 9, True, None, "recording"),
+            (True, False, RAW_DATA, 4, 7, True, 4, "recording"),
+            (True, False, RAW_DATA, 4, 7, True, None, "snapshot"),
+        ):
+            with self.subTest(kind=kind, capability=capability, stop=stop, bpr=bpr, raw_kind=raw_kind):
+                p._record_crc_retry, p._record_stop_requested = capability, stop
+                p.bpr_dialog.capture_request = bpr
+                p._active_raw_metadata["kind"] = raw_kind
+                self.assertFalse(p._retry_record_crc(ProtocolFault("CRC", transfer, kind, request, payload_crc)))
+        p.bpr_dialog.capture_request = None
+        p.disconnect_port()
+        self.assertFalse(p._record_crc_retry)
+        self.assertIsNone(p._retry_expected)
+        self.assertFalse(p._rejected_transfers)
+
+    def test_control_payload_crc_never_retries_recording(self):
+        _, frames = self._retry_recording_frames()
+        p = self.page
+        p.port.feed(self._wire(frames[0]))
+        p.port.feed(self._wire(Frame(RESPONSE, 4, 7, 0, js({"ok": True})), True))
+        self.assertIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 RETRY\r\n", p.port.writes)
+
+    def test_manual_stop_before_worker_retry_barrier_suppresses_retry(self):
+        _, frames = self._retry_recording_frames()
+        p = self.page
+        entered, release = threading.Event(), threading.Event()
+        retry = RawReceiver.retry
+
+        def blocked(receiver, transfer):
+            entered.set()
+            release.wait(3)
+            retry(receiver, transfer)
+
+        with patch.object(RawReceiver, "retry", blocked):
+            try:
+                p.port.feed(self._wire(frames[0]) + self._wire(frames[1], True))
+                self.pump_until(entered.is_set)
+                self.assertNotIn(b"@0 ACK 7 RETRY\r\n", p.port.writes)
+                p.message_edit.setText("RECORD STOP")
+                p.send_message()
+                self.assertTrue(p._record_stop_requested)
+            finally:
+                release.set()
+            self.pump_until(lambda: b"@0 ACK 7 ERROR\r\n" in p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 RETRY\r\n", p.port.writes)
+
+    def test_retry_begin_must_keep_recording_image_identity(self):
+        _, frames = self._retry_recording_frames()
+        p = self.page
+        p.port.feed(self._wire(frames[0]) + self._wire(frames[1], True))
+        self.pump_until(lambda: b"@0 ACK 7 RETRY\r\n" in p.port.writes)
+        metadata = dict(frames[0].json(), frame_index=32, filename="frame_000032_corrected.raw")
+        p.port.feed(self._wire(Frame(RAW_BEGIN, 4, 8, 0, js(metadata))))
+        self.assertIn(b"@0 ACK 8 ERROR\r\n", p.port.writes)
+        self.assertIn("changed the image identity", p._capture_error)
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.raw")))
+
+    def test_manual_bpr_recording_never_qualifies_for_retry(self):
+        self.handshake(record_crc_retry=True)
+        p = self.page
+        self.assertTrue(p.send_command("RECORD START original 12 BPR"))
+        self.response(4, {"ok": True, "accepted": "recording"})
+        _, frames = raw_frames(name="frame_000000_original.raw")
+        metadata = dict(frames[0].json(), kind="recording", stage="original")
+        p.port.feed(self._wire(Frame(RAW_BEGIN, 4, 7, 0, js(metadata))) + self._wire(frames[1], True))
+        self.assertIsNone(p.bpr_dialog.capture_request)
+        self.assertIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 RETRY\r\n", p.port.writes)
+
+    def test_rejected_or_delayed_start_response_does_not_rearm_after_stop(self):
+        self.handshake(record_crc_retry=True)
+        p = self.page
+        self.assertTrue(p.send_command("RECORD START corrected 1"))  # 4
+        self.assertTrue(p.send_command("RECORD STOP"))  # 5, before START acknowledgement
+        self.response(4, {"ok": True, "accepted": "recording"})
+        self.assertTrue(p._record_stop_requested)
+        self.assertTrue(p.send_command("RECORD START corrected 1"))  # 6, rejected
+        self.response(6, {"ok": False, "error": "RECORD_UNAVAILABLE_OR_BUSY"})
+        self.assertTrue(p._record_stop_requested)
+        self.assertTrue(p.send_command("RECORD START corrected 1"))  # 7, accepted after STOP
+        self.response(7, {"ok": True, "accepted": "recording"})
+        self.assertFalse(p._record_stop_requested)
+
+    def test_whole_file_crc_failure_never_requests_retry(self):
+        _, frames = self._retry_recording_frames()
+        p = self.page
+        p.port.feed(b"".join(map(self._wire, frames[:-1])))
+        bad_end = Frame(RAW_END, 4, 7, 3, js({"bytes": 8, "crc32": 0}))
+        p.port.feed(self._wire(bad_end))  # Frame payload CRC is valid; whole-file CRC is wrong.
+        self.pump_until(lambda: b"@0 ACK 7 ERROR\r\n" in p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 RETRY\r\n", p.port.writes)
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.raw")))
+
+    def test_older_recording_peer_keeps_error_ack_and_stop_behavior(self):
+        _, frames = self._retry_recording_frames(capability=False)
+        p = self.page
+        p.port.feed(self._wire(frames[0]) + self._wire(frames[1], True))
+        self.assertIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 RETRY\r\n", p.port.writes)
+        self.assertTrue(any(b"RECORD STOP" in write for write in p.port.writes))
+
+    def test_retry_budget_resets_for_the_next_recording_image(self):
+        _, frames = self._retry_recording_frames(count=2)
+        p = self.page
+        p.port.feed(self._wire(frames[0]) + self._wire(frames[1], True))
+        self.pump_until(lambda: b"@0 ACK 7 RETRY\r\n" in p.port.writes)
+        retried = [Frame(f.kind, f.request_id, 8, f.sequence, f.payload) for f in frames]
+        p.port.feed(b"".join(map(self._wire, retried)))
+        self.pump_until(lambda: b"@0 ACK 8 OK\r\n" in p.port.writes)
+        metadata = dict(frames[0].json(), frame_index=32, filename="frame_000032_corrected.raw")
+        p.port.feed(self._wire(Frame(RAW_BEGIN, 4, 9, 0, js(metadata)))
+                    + self._wire(Frame(RAW_DATA, 4, 9, 1, frames[1].payload), True))
+        self.pump_until(lambda: b"@0 ACK 9 RETRY\r\n" in p.port.writes)
+        self.assertNotIn(b"@0 ACK 9 ERROR\r\n", p.port.writes)
+
+    def test_recording_disk_sync_failure_never_requests_retry(self):
+        _, frames = self._retry_recording_frames()
+        p = self.page
+        p.port.feed(b"".join(map(self._wire, frames[:-1])))
+        self.pump_until(lambda: bool(list(Path(self.tmp.name).rglob("*.part"))))
+        with patch("thermal_toolkit.features.serial_terminal.raw_receiver.os.fsync", side_effect=OSError("disk full")):
+            p.port.feed(self._wire(frames[-1]))
+            self.pump_until(lambda: bool(p._capture_error))
+        self.assertIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
+        self.assertNotIn(b"@0 ACK 7 RETRY\r\n", p.port.writes)
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.raw")))
 
     def test_read_all_shows_cfg_values_in_console(self):
         self.handshake()

@@ -6,10 +6,16 @@ import queue
 import re
 import threading
 import zlib
+from dataclasses import dataclass
 
 from PyQt5.QtCore import QObject, pyqtSignal
 from thermal_toolkit.core.paths import unique_result_dir
 from .protocol import RAW_BEGIN, RAW_DATA, RAW_END
+
+
+@dataclass(frozen=True)
+class _RetryRaw:
+    transfer_id: int
 
 
 class RawTransfer:
@@ -82,6 +88,16 @@ class RawReceiver:
                 self._json(session["directory"] / "manifest.json", session["manifest"])
             except OSError:
                 pass
+
+    def retry(self, transfer_id):
+        """Discard only this partial image; keep the recording's durable state."""
+        current = self.current
+        if (not current or current["transfer"].transfer_id != transfer_id
+            or current["metadata"]["kind"] != "recording"):
+            raise ValueError("Recording RAW retry no longer matches the partial image")
+        current["file"].close()
+        current["partial"].unlink()
+        self.current = None
 
     def accept(self, frame, root=None, settings=None):
         try:
@@ -196,6 +212,7 @@ class RawWriter(QObject):
     recording_finished = pyqtSignal(int, object, dict, object)
     progress = pyqtSignal(int, int, int, str)
     failed = pyqtSignal(int, str)
+    retry_ready = pyqtSignal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -227,6 +244,15 @@ class RawWriter(QObject):
             self.abort()
             return False
         return True
+
+    def retry(self, transfer_id):
+        """FIFO barrier: remove the partial before the GUI requests retransmission."""
+        self._start()
+        try:
+            self.queue.put_nowait((self.generation, _RetryRaw(transfer_id), None, None))
+            return True
+        except queue.Full:
+            return False
 
     def abort(self, reason=None):
         self.abort_reason = reason
@@ -261,7 +287,10 @@ class RawWriter(QObject):
                 if token != self.generation:
                     continue
                 try:
-                    if isinstance(frame, dict):
+                    if isinstance(frame, _RetryRaw):
+                        receiver.retry(frame.transfer_id)
+                        self.retry_ready.emit(generation, frame.transfer_id)
+                    elif isinstance(frame, dict):
                         directory = receiver.event(frame)
                         if root is not None and frame.get("event") == "recording" and not frame.get("active"):
                             self.recording_finished.emit(generation, root, frame, directory)

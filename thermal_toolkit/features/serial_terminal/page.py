@@ -3,6 +3,7 @@
 import codecs
 import json
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -73,6 +74,16 @@ class SerialTerminalPage(QWidget):
         self._last_status_sent = 0
         self._active_transfer = 0
         self._discard_transfer = 0
+        self._record_crc_retry = False
+        self._record_stop_requested = False
+        self._record_stop_sent = 0
+        self._normal_record_request = None
+        self._active_raw_metadata = None
+        self._active_raw_request = 0
+        self._active_raw_retried = False
+        self._retry_expected = None
+        self._retry_pending = 0
+        self._rejected_transfers = deque(maxlen=64)
 
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         root = QVBoxLayout(self)
@@ -211,6 +222,7 @@ class SerialTerminalPage(QWidget):
         self.writer.recording_finished.connect(self._recording_finished)
         self.writer.progress.connect(self._writer_progress)
         self.writer.failed.connect(self._writer_failed)
+        self.writer.retry_ready.connect(self._writer_retry_ready)
         self.request_timer = QTimer(self)
         self.request_timer.setInterval(1000)
         self.request_timer.timeout.connect(self._check_timeouts)
@@ -307,6 +319,16 @@ class SerialTerminalPage(QWidget):
         self._recording = False
         self._pending.clear()
         self._active_transfer = self._discard_transfer = 0
+        self._record_crc_retry = False
+        self._record_stop_requested = False
+        self._record_stop_sent = 0
+        self._normal_record_request = None
+        self._active_raw_metadata = None
+        self._active_raw_request = 0
+        self._active_raw_retried = False
+        self._retry_expected = None
+        self._retry_pending = 0
+        self._rejected_transfers.clear()
         self.writer.abort(self._capture_error or "COM disconnected")
         self.parser.reset()
         self.device.set_ready(False)
@@ -378,6 +400,9 @@ class SerialTerminalPage(QWidget):
                 self.append_received(self._decoder.decode(item))
                 continue
             if isinstance(item, ProtocolFault):
+                if (item.kind in (RAW_BEGIN, RAW_DATA, RAW_END)
+                    and item.transfer_id in self._rejected_transfers):
+                    continue
                 transfer = self.active_file_transfer()
                 if transfer:
                     transfer.disconnected("File transfer response CRC failed. Reconnect before retrying.")
@@ -385,6 +410,8 @@ class SerialTerminalPage(QWidget):
                     break
                 if self.nuc_dialog.receiving_raw:
                     self.nuc_dialog.raw_failed(item.message, item.transfer_id)
+                elif self._retry_record_crc(item):
+                    pass
                 else:
                     self._raw_failed(item.message)
                 continue
@@ -395,6 +422,8 @@ class SerialTerminalPage(QWidget):
                     self._event(item.json(), item.request_id)
                 elif item.kind in (RAW_BEGIN, RAW_DATA, RAW_END):
                     if not self._protocol_ready:
+                        continue
+                    if item.transfer_id in self._rejected_transfers:
                         continue
                     if self.nuc_dialog.receiving_raw and item.request_id == self.nuc_dialog.request_id:
                         self.nuc_dialog.receive_raw(item, self._link_session)
@@ -408,6 +437,16 @@ class SerialTerminalPage(QWidget):
                             self._acknowledge(item.transfer_id, False)
                             continue
                         self._active_transfer = item.transfer_id
+                        if self._retry_expected is not None:
+                            request, expected = self._retry_expected
+                            if self._retry_pending or item.request_id != request or metadata != expected:
+                                raise ValueError("Recording RAW retry changed the image identity")
+                            self._active_raw_retried = True
+                            self._retry_expected = None
+                        else:
+                            self._active_raw_retried = False
+                        self._active_raw_metadata = metadata
+                        self._active_raw_request = item.request_id
                         self._discard_transfer = 0
                         self.device.set_capture_active(True)
                     if item.transfer_id != self._active_transfer or item.transfer_id == self._discard_transfer:
@@ -426,6 +465,10 @@ class SerialTerminalPage(QWidget):
         self._sync_control_pending()
 
     def send_command(self, command, *, quiet=False):
+        if command == "RECORD STOP":
+            # User intent also suppresses a queued retry when TX cannot accept STOP.
+            self._record_stop_requested = True
+            self._record_stop_sent = time.monotonic()
         if not self._connected or not self.port.isOpen():
             self.device.set_capture_active(False)
             return False
@@ -523,6 +566,7 @@ class SerialTerminalPage(QWidget):
             version = value.get("firmware")
             self._firmware_version = version if isinstance(version, str) and version else None
             self._protocol_ready = True
+            self._record_crc_retry = value.get("record_crc_retry") is True
             self.dfu_supported = value.get("firmware_dfu") is True
             self.device.set_action_supported("FIRMWARE", self.dfu_supported)
             self.file_transfer.configure(value)
@@ -580,10 +624,14 @@ class SerialTerminalPage(QWidget):
                 for pending_command, _, _ in self._pending.values()
             )
             if active or not capture_pending:
-                if not active and self._active_transfer:
+                if not active and (self._active_transfer or self._retry_expected is not None):
                     self.writer.abort(value.get("reason") or "Device ended transfer before RAW_END")
                     self._active_transfer = 0
+                    self._retry_expected = None
+                    self._retry_pending = 0
                     self.device.progress.setValue(0)
+                if not active:
+                    self._normal_record_request = None
                 self.device.set_capture_active(active)
                 # Idle STATUS retains the device's last recording counters.
                 if recording or (self._recording and not active):
@@ -596,6 +644,10 @@ class SerialTerminalPage(QWidget):
             return
         elif command.startswith(("SNAPSHOT", "RECORD START")):
             self._recording = command.startswith("RECORD START")
+            if self._recording:
+                self._normal_record_request = frame.request_id if "BPR" not in command.split()[2:] else None
+                if _sent > self._record_stop_sent:
+                    self._record_stop_requested = False
             self.device.set_capture_active(True)
             self._last_capture_rx = time.monotonic()
         self.append_record("RX", json.dumps(value, ensure_ascii=False))
@@ -642,6 +694,9 @@ class SerialTerminalPage(QWidget):
                 self._recording = active
                 if not active:
                     self._active_transfer = 0
+                    self._normal_record_request = None
+                    self._retry_expected = None
+                    self._retry_pending = 0
                 self.device.set_capture_active(active)
                 self._record_status(value)
                 self.bpr_dialog.recording_event(request_id, value)
@@ -662,23 +717,63 @@ class SerialTerminalPage(QWidget):
         self.device.capture_status.setText(f"PC confirmed: {saved} / {target} images\nSkipped while transferring: {value.get('skipped', 0)}" + (f"\n{reason}" if reason else ""))
 
     def _send_raw_ack(self, transfer, ok):
+        return self._send_raw_status(transfer, "OK" if ok else "ERROR")
+
+    def _send_raw_status(self, transfer, status):
         if not transfer or not self._connected or not self.port.isOpen():
             return False
-        payload = f"@0 ACK {transfer} {'OK' if ok else 'ERROR'}".encode("ascii") + LINE_ENDING
+        payload = f"@0 ACK {transfer} {status}".encode("ascii") + LINE_ENDING
         if self.port.bytesToWrite() + len(payload) > self.MAX_PENDING_BYTES or self.port.write(payload) != len(payload):
             self.append_record("ERROR", "Cannot acknowledge RAW transfer; disconnecting.")
             self.disconnect_port()
             return False
         return True
 
+    def _retry_record_crc(self, fault):
+        metadata = self._active_raw_metadata
+        if not (self._record_crc_retry and fault.payload_crc and fault.kind in (RAW_DATA, RAW_END)
+                and fault.transfer_id == self._active_transfer and self._active_transfer
+                and fault.request_id == self._active_raw_request
+                and fault.request_id == self._normal_record_request
+                and self._recording and not self._record_stop_requested and not self._capture_error
+                and metadata and metadata.get("kind") == "recording"
+                and self.bpr_dialog.capture_request is None and not self._active_raw_retried
+                and not self._retry_pending and self._retry_expected is None):
+            return False
+        self._retry_expected = (self._active_raw_request, dict(metadata))
+        self._retry_pending = fault.transfer_id
+        self._rejected_transfers.append(fault.transfer_id)
+        if not self.writer.retry(fault.transfer_id):
+            self._raw_failed("PC writer queue is full while preparing RAW retry")
+            return True
+        self._last_capture_rx = time.monotonic()
+        self.device.progress.setValue(0)
+        self.device.capture_status.setText("RAW packet CRC failed. Retrying this image once…")
+        self.append_record("RETRY", fault.message)
+        return True
+
+    def _writer_retry_ready(self, generation, transfer):
+        if (generation != self.writer.generation or transfer != self._retry_pending
+            or transfer != self._active_transfer):
+            return
+        if self._record_stop_requested or not self._recording or self._capture_error:
+            self._raw_failed("Recording stopped before RAW retry")
+            return
+        if self._send_raw_status(transfer, "RETRY"):
+            self._active_transfer = 0
+            self._active_raw_metadata = None
+            self._retry_pending = 0
+            self._last_capture_rx = time.monotonic()
+
     def _acknowledge(self, transfer, ok):
         if transfer == self._active_transfer and self._send_raw_ack(transfer, ok):
             self._active_transfer = 0
+            self._active_raw_metadata = None
             if not ok:
                 self._discard_transfer = transfer
 
     def _writer_acknowledged(self, generation, transfer, ok):
-        if generation == self.writer.generation:
+        if generation == self.writer.generation and transfer not in self._rejected_transfers:
             self._acknowledge(transfer, ok)
 
     def _writer_progress(self, generation, received, total, filename):
@@ -708,6 +803,8 @@ class SerialTerminalPage(QWidget):
         if not self.device.capture_active and not self._active_transfer:
             return
         self._capture_error = message
+        self._retry_expected = None
+        self._retry_pending = 0
         self._acknowledge(self._active_transfer, False)
         self.writer.abort(message)
         self.device.progress.setValue(0)

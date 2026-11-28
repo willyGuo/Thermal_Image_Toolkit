@@ -1,6 +1,8 @@
 """Receive complete device files and publish verified copies in the results folder."""
 
 from datetime import datetime
+from errno import EEXIST, ENOTEMPTY
+from itertools import count
 import os
 from pathlib import Path
 import re
@@ -137,8 +139,9 @@ class FileDownloadClient:
     def _save(self):
         root = Path(self.output_root()) / "virtual_com"
         root.mkdir(parents=True, exist_ok=True)
-        stage = Path(mkdtemp(prefix=datetime.now().strftime(".download_%Y%m%d_%H%M%S_"), dir=root))
-        directory = stage.with_name(stage.name[1:])
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        basename = f"download_{stamp}_{self.kind}"
+        stage = Path(mkdtemp(prefix=f".{basename}_", dir=root))
         try:
             for index, name in enumerate(self.names):
                 start = index * NUC_TABLE_BYTES if len(self.names) == 2 else 0
@@ -148,13 +151,23 @@ class FileDownloadClient:
                         raise OSError("Incomplete PC file write.")
                     file.flush()
                     os.fsync(file.fileno())
-            stage.rename(directory)
+            for suffix in count():
+                name = f"{basename}_{suffix:02d}" if suffix else basename
+                directory = root / name
+                if directory.exists() or directory.is_symlink():
+                    continue
+                try:
+                    stage.rename(directory)
+                except OSError as exc:
+                    if exc.errno not in (EEXIST, ENOTEMPTY):
+                        raise
+                else:
+                    return directory
         except OSError:
             for name in self.names:
                 (stage / name).unlink(missing_ok=True)
             stage.rmdir()
             raise
-        return directory
 
     def _reset(self):
         self.active = False

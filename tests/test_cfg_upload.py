@@ -1,4 +1,5 @@
 """File validation and Qt upload handshake/progress/cancel/commit behavior with fake COM."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -285,7 +286,9 @@ class CfgQtTests(unittest.TestCase):
         self.assertEqual(command, "FILE DONE 67")
         return rid
 
-    def test_download_saves_device_files_and_publishes_result_folder(self):
+    @patch("thermal_toolkit.features.serial_terminal.file_download.datetime")
+    def test_download_saves_device_files_and_publishes_result_folder(self, clock):
+        clock.now.return_value = datetime(2026, 11, 27, 16, 55, 56)
         self.handshake(dpc_supported=True, nuc_supported=True, download_supported=True, shading_supported=True)
         panel = self.page.file_transfer
         directories = []
@@ -309,12 +312,20 @@ class CfgQtTests(unittest.TestCase):
                 self.assertEqual(len(directories), count + 1)
                 directory = Path(directories[-1])
                 self.assertEqual(directory.parent, Path(self.tmp.name) / "virtual_com")
-                self.assertTrue(directory.name.startswith("download_"))
+                self.assertEqual(directory.name, f"download_20261127_165556_{kind}")
                 self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, files)
                 self.assertEqual(panel.progress.value(), 100)
                 self.assertTrue(panel.receive_btn.isEnabled())
                 self.assertTrue(self.page.device.snapshot.isEnabled())
         self.assertEqual(len(set(directories)), len(samples))
+        new_cfg = b"fps=30\n"
+        rid = self.receive_until_done("app_cfg", TARGETS["app_cfg"], new_cfg)
+        self.response(rid, dict(ok=True, completed="file_download", download_id=67,
+                                bytes=len(new_cfg), crc32=zlib.crc32(new_cfg)))
+        self.assertEqual(Path(directories[-1]).name, "download_20261127_165556_app_cfg_01")
+        self.assertEqual((Path(directories[-1]) / "tiffany_thermal.cfg").read_bytes(), new_cfg)
+        self.assertEqual((Path(directories[0]) / "tiffany_thermal.cfg").read_bytes(),
+                         samples[0][2]["tiffany_thermal.cfg"])
         self.assertNotIn("FILE READ ", self.page.console.toPlainText())
 
     def test_bad_download_crc_and_cancel_do_not_publish_files(self):
