@@ -9,6 +9,9 @@ from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 
 
+FFC_RAW_COMMAND = "FFC RUN RAW"
+
+
 SETTING_LABELS = {
     "agc_weighted_enable": "Weighted Mapping AGC",
     "agc_histogram_p1_p99_enable": "Histogram AGC",
@@ -66,7 +69,7 @@ class DevicePanel(QWidget):
         self.ready = False
         self.capture_active = False
         self.control_pending = False
-        self.unsupported_actions = {"NUC", "BPR", "FIRMWARE"}
+        self.unsupported_actions = {"NUC", "BPR", "FIRMWARE", FFC_RAW_COMMAND}
         self.action_buttons = {}
         self.read_status = self._action_button("Read Status", "STATUS")
 
@@ -90,7 +93,7 @@ class DevicePanel(QWidget):
         self.choice.hide()
         self.choice_label.hide()
         buttons = QHBoxLayout()
-        self.apply = QPushButton("Apply")
+        self.apply = QPushButton("Write")
         self.apply.setObjectName("primaryButton")
         self.read = QPushButton("Read")
         self.refresh = QPushButton("Read All")
@@ -167,6 +170,7 @@ class DevicePanel(QWidget):
         layout.addWidget(self._action_button("Calibrate NUC", "NUC", "startButton"), 1, 0, 1, 2)
         layout.addWidget(self._action_button("Run FFC", "FFC RUN", "primaryButton"), 2, 0)
         layout.addWidget(self._action_button("FFC Shading", "FFC SHADING", "primaryButton"), 2, 1)
+        layout.addWidget(self._action_button("Run FFC + Save RAW", FFC_RAW_COMMAND, "primaryButton"), 3, 0, 1, 2)
         layout.setColumnStretch(0, 1)
         layout.setColumnStretch(1, 1)
 

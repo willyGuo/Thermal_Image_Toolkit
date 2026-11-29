@@ -215,10 +215,14 @@ class QtProtocolTests(unittest.TestCase):
         self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, js(value)))
 
     def handshake(self, *, nuc_calibration=False, bpr_capture=False, firmware=None, initial_status=None,
-                  record_crc_retry=False):
+                  record_crc_retry=False, ffc_raw_capture=False, snapshot_crc_retry=False):
         hello = {"ok": True, "protocol": 1, "raw_ack": True, "link_session": 5, "device": "NT533"}
         if record_crc_retry:
             hello["record_crc_retry"] = True
+        if ffc_raw_capture:
+            hello["ffc_raw_capture"] = True
+        if snapshot_crc_retry:
+            hello["snapshot_crc_retry"] = True
         if firmware is not None:
             hello["firmware"] = firmware
         if bpr_capture:
@@ -267,6 +271,61 @@ class QtProtocolTests(unittest.TestCase):
         p.port.feed(encode_frame(EVENT, 6, 0, 0, js({"event": "snapshot_complete", "session_id": 1, "link_session": 5, "ok": True})))
         self.assertFalse(p.device.capture_active)
         self.assertIn("Snapshot saved", p.device.capture_status.text())
+
+    def test_ffc_reference_button_saves_four_pairs_in_one_snapshot(self):
+        p = self.page
+        button = p.device.action_buttons["FFC RUN RAW"]
+        self.assertFalse(button.isEnabled())
+        self.handshake(ffc_raw_capture=True)
+        self.assertTrue(button.isEnabled())
+        button.click()
+        self.assertEqual(p.port.writes[-1], b"@4 FFC RUN RAW\r\n")
+        self.assertFalse(button.isEnabled())
+        self.response(4, {"ok": True, "accepted": "ffc_raw"})
+        self.assertTrue(p.device.capture_active)
+        self.assertFalse(p.device.stop.isEnabled())
+        expected = {}
+        transfer = 10
+        for sample in range(1, 5):
+            for stage in ("ffc_original", "ffc_input"):
+                name = f"snapshot_0001_{stage}_{sample:02d}_raw16_2x2.raw"
+                data, frames = raw_frames(transfer=transfer, name=name)
+                frames[0] = Frame(RAW_BEGIN, 4, transfer, 0, js(dict(
+                    frames[0].json(), stage=stage, frame_index=sample, timestamp_us=sample * 33_333)))
+                for frame in frames:
+                    p.port.feed(encode_frame(frame.kind, 4, transfer, frame.sequence, frame.payload))
+                self.pump_until(lambda: f"@0 ACK {transfer} OK\r\n".encode() in p.port.writes)
+                expected[name] = data
+                transfer += 1
+        p.port.feed(encode_frame(EVENT, 4, 0, 0, js(dict(
+            event="snapshot_complete", session_id=1, link_session=5, ok=True,
+            ffc_calibration_ok=False, saved=8, target=8))))
+        self.assertFalse(p.device.capture_active)
+        self.assertTrue(button.isEnabled())
+        self.assertIn("FFC calibration reported a failure", p.device.capture_status.text())
+        manifest = next(Path(self.tmp.name).rglob("manifest.json"))
+        self.pump_until(lambda: json.loads(manifest.read_text())["state"] == "complete")
+        self.assertEqual({f.name: f.read_bytes() for f in manifest.parent.glob("*.raw")}, expected)
+
+    def test_ffc_reference_crc_failure_cleans_partial_and_reports_failure(self):
+        self.handshake(ffc_raw_capture=True, snapshot_crc_retry=True)
+        p = self.page
+        p.device.action_buttons["FFC RUN RAW"].click()
+        self.response(4, {"ok": True, "accepted": "ffc_raw"})
+        _, frames = raw_frames(name="snapshot_0001_ffc_original_01_raw16_2x2.raw")
+        frames[0] = Frame(RAW_BEGIN, 4, 7, 0, js(dict(frames[0].json(), stage="ffc_original")))
+        p.port.feed(self._wire(frames[0]) + self._wire(frames[1], True))
+        self.assertIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
+        self.assertFalse(any(b"RECORD STOP" in command for command in p.port.writes))
+        p.port.feed(encode_frame(EVENT, 4, 0, 0, js(dict(
+            event="snapshot_complete", session_id=1, link_session=5, ok=False,
+            ffc_calibration_ok=True, saved=0, target=8))))
+        root = Path(self.tmp.name)
+        self.pump_until(lambda: any(
+            json.loads(path.read_text())["state"] == "failed" for path in root.rglob("manifest.json")))
+        self.assertFalse(list(root.rglob("*.part")))
+        self.assertIn("CRC mismatch", p.device.capture_status.text())
+        self.assertTrue(p.device.action_buttons["FFC RUN RAW"].isEnabled())
 
     def test_device_settings_separate_each_denoise_mode(self):
         self.handshake()
@@ -549,6 +608,53 @@ class QtProtocolTests(unittest.TestCase):
     def test_recording_end_packet_crc_retries_same_image(self):
         self._record_crc_retry_success(RAW_END)
 
+    def test_snapshot_crc_retry_preserves_completed_stages(self):
+        self.handshake(snapshot_crc_retry=True)
+        p = self.page
+        p.device.snapshot.click()
+        self.assertIn(b"@4 SNAPSHOT all\r\n", p.port.writes)
+
+        data, original = raw_frames(transfer=6, name="snapshot_0001_input_raw16_2x2.raw")
+        original[0] = Frame(RAW_BEGIN, 4, 6, 0, js(dict(original[0].json(), stage="original")))
+        p.port.feed(b"".join(map(self._wire, original)))
+        self.pump_until(lambda: b"@0 ACK 6 OK\r\n" in p.port.writes)
+
+        _, corrected = raw_frames()
+        p.port.feed(self._wire(corrected[0]) + self._wire(corrected[1])[:-2]
+                    + self._wire(corrected[2]))
+        self.pump_until(lambda: b"@0 ACK 7 RETRY\r\n" in p.port.writes)
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.part")))
+        self.response(4, {"ok": True, "accepted": "snapshot"})
+
+        resent = [Frame(f.kind, f.request_id, 8, f.sequence, f.payload) for f in corrected]
+        p.port.feed(b"".join(map(self._wire, resent)))
+        self.pump_until(lambda: b"@0 ACK 8 OK\r\n" in p.port.writes)
+        p.port.feed(encode_frame(EVENT, 4, 0, 0, js(dict(
+            event="snapshot_complete", link_session=5, session_id=1, ok=True))))
+
+        manifest = next(Path(self.tmp.name).rglob("manifest.json"))
+        self.pump_until(lambda: json.loads(manifest.read_text())["state"] == "complete")
+        self.assertEqual({f.name: f.read_bytes() for f in manifest.parent.glob("*.raw")},
+                         {original[0].json()["filename"]: data, corrected[0].json()["filename"]: data})
+        rows = [json.loads(line) for line in manifest.with_name("frames.jsonl").read_text().splitlines()]
+        self.assertEqual([row["stage"] for row in rows], ["original", "corrected"])
+        self.assertFalse(any(b"RECORD STOP" in write for write in p.port.writes))
+
+    def test_snapshot_second_crc_failure_stops_without_second_retry(self):
+        self.handshake(snapshot_crc_retry=True)
+        p = self.page
+        p.device.snapshot.click()
+        self.response(4, {"ok": True, "accepted": "snapshot"})
+        _, frames = raw_frames()
+        p.port.feed(self._wire(frames[0]) + self._wire(frames[1], True))
+        self.pump_until(lambda: b"@0 ACK 7 RETRY\r\n" in p.port.writes)
+        resent = [Frame(f.kind, f.request_id, 8, f.sequence, f.payload) for f in frames]
+        p.port.feed(self._wire(resent[0]) + self._wire(resent[1], True))
+        self.assertIn(b"@0 ACK 8 ERROR\r\n", p.port.writes)
+        self.assertNotIn(b"@0 ACK 8 RETRY\r\n", p.port.writes)
+        self.pump_until(lambda: not list(Path(self.tmp.name).rglob("*.part")))
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.raw")))
+
     def test_recording_second_crc_failure_stops_without_second_retry(self):
         _, frames = self._retry_recording_frames()
         p = self.page
@@ -582,7 +688,7 @@ class QtProtocolTests(unittest.TestCase):
                 p._record_crc_retry, p._record_stop_requested = capability, stop
                 p.bpr_dialog.capture_request = bpr
                 p._active_raw_metadata["kind"] = raw_kind
-                self.assertFalse(p._retry_record_crc(ProtocolFault("CRC", transfer, kind, request, payload_crc)))
+                self.assertFalse(p._retry_capture_crc(ProtocolFault("CRC", transfer, kind, request, payload_crc)))
         p.bpr_dialog.capture_request = None
         p.disconnect_port()
         self.assertFalse(p._record_crc_retry)

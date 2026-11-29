@@ -29,10 +29,10 @@ python main.py
 選擇 **Communication → Serial Terminal**，連接 USB CDC COM。NT533 新版韌體會自動完成 `HELLO`、讀取 `LIST` 與 `STATUS`。一般 COM／舊 echo 韌體仍可用右側 Console；沒有協定握手時，裝置設定與 RAW 擷取保持停用。
 
 - **Connection** 位於左側功能區頂端。用 **Refresh** 更新 COM 清單，選擇埠後按 **Connect**。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
-- **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Apply** 或 **Read All**。**Display → Gamma** 是即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
-- 更新後的 NT533 在 **Device Settings** 提供 **Spatial Denoise**、**Legacy Temporal** 和 **Motion Protection** 三個群組，各自有開關。按 **Apply** 會儲存至裝置 CFG，下一幀生效。至少啟用一個濾波器即可使用 **Post Denoise RAW**。
+- **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Display → Gamma** 是即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
+- 更新後的 NT533 在 **Device Settings** 提供 **Spatial Denoise**、**Legacy Temporal** 和 **Motion Protection** 三個群組，各自有開關。按 **Write** 會儲存至裝置 CFG，下一幀生效。至少啟用一個濾波器即可使用 **Post Denoise RAW**。
 - **RAW Capture to PC** 提供 **Snapshot** 和 **Recording**。Snapshot 可選所有可用階段或單一 Original／Corrected／Post Denoise／AGC。Recording 選好階段與目標張數後按 **Start Recording**。**Stop** 會等待當前傳輸的一張完成。
-- **Calibration** 提供 BPR、NUC、手動 FFC 和 FFC Shading。執行 **FFC Shading** 前先對準均勻黑體。
+- **Calibration** 提供 BPR、NUC、手動 FFC 和 FFC Shading。支援的 533 韌體可用 **Run FFC + Save RAW**，將實際用來校正的四組 Original 和 FFC 輸入 RAW 存到同一個結果資料夾。執行 **FFC Shading** 前先對準均勻黑體。
 - **File Transfer** 提供 CFG、DPC、NUC K/B 和 FFC Shading 的上傳與下載。
 
 RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/<timestamp>/`，包含 RAW、`manifest.json` 與每檔 metadata 的 `frames.jsonl`。底部的 **Open Last Result Folder** 會開啟最近成功收到 RAW 的資料夾；只連線或讀設定不會建立結果資料夾。

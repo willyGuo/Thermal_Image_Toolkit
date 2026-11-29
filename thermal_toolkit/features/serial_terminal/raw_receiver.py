@@ -90,11 +90,10 @@ class RawReceiver:
                 pass
 
     def retry(self, transfer_id):
-        """Discard only this partial image; keep the recording's durable state."""
+        """Discard the partial image and keep the session's saved RAW files."""
         current = self.current
-        if (not current or current["transfer"].transfer_id != transfer_id
-            or current["metadata"]["kind"] != "recording"):
-            raise ValueError("Recording RAW retry no longer matches the partial image")
+        if not current or current["transfer"].transfer_id != transfer_id:
+            raise ValueError("RAW retry no longer matches the partial image")
         current["file"].close()
         current["partial"].unlink()
         self.current = None
@@ -159,7 +158,11 @@ class RawReceiver:
         if not isinstance(name, str) or not re.fullmatch(r"(?:snapshot|frame)_[A-Za-z0-9_.-]{1,120}\.raw", name):
             raise ValueError("Invalid RAW filename")
         transfer = RawTransfer(frame, metadata, self.MAX_FILE_BYTES)
-        if metadata.get("kind") not in ("snapshot", "recording") or metadata.get("stage") not in ("original", "corrected", "dns", "agc"):
+        kind = metadata.get("kind")
+        stage = metadata.get("stage")
+        normal_raw = kind in ("snapshot", "recording") and stage in ("original", "corrected", "dns", "agc")
+        ffc_raw = kind == "snapshot" and stage in ("ffc_original", "ffc_input")
+        if not (normal_raw or ffc_raw):
             raise ValueError("Invalid RAW session metadata")
         key = (metadata.get("link_session"), metadata["kind"], metadata.get("session_id"))
         if key not in self.sessions:

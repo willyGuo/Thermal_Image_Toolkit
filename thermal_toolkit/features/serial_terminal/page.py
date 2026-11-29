@@ -23,7 +23,7 @@ from thermal_toolkit.core.settings import default_toolkit_settings
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.features.serial_terminal.file_transfer import TableTransferPanel
-from .device_panel import DevicePanel
+from .device_panel import DevicePanel, FFC_RAW_COMMAND
 from .nuc_dialog import NucCalibrationDialog
 from .bpr_dialog import BprCalibrationDialog
 from .firmware_dialog import FirmwareUpdateDialog
@@ -69,12 +69,14 @@ class SerialTerminalPage(QWidget):
         self._link_session = None
         self._firmware_version = None
         self._last_capture_rx = 0
+        self._ffc_raw_request = None
         self._capture_error = ""
         self._recording = False
         self._last_status_sent = 0
         self._active_transfer = 0
         self._discard_transfer = 0
         self._record_crc_retry = False
+        self._snapshot_crc_retry = False
         self._record_stop_requested = False
         self._record_stop_sent = 0
         self._normal_record_request = None
@@ -320,6 +322,7 @@ class SerialTerminalPage(QWidget):
         self._pending.clear()
         self._active_transfer = self._discard_transfer = 0
         self._record_crc_retry = False
+        self._snapshot_crc_retry = False
         self._record_stop_requested = False
         self._record_stop_sent = 0
         self._normal_record_request = None
@@ -339,6 +342,8 @@ class SerialTerminalPage(QWidget):
         self.device.set_action_supported("BPR", False)
         self.dfu_supported = False
         self.device.set_action_supported("FIRMWARE", False)
+        self.device.set_action_supported(FFC_RAW_COMMAND, False)
+        self._ffc_raw_request = None
         self.firmware_dialog.available = False
         self.firmware_dialog.com_disconnected()
         self.firmware_dialog.refresh()
@@ -410,7 +415,7 @@ class SerialTerminalPage(QWidget):
                     break
                 if self.nuc_dialog.receiving_raw:
                     self.nuc_dialog.raw_failed(item.message, item.transfer_id)
-                elif self._retry_record_crc(item):
+                elif self._retry_capture_crc(item):
                     pass
                 else:
                     self._raw_failed(item.message)
@@ -440,7 +445,7 @@ class SerialTerminalPage(QWidget):
                         if self._retry_expected is not None:
                             request, expected = self._retry_expected
                             if self._retry_pending or item.request_id != request or metadata != expected:
-                                raise ValueError("Recording RAW retry changed the image identity")
+                                raise ValueError("RAW retry changed the image identity")
                             self._active_raw_retried = True
                             self._retry_expected = None
                         else:
@@ -465,6 +470,8 @@ class SerialTerminalPage(QWidget):
         self._sync_control_pending()
 
     def send_command(self, command, *, quiet=False):
+        if command == FFC_RAW_COMMAND and self._ffc_raw_request is not None:
+            return False
         if command == "RECORD STOP":
             # User intent also suppresses a queued retry when TX cannot accept STOP.
             self._record_stop_requested = True
@@ -488,7 +495,14 @@ class SerialTerminalPage(QWidget):
         self._pending[self._request_id] = (command, sent, quiet)
         if command == "STATUS":
             self._last_status_sent = sent
+        if command == FFC_RAW_COMMAND:
+            self._ffc_raw_request = self._request_id
+            self._capture_error = ""
+            self.device.progress.setValue(0)
+            self.device.capture_status.setText("Running FFC and capturing reference frames…")
         if command.startswith(("SNAPSHOT", "RECORD START")):
+            if command.startswith("SNAPSHOT") and not self.device.capture_active:
+                self._record_stop_requested = False
             self._capture_error = ""
             self.device.progress.setValue(0)
             self.device.set_capture_active(True)
@@ -540,7 +554,10 @@ class SerialTerminalPage(QWidget):
         if not value.get("ok"):
             error = value.get("error", "Device rejected request")
             self.append_record("ERROR", f"{command}: {error}")
-            if command.startswith(("SNAPSHOT", "RECORD START")):
+            if command == FFC_RAW_COMMAND:
+                self._ffc_raw_request = None
+                self.device.capture_status.setText(f"FFC RAW capture failed. {error}")
+            elif command.startswith(("SNAPSHOT", "RECORD START")):
                 self.device.set_capture_active(False)
                 detail = {
                     "RAW_AGC_DISABLED": "AGC Output RAW unavailable. Enable Histogram AGC or Weighted Mapping AGC first.",
@@ -567,6 +584,8 @@ class SerialTerminalPage(QWidget):
             self._firmware_version = version if isinstance(version, str) and version else None
             self._protocol_ready = True
             self._record_crc_retry = value.get("record_crc_retry") is True
+            self._snapshot_crc_retry = value.get("snapshot_crc_retry") is True
+            self.device.set_action_supported(FFC_RAW_COMMAND, value.get("ffc_raw_capture") is True)
             self.dfu_supported = value.get("firmware_dfu") is True
             self.device.set_action_supported("FIRMWARE", self.dfu_supported)
             self.file_transfer.configure(value)
@@ -642,12 +661,16 @@ class SerialTerminalPage(QWidget):
                 status = {"firmware": self._firmware_version, **value} if self._firmware_version else value
                 self.append_record("RX", f"@{frame.request_id} STATUS {json.dumps(status, ensure_ascii=False)}")
             return
+        elif command == FFC_RAW_COMMAND:
+            self.device.set_capture_active(True)
+            self._last_capture_rx = time.monotonic()
+            self.device.capture_status.setText("Receiving FFC reference frames…")
         elif command.startswith(("SNAPSHOT", "RECORD START")):
             self._recording = command.startswith("RECORD START")
             if self._recording:
                 self._normal_record_request = frame.request_id if "BPR" not in command.split()[2:] else None
-                if _sent > self._record_stop_sent:
-                    self._record_stop_requested = False
+            if _sent > self._record_stop_sent:
+                self._record_stop_requested = False
             self.device.set_capture_active(True)
             self._last_capture_rx = time.monotonic()
         self.append_record("RX", json.dumps(value, ensure_ascii=False))
@@ -686,9 +709,21 @@ class SerialTerminalPage(QWidget):
             self._last_capture_rx = time.monotonic()
             if value["event"] == "snapshot_complete":
                 self._active_transfer = 0
+                self._retry_expected = None
+                self._retry_pending = 0
                 self.device.set_capture_active(False)
                 self.device.progress.setValue(100 if value.get("ok") else 0)
-                self.device.capture_status.setText("Snapshot saved on PC." if value.get("ok") else self._capture_error or "Snapshot failed; see console.")
+                if request_id == self._ffc_raw_request and self._ffc_raw_request is not None:
+                    self._ffc_raw_request = None
+                    if value.get("ok"):
+                        message = "FFC reference RAW saved on PC."
+                        if value.get("ffc_calibration_ok") is False:
+                            message += " FFC calibration reported a failure."
+                    else:
+                        message = self._capture_error or f"FFC RAW transfer stopped after {value.get('saved', 0)} files."
+                    self.device.capture_status.setText(message)
+                else:
+                    self.device.capture_status.setText("Snapshot saved on PC." if value.get("ok") else self._capture_error or "Snapshot failed; see console.")
             else:
                 active = bool(value.get("active"))
                 self._recording = active
@@ -729,16 +764,22 @@ class SerialTerminalPage(QWidget):
             return False
         return True
 
-    def _retry_record_crc(self, fault):
+    def _retry_capture_crc(self, fault):
         metadata = self._active_raw_metadata
-        if not (self._record_crc_retry and fault.payload_crc and fault.kind in (RAW_DATA, RAW_END)
+        if not (fault.payload_crc and fault.kind in (RAW_DATA, RAW_END)
                 and fault.transfer_id == self._active_transfer and self._active_transfer
                 and fault.request_id == self._active_raw_request
-                and fault.request_id == self._normal_record_request
-                and self._recording and not self._record_stop_requested and not self._capture_error
-                and metadata and metadata.get("kind") == "recording"
-                and self.bpr_dialog.capture_request is None and not self._active_raw_retried
+                and not self._record_stop_requested and not self._capture_error
+                and metadata and self.bpr_dialog.capture_request is None and not self._active_raw_retried
                 and not self._retry_pending and self._retry_expected is None):
+            return False
+        if metadata.get("kind") == "recording":
+            if not (self._record_crc_retry and self._recording
+                    and fault.request_id == self._normal_record_request):
+                return False
+        elif not (self._snapshot_crc_retry and fault.request_id
+                  and metadata.get("kind") == "snapshot"
+                  and metadata.get("stage") in ("original", "corrected", "dns", "agc")):
             return False
         self._retry_expected = (self._active_raw_request, dict(metadata))
         self._retry_pending = fault.transfer_id
@@ -756,8 +797,9 @@ class SerialTerminalPage(QWidget):
         if (generation != self.writer.generation or transfer != self._retry_pending
             or transfer != self._active_transfer):
             return
-        if self._record_stop_requested or not self._recording or self._capture_error:
-            self._raw_failed("Recording stopped before RAW retry")
+        recording_stopped = self._active_raw_metadata.get("kind") == "recording" and not self._recording
+        if self._record_stop_requested or recording_stopped or self._capture_error:
+            self._raw_failed("Capture stopped before RAW retry")
             return
         if self._send_raw_status(transfer, "RETRY"):
             self._active_transfer = 0
@@ -806,10 +848,11 @@ class SerialTerminalPage(QWidget):
         self._retry_expected = None
         self._retry_pending = 0
         self._acknowledge(self._active_transfer, False)
-        self.writer.abort(message)
+        if self._ffc_raw_request is None:
+            self.writer.abort(message)
         self.device.progress.setValue(0)
         self.device.capture_status.setText(f"RAW transfer failed. {message}")
-        if self._protocol_ready:
+        if self._protocol_ready and self._ffc_raw_request is None:
             self.send_command("RECORD STOP")
 
     def _check_timeouts(self):
@@ -846,6 +889,11 @@ class SerialTerminalPage(QWidget):
                         self.disconnect_port()
                         break
                     self.device.set_capture_active(False)
+                elif command == FFC_RAW_COMMAND:
+                    self._ffc_raw_request = None
+                    self.disconnect_port()
+                    self.device.capture_status.setText("FFC RAW capture timed out. Reconnect before retrying.")
+                    break
                 elif command.startswith(("GAMMA ", "SHUTTER ")):
                     self.send_command("STATUS", quiet=True)
         self._sync_control_pending()
@@ -854,7 +902,7 @@ class SerialTerminalPage(QWidget):
             self._raw_failed("RAW receive timed out")
             self.disconnect_port()
             self.status_label.setText("RAW receive timed out. Reconnect the COM port.")
-        elif self._protocol_ready and self.device.capture_active and now - self._last_status_sent > 2 and not any(command == "STATUS" for command, _sent, _quiet in self._pending.values()):
+        elif self._protocol_ready and self._ffc_raw_request is None and self.device.capture_active and now - self._last_status_sent > 2 and not any(command == "STATUS" for command, _sent, _quiet in self._pending.values()):
             self.send_command("STATUS", quiet=True)
 
     def _sync_control_pending(self):
@@ -867,6 +915,8 @@ class SerialTerminalPage(QWidget):
         self.firmware_dialog.refresh()
         blocked = blocked or self.firmware_dialog.active
         self.device.set_control_pending(blocked)
+        if self._ffc_raw_request is not None:
+            self.device.stop.setEnabled(False)
         self.nuc_dialog.available = (self.nuc_supported and self.device.ready and not pending and not self.device.capture_active
                                      and not self.firmware_dialog.active)
         self.nuc_dialog.refresh()
