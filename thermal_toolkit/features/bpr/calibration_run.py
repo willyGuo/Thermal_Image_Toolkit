@@ -5,6 +5,7 @@ import shutil
 import numpy as np
 
 from thermal_toolkit.algorithms.mapping import raw_to_display_u8
+from thermal_toolkit.core.constants import DEFAULT_BPR_BLACKBODY_TEMPERATURES
 from thermal_toolkit.io.export import save_png, save_rgb_png
 from thermal_toolkit.io.raw import load_raw
 
@@ -16,8 +17,7 @@ from .calibration_export import save_bad_pixel_workbook
 from .render import draw_bpr_markers
 
 
-DEFAULT_TEMPERATURE_A = 25
-DEFAULT_TEMPERATURE_B = 50
+DEFAULT_TEMPERATURE_A, DEFAULT_TEMPERATURE_B = DEFAULT_BPR_BLACKBODY_TEMPERATURES
 
 
 def run_calibration(path_a, path_b, paths, width, height, raw_max, params, make_output):

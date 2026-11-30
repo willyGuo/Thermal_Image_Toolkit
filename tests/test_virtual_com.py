@@ -886,7 +886,8 @@ class QtProtocolTests(unittest.TestCase):
         dialog = p.bpr_dialog
         self.assertTrue(dialog.parameters.isVisible())
         fields = dialog.parameters.fields
-        parameters = {"dc_sigma": 4.75, "response_percent": 6.0, "netd_sigma": 4.5, "window": 11}
+        parameters = {"dc_sigma": 4.75, "response_percent": 6.0, "netd_sigma": 4.5, "window": 11,
+                      "temperature_a": 28.25, "temperature_b": 53.5}
         for key, value in parameters.items():
             fields[key].setValue(value)
         self.assertEqual(dialog.capture_button.text(), "Start Calibration")
@@ -896,12 +897,12 @@ class QtProtocolTests(unittest.TestCase):
         self.assertFalse(dialog.parameters.isEnabled())
         self.assertEqual(fields["dc_sigma"].value(), parameters["dc_sigma"])
         self.assertEqual(dialog.capture_button.text(), "Capture Low")
-        self.assertIn("25 °C", dialog.instruction.text())
+        self.assertIn("28.25 °C", dialog.instruction.text())
         dialog.capture_button.click()
         self.assertEqual(p.port.writes[-1], b"@4 RECORD START original 12 BPR\r\n")
         self.feed_bpr_frames(4, 1, 1000)
         self.pump_until(lambda: dialog.phase == "high")
-        self.assertIn("50 °C", dialog.instruction.text())
+        self.assertIn("53.5 °C", dialog.instruction.text())
         dialog.capture_button.click()
         self.assertEqual(p.port.writes[-1], b"@5 RECORD START original 12 BPR\r\n")
         self.feed_bpr_frames(5, 2, 2000)
@@ -916,8 +917,6 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(Path(report["source_b"]).name, "frame_000000_original.raw")
         self.assertEqual(np.fromfile(out / "temperature_a.raw", dtype="<u2")[0], 1000)
         self.assertEqual(np.fromfile(out / "temperature_b.raw", dtype="<u2")[0], 2000)
-        self.assertEqual(report["parameters"]["temperature_a"], 25)
-        self.assertEqual(report["parameters"]["temperature_b"], 50)
         self.assertEqual({key: report["parameters"][key] for key in parameters}, parameters)
         self.assertEqual(report["union_count"], 1)
         self.assertEqual(len(table), 16384)

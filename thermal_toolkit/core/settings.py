@@ -6,7 +6,9 @@ from thermal_toolkit.core.constants import (
     ACTIVE_SPATIAL_QUALITY_WEIGHTS,
     ACTIVE_UVC_TEMPORAL_WEIGHTS,
     BIT_DEPTH_OPTIONS,
+    BPR_BLACKBODY_TEMPERATURE_RANGE,
     DEFAULT_BIT_DEPTH,
+    DEFAULT_BPR_BLACKBODY_TEMPERATURES,
     DEFAULT_HEIGHT,
     DEFAULT_NUC_AVERAGE_FRAMES,
     DEFAULT_SPATIAL_QUALITY_WEIGHTS,
@@ -21,12 +23,13 @@ from thermal_toolkit.algorithms.weighted_aci import default_weighted_aci_setting
 
 
 _BAD_PIXEL_DEFAULTS = {"dc_sigma": 5., "response_percent": 5., "netd_sigma": 5., "window": 9}
+_BPR_TEMPERATURE_DEFAULTS = dict(zip(("temperature_a", "temperature_b"), DEFAULT_BPR_BLACKBODY_TEMPERATURES))
 
 
 def default_toolkit_settings():
     return {
         "bad_pixel_calibration": dict(_BAD_PIXEL_DEFAULTS),
-        "terminal_bpr_calibration": dict(_BAD_PIXEL_DEFAULTS),
+        "terminal_bpr_calibration": dict(_BAD_PIXEL_DEFAULTS, **_BPR_TEMPERATURE_DEFAULTS),
         "terminal_nuc_calibration": {"average_frames": DEFAULT_NUC_AVERAGE_FRAMES},
         "terminal_firmware_folder": "",
         "weighted_mapping": default_weighted_aci_settings(),
@@ -75,6 +78,23 @@ def _validated_bad_pixel_calibration(bad_pixel):
     return result
 
 
+def validated_terminal_bpr_calibration(parameters):
+    if not isinstance(parameters, dict):
+        parameters = {}
+    result = _validated_bad_pixel_calibration(parameters)
+    for key, default in _BPR_TEMPERATURE_DEFAULTS.items():
+        try:
+            value = float(parameters.get(key, default))
+            if not np.isfinite(value):
+                raise ValueError()
+            result[key] = round(float(np.clip(value, *BPR_BLACKBODY_TEMPERATURE_RANGE)), 2)
+        except (TypeError, ValueError, OverflowError):
+            result[key] = default
+    if result["temperature_a"] >= result["temperature_b"]:
+        result.update(_BPR_TEMPERATURE_DEFAULTS)
+    return result
+
+
 def validated_toolkit_settings(settings):
     defaults = default_toolkit_settings()
     if not isinstance(settings, dict):
@@ -82,7 +102,7 @@ def validated_toolkit_settings(settings):
     result = default_toolkit_settings()
     bad_pixel = _validated_bad_pixel_calibration(settings.get("bad_pixel_calibration"))
     result["bad_pixel_calibration"] = bad_pixel
-    result["terminal_bpr_calibration"] = _validated_bad_pixel_calibration(
+    result["terminal_bpr_calibration"] = validated_terminal_bpr_calibration(
         settings.get("terminal_bpr_calibration", bad_pixel)
     )
     nuc = settings.get("terminal_nuc_calibration")

@@ -29,9 +29,11 @@ class CalibrationParameters(QGroupBox):
             field.valueChanged.connect(lambda _value: self.show_status(""))
         self.restore()
 
-    def restore(self):
+    def restore(self, values=None):
+        if values is None:
+            values = self.saved
         for key, field in self.fields.items():
-            field.setValue(self.saved[key])
+            field.setValue(values[key])
         self.show_status("")
 
     def save_for_calibration(self):

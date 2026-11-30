@@ -6,11 +6,11 @@ from threading import Thread
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QLayout, QPushButton, QVBoxLayout
 
+from thermal_toolkit.core.constants import BPR_BLACKBODY_TEMPERATURE_RANGE
 from thermal_toolkit.core.paths import unique_result_dir
-from thermal_toolkit.features.bpr.calibration_run import (
-    DEFAULT_TEMPERATURE_A, DEFAULT_TEMPERATURE_B, run_calibration,
-)
-from thermal_toolkit.ui.widgets.inputs import bad_pixel_parameter_fields
+from thermal_toolkit.core.settings import default_toolkit_settings, validated_terminal_bpr_calibration
+from thermal_toolkit.features.bpr.calibration_run import run_calibration
+from thermal_toolkit.ui.widgets.inputs import FocusWheelDoubleSpinBox, bad_pixel_parameter_fields
 from .calibration_parameters import CalibrationParameters
 
 BPR_FRAME_COUNT = 12
@@ -78,13 +78,22 @@ class BprCalibrationDialog(QDialog):
         self.notice.setTextFormat(Qt.PlainText)
         self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.instruction)
+        temperature_fields = []
+        for key, label in (("temperature_a", "Blackbody Low (°C)"), ("temperature_b", "Blackbody High (°C)")):
+            field = FocusWheelDoubleSpinBox()
+            field.setRange(*BPR_BLACKBODY_TEMPERATURE_RANGE)
+            temperature_fields.append((key, label, field))
         self.parameters = CalibrationParameters(
-            "BPR", bad_pixel_parameter_fields(), params, save_params,
-            validate=lambda values: "DC neighbourhood width must be odd." if values["window"] % 2 == 0 else "",
+            "BPR", [*temperature_fields, *bad_pixel_parameter_fields()],
+            validated_terminal_bpr_calibration(params), save_params, validate=self.validate_parameters,
         )
         layout.addWidget(self.parameters)
         layout.addWidget(self.notice)
         buttons = QHBoxLayout()
+        self.default_button = QPushButton("Default")
+        self.default_button.setAutoDefault(False)
+        self.default_button.clicked.connect(self.reset_defaults)
+        buttons.addWidget(self.default_button)
         buttons.addStretch()
         self.capture_button = QPushButton()
         self.capture_button.setObjectName("primaryButton")
@@ -107,19 +116,31 @@ class BprCalibrationDialog(QDialog):
         self.state_changed.emit()
         self.show()
 
+    @staticmethod
+    def validate_parameters(values):
+        if values["window"] % 2 == 0:
+            return "DC neighbourhood width must be odd."
+        if values["temperature_a"] >= values["temperature_b"]:
+            return "Blackbody High must be greater than Blackbody Low."
+        return ""
+
+    def reset_defaults(self):
+        self.parameters.restore(default_toolkit_settings()["terminal_bpr_calibration"])
+
     def refresh(self):
         ready = self.phase in ("confirm", "low", "high")
+        self.default_button.setVisible(self.phase == "confirm")
         self.parameters.setEnabled(self.phase in ("", "confirm"))
         if self.phase == "confirm":
             self.instruction.setText(
-                f"Start Liveview, open the shutter, and prepare the blackbody at "
-                f"{DEFAULT_TEMPERATURE_A} °C (Low) and {DEFAULT_TEMPERATURE_B} °C (High)."
+                "Start Liveview, open the shutter, and enter the blackbody temperatures below."
             )
             self.capture_button.setText("Start Calibration")
         elif ready:
-            temperature = DEFAULT_TEMPERATURE_A if self.phase == "low" else DEFAULT_TEMPERATURE_B
+            temperature_key = "temperature_a" if self.phase == "low" else "temperature_b"
+            temperature = self._capture_params[temperature_key]
             self.instruction.setText(
-                f"Fill the image with the {self.phase.upper()} blackbody at {temperature} °C. "
+                f"Fill the image with the {self.phase.upper()} blackbody at {temperature:g} °C. "
                 f"Wait until stable, then capture {BPR_FRAME_COUNT} RAW frames."
             )
             self.capture_button.setText(f"Capture {self.phase.title()}")
@@ -203,8 +224,7 @@ class BprCalibrationDialog(QDialog):
         self.phase = "processing"
         self.notice.setText(f"HIGH saved: {BPR_FRAME_COUNT} / {BPR_FRAME_COUNT}.")
         self.state_changed.emit()
-        params = dict(self._capture_params, temperature_a=DEFAULT_TEMPERATURE_A,
-                      temperature_b=DEFAULT_TEMPERATURE_B, dc=True, response=True, netd=True)
+        params = dict(self._capture_params, dc=True, response=True, netd=True)
         self.worker = Thread(
             target=self.process, args=(self.low, point, self.dimensions, params, self.output_root()),
             name="Virtual COM BPR calibration", daemon=True,

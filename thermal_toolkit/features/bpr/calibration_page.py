@@ -1,6 +1,7 @@
 """Three-method bad pixel calibration and SIE export."""
 from pathlib import Path
 
+from thermal_toolkit.core.constants import BPR_BLACKBODY_TEMPERATURE_RANGE
 from thermal_toolkit.core.qt import QLabel, Qt
 from thermal_toolkit.features.bpr.calibration import OVERLAP_ROWS
 from thermal_toolkit.features.bpr.calibration_run import (
@@ -30,8 +31,8 @@ class BadPixelCalibrationPageMixin:
             form.addRow(title, widget)
             widget.valueChanged.connect(self.invalidate_bad_pixel_calibration)
             return widget
-        number('bad_pixel_temperature_a', 'Temperature A (C)', DEFAULT_TEMPERATURE_A, -100, 1000)
-        number('bad_pixel_temperature_b', 'Temperature B (C)', DEFAULT_TEMPERATURE_B, -100, 1000)
+        number('bad_pixel_temperature_a', 'Temperature A (C)', DEFAULT_TEMPERATURE_A, *BPR_BLACKBODY_TEMPERATURE_RANGE)
+        number('bad_pixel_temperature_b', 'Temperature B (C)', DEFAULT_TEMPERATURE_B, *BPR_BLACKBODY_TEMPERATURE_RANGE)
         for name, title in (('dc', 'DC Level'), ('response', 'Responsivity'), ('netd', 'NETD')):
             check = QualityScoreCheckBox('Enable ' + title)
             check.setChecked(True)

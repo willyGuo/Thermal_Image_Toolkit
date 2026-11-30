@@ -39,9 +39,9 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 
 開啟 **Calibration → Calibrate NUC**，在子視窗的 **NUC Parameters** 設定 **Average Frames per Point**（1～64，預設 4）。按 **Start Calibration** 時，Toolkit 保存畫面上的張數，低溫和高溫都用這個值。533 會確認 Liveview 與有效的 BPR 表。缺表時先做 **Calibrate BPR**，或用 **File Transfer** 還原有效 DPC 表。待黑體穩定後依序按 **Capture Low** 與 **Capture High**。533 逐張回傳原始 RAW，Toolkit 收齊張數後在記憶體中對每個溫點分別平均，再計算 Q7 K 與有號加法 B 並成對傳回 533。裝置確認已保存、載入並開啟 NUC 後，視窗顯示完成。
 
-開啟 **Calibration → Calibrate BPR**，在子視窗的 **BPR Parameters** 調整 DC σ、Responsivity 偏差百分比、NETD σ 與 DC 鄰域。按 **Start Calibration** 時，Toolkit 驗證、保存並使用這組設定。Serial Terminal 與離線 **Setting → Bad pixel calibration** 各使用一組參數。舊設定檔首次載入時，以既有離線設定初始化 Terminal 的參數。
+開啟 **Calibration → Calibrate BPR**，在子視窗的 **BPR Parameters** 調整黑體低溫、高溫、DC σ、Responsivity 偏差百分比、NETD σ 與 DC 鄰域。高溫須高於低溫。按 **Default** 可恢復預設值。按 **Start Calibration** 或 **Cancel** 時會保存有效的參數。Serial Terminal 與離線 **Setting → Bad pixel calibration** 各使用一組參數。舊設定檔首次載入時，以既有離線設定初始化 Terminal 的參數。
 
-連上支援 BPR 擷取的 533 韌體後，可在 **Calibration** 按 **Calibrate BPR**。先按 **Start Calibration** 確認，再於黑體穩定後依序擷取 Low（25 °C）及 High（50 °C），各保存 12 張 Original RAW 至輸出目錄。Toolkit 用 Low 第一張、High 第一張及 Low 全部 12 張執行 DC Level、Responsivity 和 NETD，保存校正報告，再自動上傳 `dpc_table.bin`。支援即時載入的韌體會在存檔後重新載入 DPC。
+連上支援 BPR 擷取的 533 韌體後，可在 **Calibration** 按 **Calibrate BPR**。先按 **Start Calibration** 確認，再於黑體穩定後依設定的黑體溫度依序擷取 Low（預設 25 °C）及 High（預設 50 °C），各保存 12 張 Original RAW 至輸出目錄。Toolkit 用 Low 第一張、High 第一張及 Low 全部 12 張執行 DC Level、Responsivity 和 NETD，保存校正報告，再自動上傳 `dpc_table.bin`。支援即時載入的韌體會在存檔後重新載入 DPC。
 
 在 BPR 或 NUC 子視窗按 **Cancel** 或 **Close** 關閉時，Toolkit 也會保存已修改的有效參數。下次開啟會帶入這些值。
 
