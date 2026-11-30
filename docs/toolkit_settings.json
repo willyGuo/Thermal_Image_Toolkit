@@ -9,12 +9,14 @@
     "dc_sigma": 5.0,
     "response_percent": 5.0,
     "netd_sigma": 5.0,
-    "window": 9
+    "window": 9,
+    "temperature_a": 25.0,
+    "temperature_b": 50.0
   },
   "terminal_nuc_calibration": {
     "average_frames": 4
   },
-  "terminal_firmware_folder": "",
+  "terminal_firmware_folder": "D:\\01_Project\\02_Loewe\\03_Novatek\\04_Develop\\03_VM\\ShareFolder\\Novatek_533\\dfu_nt98533 燒錄程式\\dfu_image",
   "weighted_mapping": {
     "enabled": false,
     "range_thl": 25.0,
@@ -26,7 +28,7 @@
     "relative_range_thl": 0.0157,
     "relative_range_thh": 0.0201
   },
-  "log_font_size": 17,
+  "log_font_size": 20,
   "raw_input": {
     "resolution": [
       640,
