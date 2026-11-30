@@ -1,4 +1,4 @@
 Thermal_RAW_Results/
 __pycache__/
 *.py[cod]
-dfu_nt98533/dfu_image/
+dfu_nt98533/dfu_image
