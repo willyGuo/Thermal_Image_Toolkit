@@ -132,7 +132,12 @@ class ThemeMixin:
             QWidget#virtualComControls {
                 background-color: #22252a;
             }
-            QWidget#virtualComControls QWidget,
+            QWidget#virtualComControls QLabel,
+            QWidget#virtualComControls QAbstractButton,
+            QWidget#virtualComControls QAbstractSpinBox,
+            QWidget#virtualComControls QLineEdit,
+            QWidget#virtualComControls QGroupBox,
+            QWidget#virtualComControls QProgressBar,
             QWidget#virtualComConsole QWidget {
                 font-family: "Segoe UI";
                 font-size: 15px;
