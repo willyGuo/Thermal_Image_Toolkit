@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (
 )
 
 from thermal_toolkit.core.paths import toolkit_root_path
+from thermal_toolkit.ui.widgets.operation_result import OperationResultBanner
 from .firmware_update import flash_bundle, read_bundle, scan_dfu
 
 
@@ -62,6 +63,8 @@ class FirmwareUpdateDialog(QDialog):
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
         layout.addWidget(self.progress)
+        self.result_banner = OperationResultBanner(self)
+        layout.addWidget(self.result_banner)
         self.status = QLabel("Choose the DFU images to see which partitions will be updated.")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
@@ -115,6 +118,7 @@ class FirmwareUpdateDialog(QDialog):
     def select_folder(self, folder):
         if self.active:
             return
+        self.result_banner.clear()
         self.plan.clear()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
@@ -247,8 +251,14 @@ class FirmwareUpdateDialog(QDialog):
 
     def finish_flash(self, error):
         self.finish(error or "Firmware written. Reconnect Virtual COM when it reappears.")
+        if not error:
+            self.result_banner.show_success(
+                "Firmware Update Successful",
+                "Firmware written. Reconnect Virtual COM when it reappears.",
+            )
 
     def finish(self, message):
+        self.result_banner.clear()
         self.run = None
         self.phase = ""
         self.request_id = None

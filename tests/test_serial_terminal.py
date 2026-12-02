@@ -207,6 +207,45 @@ class SerialTerminalTests(unittest.TestCase):
             self.assertFalse(p.connect_btn.isEnabled())
             self.assertIn("No COM ports", p.status_label.text())
 
+    def test_port_list_automatically_tracks_hotplug_and_preserves_selection(self):
+        p = self.page
+        self.assertTrue(p.port_refresh_timer.isActive())
+        self.assertEqual(p.port_refresh_timer.interval(), 1000)
+        p.port_refresh_timer.setInterval(10)
+        with patch.object(terminal.QSerialPortInfo, "availablePorts") as ports:
+            ports.return_value = [PortInfo("COM2"), PortInfo()]
+            QTest.qWait(50)
+            self.assertEqual(p.port_combo.count(), 2)
+            self.assertEqual(p.port_combo.currentData(), "COM7")
+            ports.return_value = [PortInfo("COM2")]
+            QTest.qWait(50)
+            self.assertEqual(p.port_combo.currentData(), "COM2")
+            ports.return_value = []
+            QTest.qWait(50)
+            self.assertEqual(p.port_combo.count(), 0)
+            self.assertFalse(p.connect_btn.isEnabled())
+            ports.return_value = [PortInfo()]
+            QTest.qWait(50)
+            self.assertEqual(p.port_combo.currentData(), "COM7")
+            self.assertTrue(p.connect_btn.isEnabled())
+            self.assertNotIn("No COM ports", p.status_label.text())
+        p.shutdown()
+        self.assertFalse(p.port_refresh_timer.isActive())
+
+    def test_automatic_port_refresh_avoids_rebuilding_unchanged_or_connected_list(self):
+        p = self.page
+        changes = []
+        p.port_combo.currentIndexChanged.connect(changes.append)
+        with patch.object(p.port_combo, "clear", wraps=p.port_combo.clear) as clear:
+            p.port_refresh_timer.timeout.emit()
+            clear.assert_not_called()
+        self.assertEqual(changes, [])
+        self.connect()
+        with patch.object(terminal.QSerialPortInfo, "availablePorts", return_value=[]):
+            p.port_refresh_timer.timeout.emit()
+        self.assertEqual(p.port_combo.currentData(), "COM7")
+        self.assertTrue(p.port.isOpen())
+
     def test_nuc_pair_file_selection_size_checks_on_legacy_device(self):
         p = self.page
         panel = p.file_transfer

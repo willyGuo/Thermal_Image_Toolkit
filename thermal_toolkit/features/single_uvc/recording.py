@@ -26,10 +26,11 @@ class SingleUvcRecordingMixin:
         video_path = out / 'uvc_viewer.avi'
         overview_path = out / '00_uvc_viewer_overview.png'
         histogram_path = out / '00_uvc_viewer_histogram.png'
-        save_png(overview_path, self.viewer_uvc_frame)
+        save_png(overview_path, self.uvc_viewer_display_frame())
         save_rgb_png(histogram_path, self.viewer_uvc_histogram_rgb)
         started_at = datetime.now().astimezone().isoformat(timespec='seconds')
-        manifest = {'format_version': 1, 'mode': 'uvc_viewer_recording', 'started_at': started_at, **self.uvc_viewer_camera_manifest(), 'gray_analysis_at_start': dict(self.viewer_uvc_stats), 'recording_fps': round(recording_fps, 3), 'recording_layout': 'Single UVC Statistic image; no text overlay', 'recording_output': video_path.name, 'received_fps_output': 'received_fps.csv', 'overview_output': overview_path.name, 'histogram_at_start_output': histogram_path.name}
+        manifest = {'format_version': 1, 'mode': 'uvc_viewer_recording', 'started_at': started_at, **self.uvc_viewer_camera_manifest(), 'gray_analysis_at_start': dict(self.viewer_uvc_stats), 'recording_fps': round(recording_fps, 3), 'recording_layout': 'Single UVC Statistic image; optional measured preview FPS overlay', 'recording_output': video_path.name, 'received_fps_output': 'received_fps.csv', 'overview_output': overview_path.name, 'histogram_at_start_output': histogram_path.name}
+        manifest.update(fps_overlay_enabled_at_start=self.viewer_uvc_show_fps_check.isChecked(), fps_overlay_source='measured_preview_fps', fps_overlay_changes=[])
         with open(out / 'recording.json', 'w', encoding='utf-8') as destination:
             json.dump(manifest, destination, ensure_ascii=False, indent=2)
         worker = UvcViewerRecordingThread(video_path, recording_fps, self)
@@ -53,7 +54,7 @@ class SingleUvcRecordingMixin:
         self.viewer_uvc_recording_started_perf = time.perf_counter()
         self.update_uvc_viewer_button_states()
         worker.start()
-        worker.submit(self.viewer_uvc_frame, self.viewer_uvc_recording_started_perf)
+        worker.submit(self.uvc_viewer_display_frame(), self.viewer_uvc_recording_started_perf)
         self.log.append(f'Single UVC Statistic recording started: {video_path} ({recording_fps:.3f} FPS, {UVC_RECORDING_FOURCC})')
         self.log.append(f'Saved recording overview: {overview_path}')
         self.log.append(f'Saved recording histogram: {histogram_path}')

@@ -119,7 +119,8 @@ class FirmwareHandoffTests(unittest.TestCase):
 
     def handshake(self, supported):
         self.response(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5,
-                              device="NT533", firmware_dfu=supported))
+                              device="NT533", firmware_dfu=supported,
+                              command_api=getattr(self, "command_api", 1)))
         self.response(2, dict(ok=True, settings=[]))
         self.response(3, dict(ok=True, recording=False, capture_busy=False))
 
@@ -133,6 +134,7 @@ class FirmwareHandoffTests(unittest.TestCase):
     def open_update(self):
         self.page.device.action_buttons["FIRMWARE"].click()
         self.assertTrue(self.dialog.isVisible())
+        self.assertTrue(self.dialog.result_banner.isHidden())
         self.assertEqual(self.dialog.bundle.folder, self.folder.resolve())
         self.assertEqual(Path(self.dialog.folder_path.text()), self.folder.resolve())
         self.assertIn("uImage.bin", self.dialog.plan.toPlainText())
@@ -211,17 +213,46 @@ class FirmwareHandoffTests(unittest.TestCase):
                        "thermal_toolkit.features.serial_terminal.firmware_dialog.flash_bundle"
                    ) as flash:
             self.dialog.start_button.click()
-            self.pump_until(lambda: self.page.port.writes[-1] == f"@4 {DFU_ENTER_COMMAND}\r\n".encode())
+            command = "EXEC firmware ENTER DFU" if self.page._command_api == 2 else DFU_ENTER_COMMAND
+            self.pump_until(lambda: self.page.port.writes[-1] == f"@4 {command}\r\n".encode())
             flash.assert_not_called()
             self.assertEqual(scan.call_count, 1)
+            self.assertTrue(self.dialog.result_banner.isHidden())
             self.response(4, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
             self.pump_until(lambda: scan.call_count >= 2)
             flash.assert_not_called()
+            self.assertTrue(self.dialog.result_banner.isHidden())
             self.ports.return_value = []
             self.pump_until(lambda: not self.dialog.active)
             flash.assert_called_once()
             self.assertFalse(self.page._connected)
             self.assertIn("Firmware written", self.dialog.status.text())
+            self.assertTrue(self.dialog.result_banner.isVisible())
+            self.assertEqual(self.dialog.result_banner.title.text(), "Firmware Update Successful")
+        with patch("thermal_toolkit.features.serial_terminal.firmware_dialog.QFileDialog.getExistingDirectory",
+                   return_value=str(self.folder)):
+            self.dialog.browse_button.click()
+        self.assertTrue(self.dialog.result_banner.isHidden())
+
+    def test_command_api2_dfu_handoff(self):
+        self.command_api = 2
+        self.test_handoff_flashes_only_after_ack_and_runtime_usb_disappears()
+
+    def test_failed_flash_keeps_success_banner_hidden(self):
+        self.handshake(True)
+        self.open_update()
+        with patch("thermal_toolkit.features.serial_terminal.firmware_dialog.scan_dfu",
+                   side_effect=[{}, DEVICE]), patch.object(
+                       self.dialog, "runtime_port_gone", return_value=True
+                   ), patch("thermal_toolkit.features.serial_terminal.firmware_dialog.flash_bundle",
+                            side_effect=RuntimeError("Firmware write failed.")) as flash:
+            self.dialog.start_button.click()
+            self.pump_until(lambda: self.dialog.request_id is not None)
+            self.response(4, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
+            self.pump_until(lambda: not self.dialog.active)
+            flash.assert_called_once()
+            self.assertIn("Firmware write failed", self.dialog.status.text())
+            self.assertTrue(self.dialog.result_banner.isHidden())
 
     def test_existing_dfu_device_blocks_reboot_and_flash(self):
         self.handshake(True)
@@ -233,6 +264,7 @@ class FirmwareHandoffTests(unittest.TestCase):
             self.dialog.start_button.click()
             self.pump_until(lambda: not self.dialog.active)
             self.assertIn("already connected", self.dialog.status.text())
+            self.assertTrue(self.dialog.result_banner.isHidden())
             self.assertFalse(any(DFU_ENTER_COMMAND.encode() in write for write in self.page.port.writes))
             flash.assert_not_called()
 
@@ -250,6 +282,7 @@ class FirmwareHandoffTests(unittest.TestCase):
             self.page.port.feed(encode_frame(EVENT, 4, 0, 0, json.dumps(event).encode()))
             self.assertFalse(self.dialog.active)
             self.assertIn("could not set the DFU reboot request", self.dialog.status.text())
+            self.assertTrue(self.dialog.result_banner.isHidden())
             flash.assert_not_called()
 
     def test_handoff_timeout_reports_last_usb_state(self):
@@ -271,6 +304,7 @@ class FirmwareHandoffTests(unittest.TestCase):
                     self.assertIn(detail, self.dialog.status.text())
                     self.assertIn("No firmware was sent.", self.dialog.status.text())
                     self.assertFalse(self.dialog.active)
+                    self.assertTrue(self.dialog.result_banner.isHidden())
 
     def test_legacy_firmware_disables_the_update_button(self):
         self.handshake(False)

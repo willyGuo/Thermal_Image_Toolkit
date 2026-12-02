@@ -7,6 +7,7 @@ from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QLayout, QPushButton, 
 from thermal_toolkit.core.constants import NUC_AVERAGE_FRAME_RANGE
 from thermal_toolkit.features.nuc.calibration import build_nt533_nuc_pair
 from thermal_toolkit.ui.widgets.inputs import FocusWheelSpinBox
+from thermal_toolkit.ui.widgets.operation_result import OperationResultBanner
 
 from .calibration_parameters import CalibrationParameters
 from .cfg_upload import FileUploadClient, NUC_TABLE_BYTES
@@ -50,6 +51,8 @@ class NucCalibrationDialog(QDialog):
         layout.setSizeConstraint(QLayout.SetFixedSize)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
+        self.result_banner = OperationResultBanner(self)
+        layout.addWidget(self.result_banner)
         self.instruction = QLabel()
         self.instruction.setObjectName("calibrationInstruction")
         self.instruction.setMinimumWidth(440)
@@ -119,6 +122,7 @@ class NucCalibrationDialog(QDialog):
             3: "Toolkit is preparing the new K/B pair for the device.",
         }
         self.instruction.setText(instructions.get(self.phase, instructions[0]))
+        self.instruction.setVisible(self.result_banner.isHidden())
         self.parameters.setEnabled(not self.active)
         self.table_status.setVisible(bool(self.table_status.text()))
         self.notice.setVisible(bool(self.notice.text()))
@@ -135,6 +139,7 @@ class NucCalibrationDialog(QDialog):
         parameters = self.parameters.save_for_calibration()
         if parameters is None:
             return
+        self.result_banner.clear()
         self._reset_samples()
         self._frame_count = parameters["average_frames"]
         self._cancel_result = ""
@@ -303,6 +308,9 @@ class NucCalibrationDialog(QDialog):
             self._reset_samples()
             self.phase = 0
             self.notice.setText("Calibration complete. K/B saved and NUC active.")
+            self.result_banner.show_success(
+                "NUC Calibration Successful", "K/B tables saved on the device. NUC is active.",
+            )
             self.send("STATUS", quiet=True)
             self.send("LIST", quiet=True)
         else:
@@ -329,10 +337,12 @@ class NucCalibrationDialog(QDialog):
     def connected(self, chunk):
         self._online = True
         self.chunk = chunk
+        self.result_banner.clear()
         self.notice.clear()
         self.refresh()
 
     def expired(self, reason):
+        self.result_banner.clear()
         self._online = False
         self.uploader.disconnected()
         self._online = True
@@ -345,6 +355,7 @@ class NucCalibrationDialog(QDialog):
         self.state_changed.emit()
 
     def disconnected(self):
+        self.result_banner.clear()
         self._online = False
         self.uploader.disconnected()
         self.available = False

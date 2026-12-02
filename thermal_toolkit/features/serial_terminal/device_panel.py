@@ -1,4 +1,5 @@
 """Controls populated from the connected device's settings schema."""
+import math
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QMessageBox, QProgressBar
 from thermal_toolkit.core.qt import (
@@ -7,14 +8,15 @@ from thermal_toolkit.core.qt import (
 )
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
+from .commands import CFG_KEYS, GROUP_LABELS, TEMPERATURE_COMMANDS, SENSOR_TEMPERATURE_COMMAND, LENS_TEMPERATURE_COMMAND, setting_command
 
 
 FFC_RAW_COMMAND = "FFC RUN RAW"
 
 
 SETTING_LABELS = {
-    "agc_weighted_enable": "Weighted Mapping AGC",
-    "agc_histogram_p1_p99_enable": "Histogram AGC",
+    "agc_weighted_enable": "Enable",
+    "agc_histogram_p1_p99_enable": "Enable",
     "agc_weighted_gain_limit": "Gain Limit High",
     "agc_weighted_gain_limit_low": "Gain Limit Low",
     "agc_weighted_gain_limit_high_span_dn": "Gain Limit High Span (DN)",
@@ -22,10 +24,10 @@ SETTING_LABELS = {
     "gamma": "Gamma",
     "shutter": "Position",
     "shutter_interval_sec": "Periodic FFC Interval (s)",
-    "raw_temporal_denoise_legacy_enable": "Legacy Temporal Enable",
-    "raw_temporal_denoise_spatial_enable": "Mean Filter Enable",
+    "raw_temporal_denoise_legacy_enable": "Enable",
+    "raw_temporal_denoise_spatial_enable": "Enable",
     "raw_temporal_denoise_spatial_kernel_size": "Mean Filter Size",
-    "raw_temporal_denoise_motion_protection_enable": "Motion Protection Enable",
+    "raw_temporal_denoise_motion_protection_enable": "Enable",
     "raw_temporal_denoise_threshold_dn": "Difference Threshold (DN)",
     "raw_temporal_denoise_legacy_history_limit_dn": "History Correction Limit (DN)",
     "raw_temporal_denoise_motion_history_limit_dn": "History Correction Limit (DN)",
@@ -36,11 +38,16 @@ REMOVED_SETTINGS = frozenset({
     "runtime_bpr_threshold",
     "raw_temporal_denoise_enable",
 })
-RUNTIME_GROUPS = {"gamma": "Display", "shutter": "Shutter"}
+RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter"}
 
 
 def _setting_group(item):
     key = item["key"]
+    if key in RUNTIME_GROUPS:
+        return RUNTIME_GROUPS[key]
+    module = CFG_KEYS.get(key, ("", ""))[0]
+    if module in GROUP_LABELS:
+        return GROUP_LABELS[module]
     if item["group"] != "Denoise" or not key.startswith("raw_temporal_denoise_"):
         return item["group"]
     if key.startswith("raw_temporal_denoise_spatial_"):
@@ -69,7 +76,7 @@ class DevicePanel(QWidget):
         self.ready = False
         self.capture_active = False
         self.control_pending = False
-        self.unsupported_actions = {"NUC", "BPR", "FIRMWARE", FFC_RAW_COMMAND}
+        self.unsupported_actions = {"NUC", "BPR", "FIRMWARE", FFC_RAW_COMMAND, *TEMPERATURE_COMMANDS}
         self.action_buttons = {}
         self.read_status = self._action_button("Read Status", "STATUS")
 
@@ -174,10 +181,21 @@ class DevicePanel(QWidget):
         layout.setColumnStretch(0, 1)
         layout.setColumnStretch(1, 1)
 
+        temperature = CollapsibleGroupBox("Temperature")
+        form = QFormLayout(temperature)
+        self.sensor_temperature = QLabel("Not read")
+        self.lens_temperature = QLabel("Not read")
+        for title, label, command in (("Sensor (°C)", self.sensor_temperature, SENSOR_TEMPERATURE_COMMAND),
+                                      ("Lens (°C)", self.lens_temperature, LENS_TEMPERATURE_COMMAND)):
+            row = QHBoxLayout()
+            row.addWidget(label, 1)
+            row.addWidget(self._action_button("Read", command, "primaryButton"))
+            form.addRow(title, row)
+
         sections = QVBoxLayout(self)
         sections.setContentsMargins(0, 0, 4, 0)
         sections.setSpacing(10)
-        for section in (connection, self.settings_section, capture, calibration, maintenance, file_transfer):
+        for section in (connection, self.settings_section, temperature, capture, calibration, maintenance, file_transfer):
             sections.addWidget(section)
         sections.addStretch()
 
@@ -213,6 +231,7 @@ class DevicePanel(QWidget):
     def set_ready(self, ready):
         self.ready = ready
         if not ready:
+            self.temperature_notice("Not read")
             self.control_pending = False
             for key in RUNTIME_GROUPS:
                 self.schema.pop(key, None)
@@ -253,7 +272,8 @@ class DevicePanel(QWidget):
                 if field not in item:
                     raise ValueError("Incomplete device settings schema")
             schema[item["key"]] = item
-        schema.update({key: self.schema[key] for key in RUNTIME_GROUPS if key in self.schema})
+        schema.update({key: self.schema[key] for key in RUNTIME_GROUPS
+                       if key in self.schema and key not in schema})
         self._replace_schema(schema)
 
     def _replace_schema(self, schema):
@@ -274,6 +294,16 @@ class DevicePanel(QWidget):
     def update_gamma(self, enabled):
         if isinstance(enabled, bool):
             self._update_runtime_setting("gamma", "1" if enabled else "0")
+
+    def temperature_notice(self, message, module=None):
+        for name, label in (("sensor", self.sensor_temperature), ("lens", self.lens_temperature)):
+            if module is None or module == name:
+                label.setText(message)
+
+    def update_temperature(self, module, value):
+        temperature = value.get("value")
+        valid = type(temperature) in (int, float) and math.isfinite(temperature)
+        self.temperature_notice(f"{temperature:.4f}" if valid else "Read failed", module)
 
     def update_shutter(self, state):
         if state in ("open", "closed", "unknown"):
@@ -364,7 +394,7 @@ class DevicePanel(QWidget):
 
     def _read(self):
         key = self.key.currentData()
-        self.command.emit("STATUS" if key in RUNTIME_GROUPS else "GET " + key)
+        self.command.emit(setting_command("GET", key))
 
     def _apply(self):
         key = self.key.currentData()
@@ -374,16 +404,16 @@ class DevicePanel(QWidget):
         else:
             value = self.choice.currentData()
         if key == "gamma":
-            self.command.emit(f"GAMMA {value}")
+            self.command.emit(setting_command("SET", key, value))
             return
         if key == "shutter":
             if value in ("open", "closed"):
-                self.command.emit("SHUTTER OPEN" if value == "open" else "SHUTTER CLOSE")
+                self.command.emit(setting_command("SET", key, "OPEN" if value == "open" else "CLOSE"))
             return
         if key == "output_mode" and value == "1":
             if QMessageBox.question(self, "Switch to RTSP", "After restarting, Virtual COM will be unavailable. Use UART to switch back to UVC. Save this setting?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
-        self.command.emit(f"SET {key} {value}")
+        self.command.emit(setting_command("SET", key, value))
 
     def _capture(self, command):
         self.capture_status.setText("Waiting for the device…")

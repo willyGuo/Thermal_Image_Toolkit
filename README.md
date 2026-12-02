@@ -26,14 +26,15 @@ python main.py
 
 ## Serial Terminal（Virtual COM）
 
-選擇 **Communication → Serial Terminal**，連接 USB CDC COM。NT533 新版韌體會自動完成 `HELLO`、讀取 `LIST` 與 `STATUS`。一般 COM／舊 echo 韌體仍可用右側 Console；沒有協定握手時，裝置設定與 RAW 擷取保持停用。
+選擇 **Communication → Serial Terminal**，連接 USB CDC COM。Toolkit 自動完成 `HELLO`；韌體回報 `command_api:2` 時，使用 `LIST system settings`、`GET system status` 及新版 Application 指令。舊韌體沿用相容格式。一般 COM／舊 echo 韌體仍可用右側 Console；沒有協定握手時，裝置設定與 RAW 擷取保持停用。
 
-- **Connection** 位於左側功能區頂端。用 **Refresh** 更新 COM 清單，選擇埠後按 **Connect**。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
-- **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Display → Gamma** 是即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
-- 更新後的 NT533 在 **Device Settings** 提供 **Spatial Denoise**、**Legacy Temporal** 和 **Motion Protection** 三個群組，各自有開關。按 **Write** 會儲存至裝置 CFG，下一幀生效。至少啟用一個濾波器即可使用 **Post Denoise RAW**。
+- **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
+- **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 為獨立群組，提供即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
+- **Device Settings** 的演算法群組統一為 **Weighted Mapping**、**Percentile Linear**、**Spatial Mean**、**Temporal Basic**、**Temporal Motion**。後三者各自有降噪開關，按 **Write** 儲存至裝置 CFG、下一幀生效；至少啟用一個即可使用 **Post Denoise RAW**。
 - **RAW Capture to PC** 提供 **Snapshot** 和 **Recording**。Snapshot 可選所有可用階段或單一 Original／Corrected／Post Denoise／AGC。Recording 選好階段與目標張數後按 **Start Recording**。**Stop** 會等待當前傳輸的一張完成。
 - **Calibration** 提供 BPR、NUC、手動 FFC 和 FFC Shading。支援的 533 韌體可用 **Run FFC + Save RAW**，將實際用來校正的四組 Original 和 FFC 輸入 RAW 存到同一個結果資料夾。執行 **FFC Shading** 前先對準均勻黑體。
 - **File Transfer** 提供 CFG、DPC、NUC K/B 和 FFC Shading 的上傳與下載。
+- **Temperature** 提供 Sensor、Lens 各自的 **Read**，分別送出 `GET sensor temperature`、`GET lens temperature`。單位 °C、顯示小數四位；讀取、失敗、逾時只更新該通道。需要韌體回報 API 2 與對應的 `sensor_temperature`／`lens_temperature` 能力；讀取不依賴 TDC 開關。
 
 RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/<timestamp>/`，包含 RAW、`manifest.json` 與每檔 metadata 的 `frames.jsonl`。底部的 **Open Last Result Folder** 會開啟最近成功收到 RAW 的資料夾；只連線或讀設定不會建立結果資料夾。
 
@@ -45,13 +46,34 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 
 在 BPR 或 NUC 子視窗按 **Cancel** 或 **Close** 關閉時，Toolkit 也會保存已修改的有效參數。下次開啟會帶入這些值。
 
-手動按 **Read All** 或在 Console 送出 `LIST` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。
+手動按 **Read All** 或在 Console 送出 `LIST system settings` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。`LIST <module> settings` 只在 Console 顯示指定模組，不覆蓋完整設定介面。Schema 包含 40 項保存設定與 Gamma／快門兩項 runtime-only 設定。
 
 接收由 `QSerialPort.readyRead` 事件驅動，binary frame 依長度與 CRC 分離，RAW 不送進文字解碼器。磁碟工作在固定大小背景佇列執行。每張完成 sequence／長度／CRC 檢查、flush/fsync、RAW rename 與 metadata 保存後，才回 ACK OK。未完成檔用 `.raw.part`，失敗清理並回 ERROR；不覆蓋既有檔案。20 秒沒有 RAW／完成事件會中斷連線，須重連 COM。控制用 timer 僅處理逾時及擷取期間的 STATUS 更新，沒有接收 polling。
 
 計數是 PC 已完成且裝置收到 ACK 的張數；忙碌時會跳幀，無固定錄影 FPS 保證。保留完整 little-endian UINT16 container，傳輸不會額外 shift 或裁成 12-bit。Corrected 是降噪前資料，Post Denoise 是降噪後、AGC 前；DNS／AGC 階段需對應演算法啟用。
 
-以 **Enter** 或 **Send** 傳送時固定以 CRLF（`\r\n`）結束一行。`HELLO` 可做 legacy echo 測試。輸入 `LIST`、`GET key`、`SET key value`、`STATUS`、`SNAPSHOT ...`、`RECORD ...`、`NUC ...`、`FFC ...`、`SHUTTER ...`、`GAMMA ...`、`LIVEVIEW ...` 或 `HELP` 時，Toolkit 也會自動加上協定 request ID。TX 表示已排入傳送，完成狀態可從回覆、EVENT 或 SAVED 確認。動作逾時後先查 STATUS 再決定是否重試。
+以 **Enter** 或 **Send** 傳送時固定以 CRLF（`\r\n`）結束一行。`HELLO` 可做 legacy echo 測試。Console 的 GET／SET／EXEC／LIST 與 FILE 指令會自動加上 request ID；舊 Application 語法會先正規化再依握手版本選擇 wire 格式。TX 表示實際已排入傳送的文字，完成狀態可從回覆、EVENT 或 SAVED 確認。動作逾時後先查 `GET system status` 再決定是否重試。
+
+```text
+GET weighted_mapping clip_limit
+SET weighted_mapping clip_limit 2.3
+SET percentile_linear percentile_low 1
+SET spatial_mean kernel_size 5
+SET temporal_basic threshold_dn 12
+SET temporal_motion history_permille 900
+GET gamma enable
+SET shutter state OPEN
+GET sensor temperature
+GET lens temperature
+EXEC raw SNAPSHOT all
+EXEC raw RECORD corrected 30
+EXEC nuc CAPTURE LOW
+EXEC ffc RUN RAW
+EXEC firmware ENTER DFU
+LIST system modules
+```
+
+一般格式是 `GET <module> <parameter>`、`SET <module> <parameter> <value>`、`EXEC <module> <operation> [arguments]`、`LIST <module> settings|commands`。CFG key、FILE 交易、RAW ACK、Binary Header 及 CRC32 保持原格式。NUC／BPR／FFC／DFU 的取消、逾時與完成判斷依解析後的操作種類管理。
 
 **File Transfer** 的 **Application CFG** 和 **ISP CFG** 上傳上限為 2 MiB，收到 **Saved** 後可用 **Restart Liveview** 套用。**DPC (dpc_table.bin)** 使用 16,384 bytes 的 Novatek SIE 表，保存至 `/mnt/userdata/thermal_op/dpc_table.bin`。保存 CFG 或 DPC 時會保留舊檔為 `.bak`。
 
@@ -457,3 +479,11 @@ Preview不寫檔。Save保存選項、有效Epsilon／增益等計算值及
 interval CSV的原有LUT欄位仍代表亮度／局部補償之前的Weighted LUT；新增scope與brightness欄位，
 並明示`spatial_correction_included=False`。Gain Limit只限制前段Weighted LUT，不保證限制局部補償後的斜率。
 此為Toolkit單張／預覽實作，未整合到SoC韌體或驗證硬體效能。
+
+## Single UVC FPS overlay
+
+In **Single UVC Statistic**, enable **Show FPS** below **Refresh Cameras** to
+show the measured live preview FPS in the top-left corner. It is off by default
+and applies to the main preview, detached UVC window, captures and recordings.
+Gray statistics and histograms continue to use the image without text.
+The overlay reports preview FPS; the AVI file retains its configured recording FPS.

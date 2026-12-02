@@ -10,7 +10,7 @@ from thermal_toolkit.core.opencv import cv2
 from thermal_toolkit.core.qt import QGridLayout, QLabel, QMessageBox, QPushButton, QSizePolicy, QTimer, QVBoxLayout, QWidget, Qt
 from thermal_toolkit.io.export import save_png, save_rgb_png
 from thermal_toolkit.reports.histogram import render_gray_histogram_rgb, save_histogram_excel
-from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
+from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox, QualityScoreCheckBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.ui.widgets.preview import PreviewLabel, UvcVideoWindow
 from thermal_toolkit.uvc.capture import UvcCaptureThread
@@ -47,6 +47,9 @@ class SingleUvcPageMixin:
         self.viewer_uvc_record_stop_btn.setEnabled(False)
         self.viewer_uvc_refresh_btn = QPushButton('Refresh Cameras')
         self.viewer_uvc_refresh_btn.clicked.connect(self.refresh_camera_devices)
+        self.viewer_uvc_show_fps_check = QualityScoreCheckBox('Show FPS')
+        self.viewer_uvc_show_fps_check.setToolTip('Show measured preview FPS in the image, captures and recordings. Gray statistics use the image without text.')
+        self.viewer_uvc_show_fps_check.toggled.connect(self.on_uvc_viewer_show_fps_changed)
         viewer_controls = QWidget()
         viewer_controls_layout = QGridLayout(viewer_controls)
         viewer_controls_layout.setContentsMargins(0, 0, 0, 0)
@@ -56,6 +59,7 @@ class SingleUvcPageMixin:
         viewer_controls_layout.addWidget(self.viewer_uvc_record_start_btn, 2, 0)
         viewer_controls_layout.addWidget(self.viewer_uvc_record_stop_btn, 2, 1)
         viewer_controls_layout.addWidget(self.viewer_uvc_refresh_btn, 3, 0, 1, 2)
+        viewer_controls_layout.addWidget(self.viewer_uvc_show_fps_check, 4, 0, 1, 2)
         self.viewer_uvc_status = QLabel('Camera stopped')
         self.viewer_uvc_status.setWordWrap(True)
         self.viewer_uvc_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -102,6 +106,33 @@ class SingleUvcPageMixin:
         self.stack.addWidget(p)
         self.viewer_uvc_camera_combo.currentIndexChanged.connect(self.switch_uvc_viewer_setting)
         self.resolution_combo.currentIndexChanged.connect(self.switch_uvc_viewer_setting)
+
+    def uvc_viewer_display_frame(self):
+        frame = self.viewer_uvc_frame
+        if frame is None or not self.viewer_uvc_show_fps_check.isChecked():
+            return frame
+        rendered = frame.copy()
+        height, width = rendered.shape[:2]
+        scale = max(0.25, min(0.7, width / 750.0, height / 550.0))
+        text = f'FPS: {self.viewer_uvc_output_fps:.1f}' if self.viewer_uvc_output_fps > 0 else 'FPS: --'
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (text_width, text_height), baseline = cv2.getTextSize(text, font, scale, 1)
+        padding = max(3, round(scale * 8))
+        cv2.rectangle(rendered, (0, 0), (text_width + padding * 2, text_height + baseline + padding * 2), 0, -1)
+        cv2.putText(rendered, text, (padding, padding + text_height), font, scale, 255, 1, cv2.LINE_AA)
+        return rendered
+
+    def on_uvc_viewer_show_fps_changed(self, checked):
+        if self.viewer_uvc_recording_worker is not None and self.viewer_uvc_recording_manifest is not None:
+            self.viewer_uvc_recording_manifest.setdefault('fps_overlay_changes', []).append({
+                'elapsed_seconds': round(max(0.0, time.perf_counter() - self.viewer_uvc_recording_started_perf), 3),
+                'enabled': bool(checked),
+            })
+        if self.viewer_uvc_frame is None:
+            return
+        if self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
+            self.preview_result.set_array(self.uvc_viewer_display_frame())
+        self.update_uvc_video_window('Single UVC Statistic')
 
     def clear_uvc_viewer_analysis(self, reset_timeline=True):
         self.viewer_uvc_stats = None
@@ -222,9 +253,10 @@ class SingleUvcPageMixin:
         image_path = out / 'uvc_viewer.png'
         histogram_path = out / 'gray_histogram.png'
         excel_path = out / 'gray_analysis.xlsx'
-        save_png(image_path, self.viewer_uvc_frame)
+        save_png(image_path, self.uvc_viewer_display_frame())
         save_rgb_png(histogram_path, self.viewer_uvc_histogram_rgb)
         manifest = {'format_version': 1, 'mode': 'uvc_viewer_capture', 'captured_at': datetime.now().astimezone().isoformat(timespec='seconds'), **self.uvc_viewer_camera_manifest(), 'gray_analysis': dict(self.viewer_uvc_stats), 'image_output': image_path.name, 'histogram_output': histogram_path.name, 'excel_output': excel_path.name}
+        manifest.update(fps_overlay_enabled=self.viewer_uvc_show_fps_check.isChecked(), measured_preview_fps=round(self.viewer_uvc_output_fps, 3))
         with open(out / 'capture.json', 'w', encoding='utf-8') as destination:
             json.dump(manifest, destination, ensure_ascii=False, indent=2)
         with open(out / 'capture_summary.txt', 'w', encoding='utf-8') as summary:
@@ -346,13 +378,14 @@ class SingleUvcPageMixin:
             self.viewer_uvc_output_fps = self.viewer_uvc_frame_count / elapsed
             self.viewer_uvc_frame_count = 0
             self.viewer_uvc_fps_started = frame_time
+        presented = self.uvc_viewer_display_frame()
         if self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
             self.current_result = display
-            self.preview_result.set_array(display)
+            self.preview_result.set_array(presented)
         self.update_uvc_video_window('Single UVC Statistic')
         recording_worker = self.viewer_uvc_recording_worker
         if recording_worker is not None and recording_worker.isRunning():
-            recording_worker.submit(display, frame_time)
+            recording_worker.submit(presented, frame_time)
         self.update_uvc_viewer_button_states()
         camera_info = self.selected_camera_info(self.viewer_uvc_camera_combo)
         self.viewer_uvc_status.setText(f"{camera_info['name']} (Camera {camera_info['index']}) {display.shape[1]}x{display.shape[0]} | Output FPS {self.viewer_uvc_output_fps:.1f}")

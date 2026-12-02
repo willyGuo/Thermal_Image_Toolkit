@@ -19,7 +19,7 @@ class PreviewWindowsMixin:
                 return None, None
             return (
                 cv2.cvtColor(
-                    self.viewer_uvc_frame, cv2.COLOR_GRAY2BGR
+                    self.uvc_viewer_display_frame(), cv2.COLOR_GRAY2BGR
                 ),
                 "Single UVC Statistic",
             )

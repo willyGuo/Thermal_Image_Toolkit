@@ -315,7 +315,7 @@ class UvcRecordingThread(QThread):
 
 
 class UvcViewerRecordingThread(UvcRecordingThread):
-    """Encode one grayscale frame from Single UVC Statistic without text overlays."""
+    """Encode the supplied Single UVC frame, including its optional FPS overlay."""
 
     def submit(self, frame, frame_time=None):
         if frame is None:

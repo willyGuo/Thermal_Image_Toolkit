@@ -11,6 +11,7 @@ from thermal_toolkit.core.paths import unique_result_dir
 from thermal_toolkit.core.settings import default_toolkit_settings, validated_terminal_bpr_calibration
 from thermal_toolkit.features.bpr.calibration_run import run_calibration
 from thermal_toolkit.ui.widgets.inputs import FocusWheelDoubleSpinBox, bad_pixel_parameter_fields
+from thermal_toolkit.ui.widgets.operation_result import OperationResultBanner
 from .calibration_parameters import CalibrationParameters
 
 BPR_FRAME_COUNT = 12
@@ -67,6 +68,8 @@ class BprCalibrationDialog(QDialog):
         layout.setSizeConstraint(QLayout.SetFixedSize)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
+        self.result_banner = OperationResultBanner(self)
+        layout.addWidget(self.result_banner)
         self.instruction = QLabel()
         self.instruction.setObjectName("calibrationInstruction")
         self.instruction.setMinimumWidth(440)
@@ -107,6 +110,7 @@ class BprCalibrationDialog(QDialog):
         self.refresh()
 
     def open_calibration(self, dimensions):
+        self.result_banner.clear()
         self.dimensions = dimensions
         self.upload_allowed = True
         self.low = None
@@ -265,7 +269,7 @@ class BprCalibrationDialog(QDialog):
         if not self.upload(out / "dpc_table.bin") and self.phase == "upload":
             self.finish(f"DPC table saved to {out}. Device upload could not start.")
 
-    def update_upload(self, message, busy, cancellable):
+    def update_upload(self, message, percent, busy, cancellable):
         if self.phase != "upload":
             return
         self.upload_cancellable = cancellable
@@ -274,6 +278,8 @@ class BprCalibrationDialog(QDialog):
             self.refresh()
         else:
             self.finish(message)
+            if percent == 100:
+                self.result_banner.show_success("BPR Calibration Successful", message)
 
     def finish(self, message):
         self.phase = ""
