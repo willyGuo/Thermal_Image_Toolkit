@@ -30,6 +30,7 @@ class RawTransfer:
             or any(type(metadata.get(k)) is not int or metadata[k] <= 0 for k in ("link_session", "session_id"))):
             raise ValueError("Invalid RAW session metadata")
         self.transfer_id = frame.transfer_id
+        self.metadata = metadata
         self.request_id = frame.request_id
         self.size = size
         self.sequence = 1

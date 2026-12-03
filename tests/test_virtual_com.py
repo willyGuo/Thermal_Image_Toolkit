@@ -216,7 +216,8 @@ class QtProtocolTests(unittest.TestCase):
         self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, js(value)))
 
     def handshake(self, *, nuc_calibration=False, bpr_capture=False, firmware=None, initial_status=None,
-                  record_crc_retry=False, ffc_raw_capture=False, snapshot_crc_retry=False, tdc_temperature=False):
+                  record_crc_retry=False, ffc_raw_capture=False, snapshot_crc_retry=False, tdc_temperature=False,
+                  bpr_crc_retry=False, nuc_crc_retry=False):
         hello = {"ok": True, "protocol": 1, "raw_ack": True, "link_session": 5, "device": "NT533"}
         if tdc_temperature:
             hello.update(command_api=2, sensor_temperature=True, lens_temperature=True)
@@ -228,6 +229,10 @@ class QtProtocolTests(unittest.TestCase):
             hello["ffc_raw_capture"] = True
         if snapshot_crc_retry:
             hello["snapshot_crc_retry"] = True
+        if bpr_crc_retry:
+            hello["bpr_crc_retry"] = True
+        if nuc_crc_retry:
+            hello["nuc_crc_retry"] = True
         if firmware is not None:
             hello["firmware"] = firmware
         if bpr_capture:
@@ -743,7 +748,7 @@ class QtProtocolTests(unittest.TestCase):
         self.assertIn("changed the image identity", p._capture_error)
         self.assertFalse(list(Path(self.tmp.name).rglob("*.raw")))
 
-    def test_manual_bpr_recording_never_qualifies_for_retry(self):
+    def test_bpr_without_its_own_capability_does_not_retry(self):
         self.handshake(record_crc_retry=True)
         p = self.page
         self.assertTrue(p.send_command("RECORD START original 12 BPR"))
@@ -754,6 +759,22 @@ class QtProtocolTests(unittest.TestCase):
         self.assertIsNone(p.bpr_dialog.capture_request)
         self.assertIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
         self.assertNotIn(b"@0 ACK 7 RETRY\r\n", p.port.writes)
+
+    def test_bpr_missing_packet_retries_the_same_frame_once(self):
+        self.handshake(bpr_capture=True, bpr_crc_retry=True)
+        p = self.page
+        self.assertTrue(p.send_command("RECORD START original 12 BPR"))
+        self.response(4, {"ok": True, "accepted": "recording"})
+        data, frames = raw_frames(name="frame_000000_original.raw")
+        metadata = dict(frames[0].json(), kind="recording", stage="original")
+        frames[0] = Frame(RAW_BEGIN, 4, 7, 0, js(metadata))
+        p.port.feed(self._wire(frames[0]) + self._wire(frames[2]))
+        self.pump_until(lambda: b"@0 ACK 7 RETRY\r\n" in p.port.writes)
+        p.port.feed(self._wire(frames[1]))  # Ignore any remaining packets from attempt 1.
+        p.port.feed(b"".join(self._wire(Frame(frame.kind, 4, 8, frame.sequence, frame.payload)) for frame in frames))
+        self.pump_until(lambda: b"@0 ACK 8 OK\r\n" in p.port.writes)
+        self.assertEqual(p.port.writes.count(b"@0 ACK 7 RETRY\r\n"), 1)
+        self.assertEqual([path.read_bytes() for path in Path(self.tmp.name).rglob("*.raw")], [data])
 
     def test_rejected_or_delayed_start_response_does_not_rearm_after_stop(self):
         self.handshake(record_crc_retry=True)
@@ -1211,6 +1232,32 @@ class QtProtocolTests(unittest.TestCase):
         self.assertIn("CRC mismatch", dialog.notice.text())
         self.assertTrue(dialog.result_banner.isHidden())
         self.assertFalse(dialog.active)
+
+    def test_nuc_corrupt_packet_retries_same_sample_before_averaging(self):
+        self.handshake(nuc_calibration=True, nuc_crc_retry=True)
+        p = self.page
+        dialog = p.nuc_dialog
+        dialog.start.click()
+        self.response(4, dict(ok=True, nuc_phase=1))
+        dialog.low.click()
+        request = self._nuc_command("NUC CAPTURE LOW")
+        data = b"\xe8\x03" * (640 * 480)
+        metadata = dict(kind="nuc", stage="nuc_low", link_session=5, session_id=61,
+                        width=640, height=480, container_bits=16, format="u16le", bytes=len(data))
+        p.port.feed(self._wire(Frame(RAW_BEGIN, request, 45, 0, js(metadata))))
+        p.port.feed(self._wire(Frame(RAW_DATA, request, 45, 1, data[:16384]), corrupt=True))
+        self.assertEqual(p.port.writes[-1], b"@0 ACK 45 RETRY\r\n")
+        self.assertEqual(dialog._collected, 0)
+        p.port.feed(self._wire(Frame(RAW_BEGIN, request, 46, 0, js(metadata))))
+        for sequence, offset in enumerate(range(0, len(data), 16384), 1):
+            p.port.feed(self._wire(Frame(RAW_DATA, request, 46, sequence, data[offset:offset + 16384])))
+        p.port.feed(self._wire(Frame(RAW_END, request, 46, sequence + 1,
+                                    js(dict(bytes=len(data), crc32=zlib.crc32(data))))))
+        self.assertEqual(p.port.writes[-1], b"@0 ACK 46 OK\r\n")
+        self.response(request, dict(ok=True, nuc_phase=1))
+        self.assertEqual(dialog._collected, 1)
+        self.assertTrue(np.all(dialog._sum == 1000))
+        self.assertNotEqual(self._nuc_command("NUC CAPTURE LOW"), request)
         self.assertFalse(any(b"FILE BEGIN" in command for command in self.page.port.writes))
 
     def test_nuc_cancel_rejects_in_progress_raw(self):

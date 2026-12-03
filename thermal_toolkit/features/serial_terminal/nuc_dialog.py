@@ -11,7 +11,7 @@ from thermal_toolkit.ui.widgets.operation_result import OperationResultBanner
 
 from .calibration_parameters import CalibrationParameters
 from .cfg_upload import FileUploadClient, NUC_TABLE_BYTES
-from .protocol import RAW_BEGIN, RAW_DATA
+from .protocol import RAW_BEGIN, RAW_DATA, RAW_END
 from .raw_receiver import RawTransfer
 
 
@@ -162,6 +162,7 @@ class NucCalibrationDialog(QDialog):
 
     def _request_frame(self, point):
         self._raw_transfer = self._frame = None
+        self._retry_metadata = None
         self._raw_error = ""
         self._rejected_transfer = 0
         message = f"Receiving {point.lower()} RAW frame {self._collected + 1} / {self._frame_count}…"
@@ -232,6 +233,8 @@ class NucCalibrationDialog(QDialog):
                     or metadata.get("stage") != f"nuc_{point}" or metadata.get("link_session") != link_session
                     or (metadata.get("width"), metadata.get("height"), metadata.get("container_bits")) != (640, 480, 16)):
                     raise ValueError("Unexpected RAW metadata for NUC calibration.")
+                if self._retry_metadata is not None and metadata != self._retry_metadata:
+                    raise ValueError("NUC RAW retry changed the sample identity.")
                 self._raw_transfer = RawTransfer(frame, metadata, NUC_TABLE_BYTES)
                 self._frame = bytearray()
             else:
@@ -245,6 +248,30 @@ class NucCalibrationDialog(QDialog):
                     self.acknowledge(frame.transfer_id, True)
         except (ValueError, MemoryError) as exc:
             self.raw_failed(str(exc) or "Toolkit could not buffer the RAW frame.", frame.transfer_id)
+
+    def retry_raw_crc(self, fault, send_status):
+        if (not fault.payload_crc or fault.kind not in (RAW_DATA, RAW_END)
+                or fault.request_id != self.request_id):
+            return False
+        return self._retry_raw(fault.transfer_id, send_status)
+
+    def retry_raw_gap(self, frame, send_status):
+        if (self._raw_transfer is None or frame.kind not in (RAW_DATA, RAW_END)
+                or frame.sequence <= self._raw_transfer.sequence):
+            return False
+        return self._retry_raw(frame.transfer_id, send_status)
+
+    def _retry_raw(self, transfer_id, send_status):
+        transfer = self._raw_transfer
+        if (transfer is None or transfer_id != transfer.transfer_id or self._retry_metadata is not None
+                or self._capture_cancelled or self._raw_error):
+            return False
+        if not send_status(transfer_id, "RETRY"):
+            return False
+        self._retry_metadata = transfer.metadata
+        self._raw_transfer = self._frame = None
+        self.notice.setText("NUC RAW incomplete or corrupt. Retrying the same sample once…")
+        return True
 
     def raw_failed(self, message, transfer_id=0):
         if message and not self._raw_error:
@@ -319,6 +346,7 @@ class NucCalibrationDialog(QDialog):
         self.state_changed.emit()
 
     def _reset_samples(self):
+        self._retry_metadata = None
         self.low_raw = self._sum = self._average = self._raw_transfer = self._frame = None
         self._collected = self._rejected_transfer = 0
         self._frame_count = None

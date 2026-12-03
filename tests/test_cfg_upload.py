@@ -75,7 +75,7 @@ class CfgQtTests(unittest.TestCase):
         self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(value).encode()))
 
     def handshake(self, supported=True, dpc_supported=False, nuc_supported=False, download_supported=False,
-                  shading_supported=False):
+                  shading_supported=False, calibration_file_retry=False):
         tables = {}
         if dpc_supported:
             tables["dpc"] = DPC_TARGET
@@ -85,7 +85,8 @@ class CfgQtTests(unittest.TestCase):
             tables["ffc_shading"] = SHADING_TARGET
         self.response(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5, device="NT533", cfg_upload=supported,
                               cfg_chunk=256, cfg_max_bytes=2097152, cfg_targets=TARGETS,
-                              table_upload=bool(tables), table_targets=tables, file_download=download_supported))
+                              table_upload=bool(tables), table_targets=tables, file_download=download_supported,
+                              calibration_file_retry=calibration_file_retry))
         self.response(2, dict(ok=True, settings=[dict(x) for x in SCHEMA]))
         self.response(3, dict(ok=True, recording=False, capture_busy=False))
 
@@ -266,11 +267,12 @@ class CfgQtTests(unittest.TestCase):
         self.assertIn("Loaded into Liveview", panel.transfer_status.text())
         self.assertFalse(self.page._pending)
 
-    def receive_until_done(self, kind, target, data):
+    def receive_until_done(self, kind, target, data, *, retry=False):
         panel = self.page.file_transfer
-        panel.type_combo.setCurrentIndex(panel.type_combo.findData(kind))
-        self.assertTrue(panel.receive_btn.isEnabled())
-        panel.receive_btn.click()
+        if not retry:
+            panel.type_combo.setCurrentIndex(panel.type_combo.findData(kind))
+            self.assertTrue(panel.receive_btn.isEnabled())
+            panel.receive_btn.click()
         self.assertFalse(panel.send_btn.isEnabled())
         self.assertFalse(self.page.device.snapshot.isEnabled())
         rid, command = self.pending_file()
@@ -403,6 +405,60 @@ class CfgQtTests(unittest.TestCase):
         self.assertFalse(self.page.uploader.active)
         self.assertEqual(before, len(self.page.port.writes))
         self.assertIn("timed out", panel.transfer_status.text())
+
+    def test_dpc_upload_lost_chunk_reply_restarts_before_commit(self):
+        self.handshake(dpc_supported=True, calibration_file_retry=True)
+        data = bytes(16384)
+        panel, _ = self.select("dpc", data)
+        panel.send_btn.click()
+        self.begin("dpc", data)
+        request, command = self.pending_file()
+        self.assertTrue(command.startswith("FILE DATA 89 0 "))
+        self.page._pending[request] = (command, time.monotonic() - 20, False)
+        self.page._check_timeouts()
+        abort_request, command = self.pending_file()
+        self.assertEqual(command, "FILE ABORT 89")
+        self.response(request, dict(ok=True, upload_id=89, received=256, next_sequence=1))
+        self.response(abort_request, dict(ok=True, completed="upload_abort"))
+        self.begin("dpc", data)
+        final_request = self.transfer_until_end(data)
+        self.response(final_request, dict(ok=True, upload_id=89, path=DPC_TARGET, completed="dpc_upload",
+                                          bytes=len(data), crc32=zlib.crc32(data), apply="loaded"))
+        self.assertIn("Saved:", panel.transfer_status.text())
+        self.assertEqual(sum(b" FILE END " in command for command in self.page.port.writes), 1)
+
+    def test_dpc_download_crc_mismatch_restarts_once_without_publishing_partial_file(self):
+        self.handshake(dpc_supported=True, download_supported=True, calibration_file_retry=True)
+        data = bytes(16384)
+        directories = []
+        self.page.result_saved.connect(directories.append)
+        request = self.receive_until_done("dpc", DPC_TARGET, data)
+        self.response(request, dict(ok=True, completed="file_download", download_id=67,
+                                    bytes=len(data), crc32=zlib.crc32(data) ^ 1))
+        abort_request, command = self.pending_file()
+        self.assertEqual(command, "FILE ABORT 67")
+        self.assertEqual(directories, [])
+        self.response(abort_request, dict(ok=True, completed="upload_abort"))
+        request = self.receive_until_done("dpc", DPC_TARGET, data, retry=True)
+        self.response(request, dict(ok=True, completed="file_download", download_id=67,
+                                    bytes=len(data), crc32=zlib.crc32(data)))
+        self.assertEqual(len(directories), 1)
+        self.assertEqual((Path(directories[0]) / "dpc_table.bin").read_bytes(), data)
+
+    def test_dpc_upload_commit_timeout_does_not_reinstall_table(self):
+        self.handshake(dpc_supported=True, calibration_file_retry=True)
+        data = bytes(16384)
+        panel, _ = self.select("dpc", data)
+        panel.send_btn.click()
+        self.begin("dpc", data)
+        request = self.transfer_until_end(data)
+        command, _, quiet = self.page._pending[request]
+        self.page._pending[request] = (command, time.monotonic() - 130, quiet)
+        port = self.page.port
+        before = len(port.writes)
+        self.page._check_timeouts()
+        self.assertFalse(self.page._connected)
+        self.assertEqual(len(port.writes), before)
 
 
 if __name__ == "__main__":

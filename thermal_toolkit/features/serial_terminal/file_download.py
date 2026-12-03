@@ -10,7 +10,8 @@ from tempfile import mkdtemp
 import zlib
 
 from .cfg_upload import (
-    CFG_KINDS, DPC_TABLE_BYTES, FFC_SHADING_BYTES, MAX_CFG_BYTES, NUC_TABLE_BYTES, validate_ffc_shading,
+    CALIBRATION_RETRY_KINDS, CFG_KINDS, DPC_TABLE_BYTES, FFC_SHADING_BYTES, MAX_CFG_BYTES,
+    NUC_TABLE_BYTES, validate_ffc_shading,
 )
 
 
@@ -22,6 +23,7 @@ class FileDownloadClient:
         self.pending = ""
         self.download_id = None
         self.data = bytearray()
+        self.retry_enabled = False
 
     def start(self, kind, device_path, maximum):
         if self.active:
@@ -45,6 +47,7 @@ class FileDownloadClient:
         self.download_id = None
         self.size = self.sequence = 0
         self.cancelled, self.error = False, ""
+        self._retried = self._restart_after_abort = False
         self.data.clear()
         self.active = True
         return self._request(f"FILE GET {kind}", "begin", "Opening device file…")
@@ -58,10 +61,26 @@ class FileDownloadClient:
         self.disconnected("Download command could not be queued. Reconnect before retrying.")
         return False
 
+    def retry_interrupted(self, command):
+        if command != self.pending or self.phase not in ("data", "done"):
+            return False
+        return self._retry_download()
+
+    def _retry_download(self):
+        if (not self.active or not self.retry_enabled or self.kind not in CALIBRATION_RETRY_KINDS
+                or self.cancelled or self._retried or not self.download_id):
+            return False
+        self._retried = self._restart_after_abort = True
+        self._abort()
+        return True
+
     def accept(self, command, value):
         if not self.active or command != self.pending:
             return False
         if not value.get("ok"):
+            if (self.phase in ("data", "done") and value.get("error") in
+                    ("DOWNLOAD_SEQUENCE_OR_SIZE", "DOWNLOAD_LENGTH_MISMATCH") and self._retry_download()):
+                return True
             self._fail(value.get("error", "Device rejected download."))
             return True
         try:
@@ -93,6 +112,8 @@ class FileDownloadClient:
             elif self.phase == "done":
                 if (value.get("download_id") != self.download_id or value.get("completed") != "file_download" or
                     value.get("bytes") != self.size or value.get("crc32") != zlib.crc32(self.data)):
+                    if self._retry_download():
+                        return True
                     raise ValueError("Downloaded file failed length or CRC verification.")
                 if self.kind == "ffc_shading":
                     validate_ffc_shading(self.data)
@@ -101,7 +122,14 @@ class FileDownloadClient:
                 self.saved(str(directory))
                 self.changed(f"Saved to PC: {directory}", 100, False, False)
             elif self.phase == "abort":
-                self.disconnected(self.error or "Download cancelled.")
+                if self._restart_after_abort:
+                    self._restart_after_abort = False
+                    self.download_id = None
+                    self.size = self.sequence = 0
+                    self.data.clear()
+                    self._request(f"FILE GET {self.kind}", "begin", "Retrying calibration table download once…")
+                else:
+                    self.disconnected(self.error or "Download cancelled.")
         except (KeyError, ValueError, OSError) as exc:
             self._fail(str(exc))
         return True
@@ -122,7 +150,8 @@ class FileDownloadClient:
                          len(self.data) * 100 // max(1, self.size), True, False)
 
     def _abort(self):
-        self._request(f"FILE ABORT {self.download_id}", "abort", "Cancelling download…")
+        message = "Resetting download for retry…" if self._restart_after_abort else "Cancelling download…"
+        self._request(f"FILE ABORT {self.download_id}", "abort", message)
 
     def _fail(self, message):
         hints = {

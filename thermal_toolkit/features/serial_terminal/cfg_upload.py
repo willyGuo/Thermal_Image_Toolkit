@@ -6,6 +6,7 @@ import zlib
 from thermal_toolkit.features.bpr.calibration import DPC_TABLE_BYTES
 
 CFG_KINDS = {"app_cfg", "isp_cfg"}
+CALIBRATION_RETRY_KINDS = {"dpc", "nuc_kb"}
 MAX_CFG_BYTES = 2 * 1024 * 1024
 NUC_TABLE_BYTES = 640 * 480 * 2
 FFC_SHADING_HEADER_BYTES = 32
@@ -89,6 +90,7 @@ class FileUploadClient:
         self.data = b""
         self.pending = ""
         self.upload_id = None
+        self.retry_enabled = False
 
     def _status(self, text):
         percent = min(99, self.offset * 100 // max(len(self.data), 1)) if self.active else 0
@@ -131,15 +133,34 @@ class FileUploadClient:
         self.offset = self.sequence = 0
         self.upload_id, self.destination = None, ""
         self.cancelled, self.failure = False, ""
+        self._retried = self._restart_after_abort = False
         self.active = True
         self._status("Requesting file upload…")
         return self._send(f"FILE BEGIN {kind} {len(payload)} {self.crc}", "begin")
+
+    def retry_interrupted(self, command):
+        # A missing FILE END response could mean the table was already installed.
+        if command != self.pending or self.phase != "data":
+            return False
+        return self._retry_upload()
+
+    def _retry_upload(self):
+        if (not self.active or not self.retry_enabled or self.kind not in CALIBRATION_RETRY_KINDS
+                or self.cancelled or self._retried or not self.upload_id):
+            return False
+        self._retried = self._restart_after_abort = True
+        self._abort()
+        return True
 
     def accept(self, command, value):
         if not self.active or command != self.pending:
             return False
         if not value.get("ok"):
             self.failure = str(value.get("error", "Device rejected file upload"))
+            if ((self.phase == "end" and self.failure == "UPLOAD_LENGTH_OR_CRC"
+                    or self.phase == "data" and self.failure in ("UPLOAD_SEQUENCE_OR_SIZE", "UPLOAD_BAD_HEX"))
+                    and self._retry_upload()):
+                return True
             if self.failure == "DPC_FORMAT_REJECTED":
                 self.failure = "Invalid Novatek SIE DPC format. The saved table was preserved."
             elif self.failure == "NUC_GAIN_OUT_OF_RANGE" and self.kind == "nuc_kb":
@@ -200,7 +221,14 @@ class FileUploadClient:
                 saved = f"K.bin and B.bin in {self.destination}" if self.kind == "nuc_kb" else self.destination
                 self.changed(f"Saved: {saved}\n{next_step}", 100, False, False)
             elif self.phase == "abort":
-                self.disconnected("Upload failed: " + self.failure if self.failure else "Upload cancelled. Previous device file preserved.")
+                if self._restart_after_abort:
+                    self._restart_after_abort = False
+                    self.offset = self.sequence = 0
+                    self.upload_id, self.destination, self.failure = None, "", ""
+                    self._status("Retrying calibration table upload once…")
+                    self._send(f"FILE BEGIN {self.kind} {len(self.data)} {self.crc}", "begin")
+                else:
+                    self.disconnected("Upload failed: " + self.failure if self.failure else "Upload cancelled. Previous device file preserved.")
         except (KeyError, TypeError, ValueError) as exc:
             self.failure = str(exc)
             if self.upload_id and self.phase not in ("end", "abort"):
@@ -227,7 +255,7 @@ class FileUploadClient:
 
     def _abort(self):
         if self._send(f"FILE ABORT {self.upload_id}", "abort"):
-            self._status("Cancelling file upload…")
+            self._status("Resetting file upload for retry…" if self._restart_after_abort else "Cancelling file upload…")
 
     def disconnected(self, message="Upload interrupted. Reconnect before retrying."):
         if self.active:
