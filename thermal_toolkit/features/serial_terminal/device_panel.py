@@ -2,6 +2,7 @@
 import math
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QMessageBox, QProgressBar
+from thermal_toolkit.core.constants import UVC_FPS_OPTIONS
 from thermal_toolkit.core.qt import (
     QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget, Qt,
@@ -345,6 +346,9 @@ class DevicePanel(QWidget):
             options = [("Off", "0"), ("On", "1")]
         if key == "output_mode":
             options = [("USB UVC + Virtual COM", "0"), ("RTSP (Virtual COM unavailable)", "1")]
+        elif key == "fps":
+            options = [(f"{fps} FPS", str(fps)) for fps in UVC_FPS_OPTIONS
+                       if item["min"] <= fps <= item["max"]]
         elif key == "pseudo_color_mode":
             options = [(name, str(n)) for n, name in enumerate(("Grayscale", "Reverse", "Rainbow", "Hot Iron"))]
         elif key == "raw_temporal_denoise_spatial_kernel_size":
@@ -363,7 +367,8 @@ class DevicePanel(QWidget):
                 self.choice.addItem(label, value)
             if key == "shutter" and item["value"] == "unknown":
                 self.choice.model().item(0).setEnabled(False)
-            self.choice.setCurrentIndex(max(0, self.choice.findData(str(item["value"]))))
+            index = self.choice.findData(str(item["value"]))
+            self.choice.setCurrentIndex(index if key == "fps" else max(0, index))
         else:
             self.value.setDecimals(1 if item["step"] < 1 else 0)
             self.value.setRange(float(item["min"]), float(item["max"]))
@@ -378,13 +383,18 @@ class DevicePanel(QWidget):
         if key == "shutter":
             self.apply_hint.setText("Controls the shutter now. Read refreshes the reported GPIO state.")
         else:
-            self.apply_hint.setText(hints.get(item["apply"], str(item["apply"])))
+            hint = hints.get(item["apply"], str(item["apply"]))
+            if key == "fps" and self.choice.currentIndex() < 0:
+                hint = f"The saved value is {item['value']} FPS. {hint}"
+            self.apply_hint.setText(hint)
         self._update_apply_enabled()
 
     def _update_apply_enabled(self):
         ready = self.ready and not self.capture_active and not self.control_pending and bool(self.schema)
-        position_selected = self.key.currentData() != "shutter" or self.choice.currentData() in ("open", "closed")
-        self.apply.setEnabled(ready and position_selected)
+        key = self.key.currentData()
+        position_selected = key != "shutter" or self.choice.currentData() in ("open", "closed")
+        fps_selected = key != "fps" or self.choice.currentIndex() >= 0
+        self.apply.setEnabled(ready and position_selected and fps_selected)
 
     def update_value(self, key, value):
         if key in self.schema:
@@ -398,7 +408,11 @@ class DevicePanel(QWidget):
 
     def _apply(self):
         key = self.key.currentData()
-        if self.choice.isHidden():
+        if key == "fps":
+            value = self.choice.currentData()
+            if value is None:
+                return
+        elif self.choice.isHidden():
             # Numeric protocol values always use a dot, independent of the Windows locale.
             value = f"{self.value.value():.{self.value.decimals()}f}"
         else:

@@ -205,6 +205,13 @@ class PreviewWindowsMixin:
         window._pixmap = QPixmap(preview._pixmap)
         window._rescale()
 
+    def create_uvc_preview_window(self, function_name):
+        # A parentless window can stay visible when the main window is minimized.
+        window = UvcVideoWindow()
+        self.destroyed.connect(window.deleteLater)
+        window.closed.connect(lambda: self.on_uvc_preview_closed(function_name))
+        return window
+
     def open_uvc_video_window(self):
         function_name = self.FUNCTIONS[self.current_function_index()]
         frame, title = self.uvc_recording_view(function_name)
@@ -212,8 +219,7 @@ class PreviewWindowsMixin:
             return
         window = self.uvc_video_windows.get(function_name)
         if window is None:
-            window = UvcVideoWindow(self)
-            window.closed.connect(lambda: self.on_uvc_preview_closed(function_name))
+            window = self.create_uvc_preview_window(function_name)
             self.uvc_video_windows[function_name] = window
         window.setWindowTitle(title)
         window.set_bgr_frame(frame)

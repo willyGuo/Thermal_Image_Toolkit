@@ -5,14 +5,14 @@ import numpy as np
 import time
 from thermal_toolkit.algorithms.mapping import raw_to_display_u8, uvc_to_gray
 from thermal_toolkit.analysis.statistics import gray_image_analysis
-from thermal_toolkit.core.constants import DEFAULT_UVC_CAPTURE_MODE, DEFAULT_UVC_FPS, UVC_RECONNECT_SECONDS, UVC_VIEWER_ANALYSIS_INTERVAL_SECONDS
+from thermal_toolkit.core.constants import DEFAULT_UVC_CAPTURE_MODE, UVC_FPS_OPTIONS, UVC_RECONNECT_SECONDS, UVC_VIEWER_ANALYSIS_INTERVAL_SECONDS
 from thermal_toolkit.core.opencv import cv2
 from thermal_toolkit.core.qt import QGridLayout, QLabel, QMessageBox, QPushButton, QSizePolicy, QTimer, QVBoxLayout, QWidget, Qt
 from thermal_toolkit.io.export import save_png, save_rgb_png
 from thermal_toolkit.reports.histogram import render_gray_histogram_rgb, save_histogram_excel
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox, QualityScoreCheckBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
-from thermal_toolkit.ui.widgets.preview import PreviewLabel, UvcVideoWindow
+from thermal_toolkit.ui.widgets.preview import PreviewLabel
 from thermal_toolkit.uvc.capture import UvcCaptureThread
 
 class SingleUvcPageMixin:
@@ -26,6 +26,10 @@ class SingleUvcPageMixin:
         self.viewer_uvc_note.setMaximumHeight(72)
         self.viewer_uvc_note.setStyleSheet('color:#c8d0d9; background:#292d33; border-left:3px solid #79afd3; border-radius:5px; padding:8px;')
         self.viewer_uvc_camera_combo = FocusWheelComboBox()
+        self.viewer_uvc_fps_combo = FocusWheelComboBox()
+        for fps in UVC_FPS_OPTIONS:
+            self.viewer_uvc_fps_combo.addItem(str(fps), fps)
+        self.viewer_uvc_fps_combo.setToolTip('Select the frame rate configured on the camera before starting preview.')
         self.viewer_uvc_start_btn = QPushButton('Start Camera')
         self.viewer_uvc_start_btn.setObjectName('startButton')
         self.viewer_uvc_start_btn.clicked.connect(self.start_uvc_viewer)
@@ -65,6 +69,7 @@ class SingleUvcPageMixin:
         self.viewer_uvc_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         f.addRow(self.viewer_uvc_note)
         f.addRow('CAMERA_INDEX', self.viewer_uvc_camera_combo)
+        f.addRow('Requested FPS', self.viewer_uvc_fps_combo)
         f.addRow(viewer_controls)
         f.addRow('Status', self.viewer_uvc_status)
         self.viewer_uvc_stats_group = CollapsibleGroupBox('Live Gray Statistics (8-bit)')
@@ -188,9 +193,8 @@ class SingleUvcPageMixin:
             QMessageBox.information(self, 'No Histogram', 'Start Single UVC Statistic and wait for gray statistics first.')
             return
         if self.viewer_uvc_histogram_window is None:
-            self.viewer_uvc_histogram_window = UvcVideoWindow(self)
-            self.viewer_uvc_histogram_window.closed.connect(
-                lambda: self.on_uvc_preview_closed('Single UVC Statistic')
+            self.viewer_uvc_histogram_window = self.create_uvc_preview_window(
+                'Single UVC Statistic'
             )
         self.viewer_uvc_histogram_window.setWindowTitle(self.uvc_histogram_window_title())
         self.viewer_uvc_histogram_window.set_bgr_frame(cv2.cvtColor(self.viewer_uvc_histogram_rgb, cv2.COLOR_RGB2BGR))
@@ -215,7 +219,7 @@ class SingleUvcPageMixin:
         resolution = None
         if self.viewer_uvc_frame is not None:
             resolution = {'width': int(self.viewer_uvc_frame.shape[1]), 'height': int(self.viewer_uvc_frame.shape[0])}
-        return {'capture_mode': DEFAULT_UVC_CAPTURE_MODE, 'selected_capture_mode': getattr(self.viewer_uvc_worker, 'selected_capture_mode', None), 'camera_index': camera_info['index'], 'camera_name': camera_info['name'], 'camera_device_id': camera_info['device_id'], 'requested_fps': int(DEFAULT_UVC_FPS), 'reported_camera_fps': round(self.viewer_uvc_actual_fps, 3), 'resolution': resolution}
+        return {'capture_mode': DEFAULT_UVC_CAPTURE_MODE, 'selected_capture_mode': getattr(self.viewer_uvc_worker, 'selected_capture_mode', None), 'camera_index': camera_info['index'], 'camera_name': camera_info['name'], 'camera_device_id': camera_info['device_id'], 'requested_fps': self.viewer_uvc_fps_combo.currentData(), 'reported_camera_fps': round(self.viewer_uvc_actual_fps, 3), 'resolution': resolution}
 
     @staticmethod
     def write_uvc_viewer_analysis_summary(summary, stats):
@@ -236,6 +240,7 @@ class SingleUvcPageMixin:
         ready = running and self.viewer_uvc_frame is not None
         recording = self.viewer_uvc_recording_worker is not None
         self.viewer_uvc_camera_combo.setEnabled(not recording)
+        self.viewer_uvc_fps_combo.setEnabled(not running and not recording)
         self.viewer_uvc_start_btn.setEnabled(not running)
         self.viewer_uvc_stop_btn.setEnabled(running)
         self.viewer_uvc_capture_btn.setEnabled(ready)
@@ -288,7 +293,7 @@ class SingleUvcPageMixin:
         if camera_index is None:
             QMessageBox.warning(self, 'Camera Disconnected', 'Select a connected camera before starting Single UVC Statistic.')
             return
-        requested_fps = DEFAULT_UVC_FPS
+        requested_fps = self.viewer_uvc_fps_combo.currentData()
         worker = UvcCaptureThread(camera_index, self.width, self.height, requested_fps, UVC_RECONNECT_SECONDS, self, frame_consumer=self.viewer_uvc_buffer.submit, capture_mode=DEFAULT_UVC_CAPTURE_MODE, camera_device_id=camera_info['device_id'], camera_name=camera_info['name'])
         worker.camera_opened.connect(self.handle_uvc_viewer_camera_opened)
         worker.status_changed.connect(self.handle_uvc_viewer_status)
@@ -347,7 +352,10 @@ class SingleUvcPageMixin:
             return
         self.viewer_uvc_actual_fps = float(actual_fps)
         camera_name = getattr(self.viewer_uvc_worker, 'camera_name', f'Camera {camera_index}')
-        self.viewer_uvc_status.setText(f'{camera_name} (Camera {camera_index}) opened: {actual_width}x{actual_height}, reported {actual_fps:.1f} FPS; waiting for frame...')
+        requested_fps = self.viewer_uvc_fps_combo.currentData()
+        self.viewer_uvc_status.setText(
+            f'{camera_name} (Camera {camera_index}) opened: {actual_width}x{actual_height}, '
+            f'requested {requested_fps} FPS, reported {actual_fps:.1f} FPS; waiting for frame...')
 
     def handle_uvc_viewer_status(self, message):
         if self.sender() is self.viewer_uvc_worker:

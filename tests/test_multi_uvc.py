@@ -96,6 +96,16 @@ class MultiUvcTests(unittest.TestCase):
         self.assertTrue(w.dual_uvc_frames_ready())
         return frames
 
+    def minimize_main_with_popouts(self, *popouts):
+        self.window.showMinimized()
+        self.app.processEvents()
+        self.assertTrue(self.window.isMinimized())
+        for popout in popouts:
+            self.assertIsNone(popout.parentWidget())
+            self.assertIsNone(popout.windowHandle().transientParent())
+            self.assertTrue(popout.isVisible())
+            self.assertFalse(popout.isMinimized())
+
     def test_two_three_four_capture_preserves_all_source_pixels(self):
         w = self.window
         for count in (2, 3, 4):
@@ -176,7 +186,7 @@ class MultiUvcTests(unittest.TestCase):
         w.open_uvc_video_window()
         popout = w.uvc_video_windows['Dual UVC Compare']
         w.change_page(w.FUNCTIONS.index('Serial Terminal'))
-        self.assertTrue(popout.isVisible())
+        self.minimize_main_with_popouts(popout)
         self.assertEqual(w.dual_uvc_workers(), workers)
         workers[0].consumer(np.full((60, 80), 159, np.uint8))
         w.consume_dual_uvc_latest_frames()
@@ -198,10 +208,15 @@ class MultiUvcTests(unittest.TestCase):
         w.open_uvc_video_window()
         w.open_uvc_histogram_window()
         popout = w.uvc_video_windows['Single UVC Statistic']
+        histogram = w.viewer_uvc_histogram_window
         w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+        self.minimize_main_with_popouts(popout, histogram)
+        old_histogram = histogram._pixmap.cacheKey()
+        w.viewer_uvc_last_analysis_time = 0.0
         worker.consumer(np.full((60, 80), 141, np.uint8))
         w.consume_uvc_viewer_latest_frame()
         self.assertEqual(popout._pixmap.toImage().pixelColor(0, 0).red(), 141)
+        self.assertNotEqual(histogram._pixmap.cacheKey(), old_histogram)
         popout.close()
         self.app.processEvents()
         self.assertIs(w.viewer_uvc_worker, worker)
@@ -225,6 +240,7 @@ class MultiUvcTests(unittest.TestCase):
             w.open_uvc_video_window()
             popout = w.uvc_video_windows[function_name]
             w.change_page(w.FUNCTIONS.index('Single Image Statistics'))
+            self.minimize_main_with_popouts(popout)
             other_result = np.full((60, 80), 73, np.uint8)
             w.preview_result.set_array(other_result)
             w.current_result = other_result
@@ -286,9 +302,14 @@ class MultiUvcTests(unittest.TestCase):
 
     def test_closing_stops_all_four_cameras(self):
         w = self.window
+        w.show()
         self.start_frames(4)
         workers = w.dual_uvc_workers()
+        w.open_uvc_video_window()
+        popout = w.uvc_video_windows['Dual UVC Compare']
+        self.minimize_main_with_popouts(popout)
         w.close()
+        self.assertFalse(popout.isVisible())
         self.assertTrue(all(not worker.running for worker in workers))
         w.close()
         self.assertTrue(all(worker is None for worker in w.dual_uvc_workers()))

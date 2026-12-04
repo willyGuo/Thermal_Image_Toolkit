@@ -2,7 +2,7 @@
 from datetime import datetime
 import json
 import time
-from thermal_toolkit.core.constants import DEFAULT_UVC_FPS, UVC_RECORDING_FOURCC
+from thermal_toolkit.core.constants import UVC_RECORDING_FOURCC
 from thermal_toolkit.core.qt import QMessageBox
 from thermal_toolkit.io.export import save_png, save_rgb_png
 from thermal_toolkit.reports.histogram import save_histogram_excel
@@ -20,7 +20,7 @@ class SingleUvcRecordingMixin:
             QMessageBox.information(self, 'No UVC Frame', 'Start Single UVC Statistic and wait for an image first.')
             return
         self.update_uvc_viewer_analysis(self.viewer_uvc_frame)
-        requested_fps = float(DEFAULT_UVC_FPS)
+        requested_fps = float(self.viewer_uvc_fps_combo.currentData())
         recording_fps = self.viewer_uvc_actual_fps if 1.0 <= self.viewer_uvc_actual_fps <= 240.0 else requested_fps
         out = self.make_output('uvc_viewer_recording')
         video_path = out / 'uvc_viewer.avi'

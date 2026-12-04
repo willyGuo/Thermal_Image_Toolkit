@@ -443,6 +443,55 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual([device.key.itemData(i) for i in range(device.key.count())],
                          ["fps", "output_mode"])
 
+    def test_liveview_fps_offers_and_writes_only_30_or_60(self):
+        self.command_api = 2
+        self.handshake()
+        p = self.page
+        device = p.device
+        fps = {"key": "fps", "group": "Liveview", "value": "30",
+               "min": 1, "max": 60, "step": 1, "apply": "restart"}
+        sensor_fps = {**fps, "key": "sensor_fps", "value": "60", "min": 0}
+        device.refresh.click()
+        self.response(4, {"ok": True, "settings": [fps, sensor_fps]})
+        device.group.setCurrentText("Liveview")
+        self.assertEqual(device.key.currentData(), "fps")
+        self.assertEqual([device.choice.itemData(i) for i in range(device.choice.count())], ["30", "60"])
+        self.assertEqual(device.choice.currentData(), "30")
+        self.assertTrue(device.value.isHidden())
+
+        device.choice.setCurrentIndex(device.choice.findData("60"))
+        device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@5 SET liveview fps 60\r\n")
+        self.response(5, {"ok": True, "key": "fps", "value": "60", "apply": "restart"})
+        self.response(6, {"ok": True, "settings": [{**fps, "value": "60"}, sensor_fps]})
+        self.assertEqual(device.choice.currentData(), "60")
+
+        device.key.setCurrentIndex(device.key.findData("sensor_fps"))
+        self.assertTrue(device.choice.isHidden())
+        self.assertEqual(device.value.value(), 60)
+        device.key.setCurrentIndex(device.key.findData("fps"))
+        device.choice.setCurrentIndex(device.choice.findData("30"))
+        device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@7 SET liveview fps 30\r\n")
+
+    def test_liveview_fps_preserves_legacy_value_and_respects_firmware_limit(self):
+        self.handshake()
+        p = self.page
+        device = p.device
+        fps = {"key": "fps", "group": "Liveview", "value": "15",
+               "min": 1, "max": 30, "step": 1, "apply": "restart"}
+        device.refresh.click()
+        self.response(4, {"ok": True, "settings": [fps]})
+        self.assertEqual([device.choice.itemData(i) for i in range(device.choice.count())], ["30"])
+        self.assertEqual(device.choice.currentIndex(), -1)
+        self.assertEqual(device.saved_cfg_settings()["fps"], "15")
+        self.assertIn("15 FPS", device.apply_hint.text())
+        self.assertFalse(device.apply.isEnabled())
+
+        device.choice.setCurrentIndex(device.choice.findData("30"))
+        device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@5 SET fps 30\r\n")
+
     def test_gamma_settings_reads_and_applies_runtime_state(self):
         self.handshake()
         p = self.page

@@ -9,9 +9,9 @@ from thermal_toolkit.features.serial_terminal.commands import (
 
 
 class CommandVocabularyTests(unittest.TestCase):
-    def test_all_40_cfg_parameters_round_trip_with_both_wire_versions(self):
-        self.assertEqual(len(CFG_KEYS), 40)
-        self.assertEqual(sum(len(parameters) for parameters in CFG_PATHS.values()), 40)
+    def test_all_41_cfg_parameters_round_trip_with_both_wire_versions(self):
+        self.assertEqual(len(CFG_KEYS), 41)
+        self.assertEqual(sum(len(parameters) for parameters in CFG_PATHS.values()), 41)
         for key, (module, parameter) in CFG_KEYS.items():
             for action in ("GET", "SET"):
                 suffix = " 1" if action == "SET" else ""

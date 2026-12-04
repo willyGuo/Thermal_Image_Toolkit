@@ -5,6 +5,7 @@ import threading
 import time
 from thermal_toolkit.core.constants import (
     DEFAULT_UVC_CAPTURE_MODE,
+    DEFAULT_UVC_FPS,
     UVC_AUTO_DETECT_FRAME_TIMEOUT_SECONDS,
     UVC_CAPTURE_FOURCC,
     UVC_CAPTURE_MODE_OPTIONS,
@@ -128,16 +129,22 @@ class UvcCaptureThread(QThread):
             except (TypeError, cv2.error):
                 capture = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
 
+            configure_format = not capture.isOpened()
+            if configure_format:
+                capture.release()
+                capture = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
             if capture.isOpened():
-                return capture
-
-            capture.release()
-            capture = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-            if capture.isOpened():
-                capture.set(cv2.CAP_PROP_FOURCC, mjpg_fourcc)
-                capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-                capture.set(cv2.CAP_PROP_FOURCC, mjpg_fourcc)
+                if self.fps > DEFAULT_UVC_FPS:
+                    reported_fps = capture.get(cv2.CAP_PROP_FPS)
+                    if reported_fps > 0 and abs(reported_fps - self.fps) >= 0.5:
+                        capture.set(cv2.CAP_PROP_FPS, self.fps)
+                        # DirectShow may reopen the device with its default codec.
+                        configure_format = True
+                if configure_format:
+                    capture.set(cv2.CAP_PROP_FOURCC, mjpg_fourcc)
+                    capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+                    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+                    capture.set(cv2.CAP_PROP_FOURCC, mjpg_fourcc)
             return capture
 
         capture = cv2.VideoCapture(camera_index)
