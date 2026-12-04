@@ -79,7 +79,9 @@ LIST system modules
 
 選 **NUC K/B (K.bin + B.bin)** 時，分別選擇 NT533 的 Q7 K 表與 B offset 表。每份 614,400 bytes。兩份檔案一起傳送並在 SoC 成對保存。使用支援即時載入的韌體時，DPC 和 NUC 表存檔後會載入正在運行的 Liveview，並保留各自的校正開關狀態。**Loaded into Liveview** 表示裝置已回報載入成功。舊版韌體和載入失敗時，Toolkit 會顯示相應的重新載入方式。
 
-在 Windows 開啟 **Maintenance → Firmware Update**。首次使用預設載入 Toolkit 目錄下的 `dfu_nt98533/dfu_image`。用 **Browse** 選定資料夾後，Toolkit 會保存路徑，重開程式後仍會載入該位置並驗證套件。Toolkit 讀取上一層的 `dfu.cfg` 和 `dfu-util-static.exe`，顯示版本及選取的分割區。按 **Update Firmware** 後，533 經 Virtual COM 接收重啟指令，切換成 USB DFU。Toolkit 確認 COM 消失及 DFU 出現後，用同一條 USB 線逐項寫入。完成後，533 重啟並可重新連線 Virtual COM。
+在 Windows 開啟 **Maintenance → Firmware Update**。首次使用預設載入 Toolkit 目錄下的 `dfu_nt98533/dfu_image`。用 **Browse** 選定資料夾後，Toolkit 會保存路徑，重開程式後仍會載入該位置並驗證套件。Toolkit 讀取上一層的 `dfu.cfg` 和 `dfu-util-static.exe`，顯示版本及選取的分割區。**Update Mode** 預設為 **App Only (rootfs)**，只寫入包含主程式的 `rootfs.squash.bin.raw`；選 **Full Update (dfu.cfg)** 則更新套件 `dfu.cfg` 中啟用的全部分割區。切換模式會立即更新檔案清單，不會修改 `dfu.cfg`。按 **Update Firmware** 後，533 經 Virtual COM 接收重啟指令，切換成 USB DFU。Toolkit 確認 COM 消失及 DFU 出現後，用同一條 USB 線逐項寫入。完成後，533 重啟並可重新連線 Virtual COM。
+
+更新進度依 DFU 回報的已傳輸位元組數即時顯示，單檔 App 更新也會在傳輸期間持續更新；多檔更新按各檔案大小累計，版本標記與重啟指令完成後才顯示 100%。
 
 此功能需要板上的 SPI NOR U-Boot 支援 `dfu_update_flag` 與 `update_done`，且 Linux 已安裝 SDK 的 `fw_setenv` 與 `fw_env.config`。現有 `dfu.cfg` 的 `uenv=0` 支援自動重啟。更新 uenv 請使用現有 DFU 工具的操作流程。
 

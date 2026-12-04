@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 DFU_USB_ID = "07b4:0109"
 DFU_ENTER_COMMAND = "FIRMWARE ENTER_DFU"
+DFU_DOWNLOAD_PROGRESS = re.compile(rb"Download\s+\[[^\]\r\n]*\]\s*\d+%\s+(\d+)\s+bytes")
 DFU_PARTITIONS = (
     ("bootloader", 0, "loader", "LD98533A.bin"),
     ("dts", 1, "fdt", "nvt-evb.bin"),
@@ -34,7 +35,8 @@ class DfuBundle:
     images: tuple[FirmwareImage, ...]
 
 
-def read_bundle(folder):
+def read_bundle(folder, *, app_only=False):
+    """Read the package selection, or select only rootfs for an App update."""
     folder = Path(folder).expanduser().resolve()
     if (folder / "dfu_image").is_dir():
         folder = folder / "dfu_image"
@@ -60,15 +62,16 @@ def read_bundle(folder):
     for key in keys - {"FW"}:
         if settings.get(key, "0") not in ("0", "1"):
             raise ValueError(f"Use 0 or 1 for {key} in dfu.cfg.")
-    if settings.get("uenv") == "1":
+    if not app_only and settings.get("uenv") == "1":
         raise ValueError("The bundle selects uenv. Use the existing DFU procedure for uenv updates.")
 
     images = []
     for key, alt, alt_name, filename in DFU_PARTITIONS:
-        if settings.get(key) == "1":
+        selected = key == "rootfs" if app_only else settings.get(key) == "1"
+        if selected:
             path = folder / filename
             if not path.is_file() or path.stat().st_size == 0:
-                raise ValueError(f"{key} is enabled in dfu.cfg but {filename} is missing or empty.")
+                raise ValueError(f"{key} is selected but {filename} is missing or empty.")
             images.append(FirmwareImage(key, alt, alt_name, path, path.stat().st_size))
     if not images:
         raise ValueError("No firmware partitions are enabled in dfu.cfg.")
@@ -93,14 +96,33 @@ def parse_dfu_devices(output):
     return devices
 
 
-def _run_dfu(bundle, args, *, cwd=None, timeout=None):
+def _run_dfu(bundle, args, *, cwd=None, timeout=None, download_progress=None):
     argv = [str(bundle.utility), "-d", DFU_USB_ID, *args]
-    result = subprocess.run(
-        argv, cwd=str(cwd or bundle.utility.parent), stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    return result.returncode, result.stdout.decode("utf-8", errors="replace")
+    options = dict(cwd=str(cwd or bundle.utility.parent), stdout=subprocess.PIPE,
+                   stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if download_progress is None:
+        result = subprocess.run(argv, timeout=timeout, **options)
+        return result.returncode, result.stdout.decode("utf-8", errors="replace")
+
+    # dfu-util prints carriage-return progress without newlines and flushes stdout.
+    # read1 returns available bytes so the UI can advance while the process runs.
+    output = bytearray()
+    pending = b""
+    last_written = -1
+    with subprocess.Popen(argv, **options) as process:
+        while chunk := process.stdout.read1(4096):
+            output.extend(chunk)
+            pending += chunk
+            consumed = 0
+            for match in DFU_DOWNLOAD_PROGRESS.finditer(pending):
+                written = int(match[1])
+                if written > last_written:
+                    download_progress(written)
+                    last_written = written
+                consumed = match.end()
+            pending = pending[consumed:][-512:]
+        code = process.wait()
+    return code, output.decode("utf-8", errors="replace")
 
 
 def scan_dfu(bundle):
@@ -126,17 +148,29 @@ def flash_bundle(bundle, devices, progress):
         raise ValueError("The DFU device does not support automatic update completion.")
 
     prefix = ["-p", path]
-    total = len(bundle.images) + 1
+    # Weight progress by image bytes and stay below 100% until update_done succeeds.
+    total = sum(image.size for image in bundle.images)
+    completed = 0
     with TemporaryDirectory(prefix="thermal_dfu_") as work:
         marker = Path(work) / "update_done.bin"
         marker.write_bytes(f"UPDATE_DONE:{bundle.version}".encode("ascii"))
-        for index, image in enumerate(bundle.images):
-            progress(index, total, f"Writing {image.key}: {image.path.name}")
+        for image in bundle.images:
+            message = f"Writing {image.key}: {image.path.name}"
+            progress(completed, total, message)
+
+            def download_progress(written):
+                written = min(written, image.size)
+                progress(min(completed + written, total - 1), total,
+                         f"{message} ({written * 100 // image.size}%)")
+
             # The shipped Windows utility receives ASCII image arguments even in a Unicode folder.
             relative_image = image.path.relative_to(bundle.utility.parent)
-            code, output = _run_dfu(bundle, [*prefix, "-a", str(image.alt), "-D", str(relative_image)])
+            code, output = _run_dfu(bundle, [*prefix, "-a", str(image.alt), "-D", str(relative_image)],
+                                    download_progress=download_progress)
             if code:
                 raise RuntimeError(f"DFU failed at {image.key} ({code}). {output.strip()[-1000:]}")
+            completed += image.size
+            progress(min(completed, total - 1), total, f"{message} (100%)")
         progress(total - 1, total, "Saving the firmware version and restarting the device.")
         code, output = _run_dfu(bundle, [*prefix, "-a", "update_done", "-D", marker.name, "-R"],
                                 cwd=marker.parent)

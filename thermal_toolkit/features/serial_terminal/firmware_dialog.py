@@ -5,7 +5,7 @@ import time
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
-    QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
+    QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
     QProgressBar, QPushButton, QVBoxLayout,
 )
 
@@ -54,7 +54,14 @@ class FirmwareUpdateDialog(QDialog):
         folder_row.addWidget(self.folder_path, 1)
         folder_row.addWidget(self.browse_button)
         form.addRow("DFU Images", folder_row)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("App Only (rootfs)", True)
+        self.mode_combo.addItem("Full Update (dfu.cfg)", False)
+        form.addRow("Update Mode", self.mode_combo)
         layout.addLayout(form)
+        self.mode_description = QLabel()
+        self.mode_description.setWordWrap(True)
+        layout.addWidget(self.mode_description)
         self.plan = QPlainTextEdit()
         self.plan.setReadOnly(True)
         self.plan.setFixedHeight(174)
@@ -84,6 +91,7 @@ class FirmwareUpdateDialog(QDialog):
         self._scan_finished.connect(self.scan_finished)
         self._flash_progress.connect(self.flash_progress)
         self._flash_finished.connect(self.finish_flash)
+        self.mode_combo.currentIndexChanged.connect(lambda _index: self.select_folder(self.selected_folder))
         self.refresh()
 
     @property
@@ -98,6 +106,7 @@ class FirmwareUpdateDialog(QDialog):
     def refresh(self):
         self.start_button.setEnabled(self.available and self.bundle is not None and not self.active)
         self.browse_button.setEnabled(not self.active)
+        self.mode_combo.setEnabled(not self.active)
         self.close_button.setEnabled(not self.active)
 
     def browse(self):
@@ -118,12 +127,17 @@ class FirmwareUpdateDialog(QDialog):
     def select_folder(self, folder):
         if self.active:
             return
+        self.mode_description.setText(
+            "Update the App by writing rootfs.squash.bin.raw only."
+            if self.mode_combo.currentData() else
+            "Update all partitions enabled in the package's dfu.cfg."
+        )
         self.result_banner.clear()
         self.plan.clear()
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
         try:
-            self.bundle = read_bundle(folder)
+            self.bundle = read_bundle(folder, app_only=self.mode_combo.currentData())
         except (OSError, ValueError) as exc:
             self.bundle = None
             self.status.setText(str(exc))
@@ -151,7 +165,7 @@ class FirmwareUpdateDialog(QDialog):
             return
         self.run = object()
         self.phase = "preflight"
-        self.progress.setRange(0, len(self.bundle.images) + 1)
+        self.progress.setRange(0, sum(image.size for image in self.bundle.images))
         self.progress.setValue(0)
         self.status.setText("Checking for existing USB DFU devices...")
         self.state_changed.emit()
