@@ -268,11 +268,14 @@ class FirmwareHandoffTests(unittest.TestCase):
         self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
 
     def handshake(self, supported):
+        command_api = getattr(self, "command_api", 1)
         self.response(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5,
                               device="NT533", firmware_dfu=supported,
-                              command_api=getattr(self, "command_api", 1)))
+                              command_api=command_api))
         self.response(2, dict(ok=True, settings=[]))
         self.response(3, dict(ok=True, recording=False, capture_busy=False))
+        if command_api == 2:
+            self.response(4, dict(ok=True, commands=[]))
 
     def pump_until(self, predicate):
         timeout = time.monotonic() + 4
@@ -402,12 +405,14 @@ class FirmwareHandoffTests(unittest.TestCase):
                    ) as flash:
             self.dialog.start_button.click()
             self.assertFalse(self.dialog.mode_combo.isEnabled())
-            command = "EXEC firmware ENTER DFU" if self.page._command_api == 2 else DFU_ENTER_COMMAND
-            self.pump_until(lambda: self.page.port.writes[-1] == f"@4 {command}\r\n".encode())
+            api2 = self.page._command_api == 2
+            command = "EXEC firmware ENTER DFU" if api2 else DFU_ENTER_COMMAND
+            request = 5 if api2 else 4
+            self.pump_until(lambda: self.page.port.writes[-1] == f"@{request} {command}\r\n".encode())
             flash.assert_not_called()
             self.assertEqual(scan.call_count, 1)
             self.assertTrue(self.dialog.result_banner.isHidden())
-            self.response(4, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
+            self.response(request, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
             self.pump_until(lambda: scan.call_count >= 2)
             flash.assert_not_called()
             self.assertTrue(self.dialog.result_banner.isHidden())

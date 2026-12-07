@@ -1,15 +1,20 @@
 """Controls populated from the connected device's settings schema."""
 import math
-from PyQt5.QtCore import pyqtSignal
+import re
+from PyQt5.QtCore import QRegularExpression, pyqtSignal
+from PyQt5.QtGui import QRegularExpressionValidator
 from PyQt5.QtWidgets import QMessageBox, QProgressBar
 from thermal_toolkit.core.constants import UVC_FPS_OPTIONS
 from thermal_toolkit.core.qt import (
-    QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget, Qt,
 )
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
-from .commands import CFG_KEYS, GROUP_LABELS, TEMPERATURE_COMMANDS, SENSOR_TEMPERATURE_COMMAND, LENS_TEMPERATURE_COMMAND, setting_command
+from .commands import (
+    CFG_KEYS, GROUP_LABELS, GSK_READ_COMMAND, GSK_WRITE_COMMAND,
+    LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, setting_command,
+)
 
 
 FFC_RAW_COMMAND = "FFC RUN RAW"
@@ -21,6 +26,9 @@ SETTING_LABELS = {
     "agc_weighted_gain_limit": "Gain Limit High",
     "agc_weighted_gain_limit_low": "Gain Limit Low",
     "agc_weighted_gain_limit_high_span_dn": "Gain Limit High Span (DN)",
+    "agc_weighted_band_weight": "CDF Band Weight",
+    "agc_weighted_band_low_percentile": "CDF Band Low Percentile",
+    "agc_weighted_band_high_percentile": "CDF Band High Percentile",
     "fps": "FPS",
     "gamma": "Gamma",
     "shutter": "Position",
@@ -35,6 +43,7 @@ SETTING_LABELS = {
 }
 
 REMOVED_SETTINGS = frozenset({
+    "sensor_fps",
     "runtime_bpr_enable",
     "runtime_bpr_threshold",
     "raw_temporal_denoise_enable",
@@ -182,21 +191,66 @@ class DevicePanel(QWidget):
         layout.setColumnStretch(0, 1)
         layout.setColumnStretch(1, 1)
 
-        temperature = CollapsibleGroupBox("Temperature")
-        form = QFormLayout(temperature)
+        self.sensors_section = CollapsibleGroupBox("Sensor && Lens")
+        grid = QGridLayout(self.sensors_section)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(1, 1)
         self.sensor_temperature = QLabel("Not read")
         self.lens_temperature = QLabel("Not read")
-        for title, label, command in (("Sensor (°C)", self.sensor_temperature, SENSOR_TEMPERATURE_COMMAND),
-                                      ("Lens (°C)", self.lens_temperature, LENS_TEMPERATURE_COMMAND)):
-            row = QHBoxLayout()
-            row.addWidget(label, 1)
-            row.addWidget(self._action_button("Read", command, "primaryButton"))
-            form.addRow(title, row)
+        for row, (title, label, command) in enumerate((
+            ("Sensor Temp (°C)", self.sensor_temperature, SENSOR_TEMPERATURE_COMMAND),
+            ("Lens Temp (°C)", self.lens_temperature, LENS_TEMPERATURE_COMMAND),
+        )):
+            grid.addWidget(QLabel(title), row, 0)
+            grid.addWidget(label, row, 1)
+            grid.addWidget(self._action_button("Read", command), row, 2)
+
+        self.gsk_supported = False
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background-color: #424850;")
+        self.gsk_input = QLineEdit()
+        self.gsk_input.setAccessibleName("GSK hexadecimal value")
+        self.gsk_input.setToolTip("Enter a hexadecimal value from 0000 to 03FF.")
+        self.gsk_input.setPlaceholderText("----")
+        self.gsk_input.setFixedWidth(88)
+        self.gsk_input.setValidator(QRegularExpressionValidator(
+            QRegularExpression("[0-9A-Fa-f]{1,4}"), self.gsk_input
+        ))
+        prefix = QLabel("0x", self.gsk_input)
+        prefix.setAttribute(Qt.WA_TransparentForMouseEvents)
+        prefix.setStyleSheet("color: #929aa3; background: transparent;")
+        prefix_layout = QHBoxLayout(self.gsk_input)
+        prefix_layout.setContentsMargins(8, 0, 0, 0)
+        prefix_layout.addWidget(prefix)
+        prefix_layout.addStretch()
+        self.gsk_input.setTextMargins(20, 0, 0, 0)
+
+        gsk_label = QLabel("GSK")
+        gsk_label.setBuddy(self.gsk_input)
+        self.gsk_read = QPushButton("Read")
+        self.gsk_write = QPushButton("Write")
+        self.gsk_write.setObjectName("primaryButton")
+        self.gsk_write.setToolTip("Apply GSK immediately until the sensor is reinitialized.")
+        self.gsk_status = QLabel()
+        self.gsk_status.setWordWrap(True)
+        self.gsk_status.setStyleSheet("color: #f0b5b5;")
+        grid.addWidget(divider, 2, 0, 1, 4)
+        grid.addWidget(gsk_label, 3, 0)
+        grid.addWidget(self.gsk_input, 3, 1, Qt.AlignLeft)
+        grid.addWidget(self.gsk_read, 3, 2)
+        grid.addWidget(self.gsk_write, 3, 3)
+        grid.addWidget(self.gsk_status, 4, 1, 1, 3)
+        self._gsk_row = (divider, gsk_label, self.gsk_input, self.gsk_read, self.gsk_write)
+        self.gsk_read.clicked.connect(lambda: self.command.emit(GSK_READ_COMMAND))
+        self.gsk_write.clicked.connect(self._write_gsk)
+        self.gsk_input.textChanged.connect(self._gsk_input_changed)
 
         sections = QVBoxLayout(self)
         sections.setContentsMargins(0, 0, 4, 0)
         sections.setSpacing(10)
-        for section in (connection, self.settings_section, temperature, capture, calibration, maintenance, file_transfer):
+        for section in (connection, self.settings_section, self.sensors_section, capture, calibration, maintenance, file_transfer):
             sections.addWidget(section)
         sections.addStretch()
 
@@ -233,6 +287,9 @@ class DevicePanel(QWidget):
         self.ready = ready
         if not ready:
             self.temperature_notice("Not read")
+            self.set_gsk_supported(False)
+            self.gsk_input.clear()
+            self.gsk_notice("")
             self.control_pending = False
             for key in RUNTIME_GROUPS:
                 self.schema.pop(key, None)
@@ -259,6 +316,7 @@ class DevicePanel(QWidget):
         self._update_apply_enabled()
         for command, button in self.action_buttons.items():
             button.setEnabled(self.ready and not blocked and command not in self.unsupported_actions)
+        self._update_gsk_controls()
 
     def load_schema(self, descriptors):
         schema = {}
@@ -305,6 +363,47 @@ class DevicePanel(QWidget):
         temperature = value.get("value")
         valid = type(temperature) in (int, float) and math.isfinite(temperature)
         self.temperature_notice(f"{temperature:.4f}" if valid else "Read failed", module)
+
+    def set_gsk_supported(self, supported):
+        self.gsk_supported = supported
+        for widget in self._gsk_row:
+            self.sensors_section.set_body_widget_visible(widget, supported)
+        self.gsk_notice(self.gsk_status.text())
+        self._update_gsk_controls()
+
+    def gsk_notice(self, text):
+        self.gsk_status.setText(text)
+        self.sensors_section.set_body_widget_visible(self.gsk_status, self.gsk_supported and bool(text))
+
+    def update_gsk(self, value):
+        if not isinstance(value, str) or not re.fullmatch(r"0[xX][0-3][0-9A-Fa-f]{3}", value):
+            self.gsk_notice("Invalid GSK readback.")
+            return
+        self.gsk_input.setText(value[2:].upper())
+        self.gsk_notice("")
+
+    def _gsk_value(self):
+        if self.gsk_input.hasAcceptableInput():
+            value = int(self.gsk_input.text(), 16)
+            if value <= 0x03FF:
+                return value
+        return None
+
+    def _update_gsk_controls(self):
+        available = self.gsk_supported and self.ready and not self.capture_active and not self.control_pending
+        self.gsk_input.setEnabled(available)
+        self.gsk_read.setEnabled(available)
+        self.gsk_write.setEnabled(available and self._gsk_value() is not None)
+
+    def _gsk_input_changed(self):
+        invalid = self.gsk_input.text() and self._gsk_value() is None
+        self.gsk_notice("Enter a value from 0000 to 03FF." if invalid else "")
+        self._update_gsk_controls()
+
+    def _write_gsk(self):
+        value = self._gsk_value()
+        if value is not None:
+            self.command.emit(f"{GSK_WRITE_COMMAND} 0x{value:04X}")
 
     def update_shutter(self, state):
         if state in ("open", "closed", "unknown"):
@@ -373,6 +472,7 @@ class DevicePanel(QWidget):
             self.value.setDecimals(1 if item["step"] < 1 else 0)
             self.value.setRange(float(item["min"]), float(item["max"]))
             self.value.setSingleStep(float(item["step"]))
+            self.value.setSpecialValueText("1.0 (Off)" if key == "agc_weighted_band_weight" else "")
             self.value.setValue(float(item["value"]))
         hints = {"frame": "Saved to CFG; applied at the next frame.",
                  "immediate": "Saved to CFG; applied immediately.",

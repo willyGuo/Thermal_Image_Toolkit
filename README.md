@@ -26,7 +26,15 @@ python main.py
 
 ## Serial Terminal（Virtual COM）
 
+支援 CDF 區間加權的 NT533 韌體會在 **Device Settings → Weighted Mapping** 提供 **CDF Band Weight**、**CDF Band Low Percentile** 和 **CDF Band High Percentile**。P90／P99、倍率 1.5 對應區間加權試算；倍率 1.0 關閉區間加權。按 **Write** 寫入裝置 CFG，**Read** 或 **Read All** 可回讀。
+
 選擇 **Communication → Serial Terminal**，連接 USB CDC COM。Toolkit 自動完成 `HELLO`；韌體回報 `command_api:2` 時，使用 `LIST system settings`、`GET system status` 及新版 Application 指令。舊韌體沿用相容格式。一般 COM／舊 echo 韌體仍可用右側 Console；沒有協定握手時，裝置設定與 RAW 擷取保持停用。
+
+在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
+
+**Device Settings → Liveview → FPS** 選擇預覽的 30 或 60 FPS。新版 NT533 韌體會固定按 60 FPS 設定擷取，再依所選 FPS 取樣及設定 USB 輸出。寫入後用 **Maintenance → Restart Liveview** 套用。
+
+**Sensor & Lens** 可讀取 Sensor Temp 與 Lens Temp。支援 ATTO640 GSK 的韌體會顯示 **GSK** 列，按 **Read** 取得目前值，或在固定的 `0x` 後輸入 `016D` 再按 **Write**。範圍為 `0x0000` 至 `0x03FF`，寫入成功後欄位顯示裝置回讀值，設定僅即時生效。Console 也可使用 `GET sensor gsk` 與 `SET sensor gsk 0x016D`。
 
 - **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
 - **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 為獨立群組，提供即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。

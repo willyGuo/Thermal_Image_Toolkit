@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 CFG_PATHS = {
     "liveview": {
-        "fps": "fps", "sensor_fps": "sensor_fps",
+        "fps": "fps",
         "output_mode": "output_mode", "mirror": "liveview_mirror",
         "pseudo_color_mode": "pseudo_color_mode", "startup_skip_frames": "startup_skip_frames",
         "runtime_skip_frames": "runtime_skip_frames",
@@ -19,6 +19,9 @@ CFG_PATHS = {
         "gain_limit_high_span_dn": "agc_weighted_gain_limit_high_span_dn",
         "fast_optimize_enable": "agc_weighted_fast_optimize_enable",
         "fast_optimize_strength_percent": "agc_weighted_fast_optimize_strength_percent",
+        "band_weight": "agc_weighted_band_weight",
+        "band_low_percentile": "agc_weighted_band_low_percentile",
+        "band_high_percentile": "agc_weighted_band_high_percentile",
     },
     "percentile_linear": {
         "enable": "agc_histogram_p1_p99_enable",
@@ -59,6 +62,9 @@ GROUP_LABELS = {
 SENSOR_TEMPERATURE_COMMAND = "GET sensor temperature"
 LENS_TEMPERATURE_COMMAND = "GET lens temperature"
 TEMPERATURE_COMMANDS = (SENSOR_TEMPERATURE_COMMAND, LENS_TEMPERATURE_COMMAND)
+SENSOR_COMMAND_LIST = "LIST sensor commands"
+GSK_READ_COMMAND = "GET sensor gsk"
+GSK_WRITE_COMMAND = "SET sensor gsk"
 
 # External operation, internal workflow spelling, semantic kind, argument count.
 EXEC_OPERATIONS = (
@@ -96,7 +102,7 @@ class Command:
 
     @property
     def blocks_controls(self):
-        return self.kind in {"cfg_set", "gamma_set", "shutter_set", "sensor_temperature",
+        return self.kind in {"cfg_set", "gamma_set", "shutter_set", "gsk_get", "gsk_set", "sensor_temperature",
                              "lens_temperature", "ffc", "ffc_raw", "restart", "dfu", "file"} or self.kind.startswith("nuc_")
 
 
@@ -144,6 +150,8 @@ def decode_command(text):
                 return Command(clean, "STATUS", "status", module, parameter)
             if action == "GET" and module in ("sensor", "lens") and parameter == "temperature":
                 return Command(clean, None, f"{module}_temperature", module, parameter)
+            if (module, parameter) == ("sensor", "gsk"):
+                return Command(clean, None, f"gsk_{action.lower()}", module, parameter)
         # Preserve legacy validation/error replies for unknown CFG keys.
         if len(words) == (2 if action == "GET" else 3):
             return Command(clean, clean, "cfg_get" if action == "GET" else "cfg_set", key=words[1])

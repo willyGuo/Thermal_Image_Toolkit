@@ -9,9 +9,9 @@ from thermal_toolkit.features.serial_terminal.commands import (
 
 
 class CommandVocabularyTests(unittest.TestCase):
-    def test_all_41_cfg_parameters_round_trip_with_both_wire_versions(self):
-        self.assertEqual(len(CFG_KEYS), 41)
-        self.assertEqual(sum(len(parameters) for parameters in CFG_PATHS.values()), 41)
+    def test_cfg_parameters_round_trip_with_both_wire_versions(self):
+        self.assertEqual(len(CFG_KEYS), 43)
+        self.assertEqual(sum(len(parameters) for parameters in CFG_PATHS.values()), 43)
         for key, (module, parameter) in CFG_KEYS.items():
             for action in ("GET", "SET"):
                 suffix = " 1" if action == "SET" else ""
@@ -56,6 +56,16 @@ class CommandVocabularyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 wire_command(command, 1)
         self.assertEqual(decode_command("GET tdc temperatures").kind, "other")
+
+    def test_gsk_commands_use_runtime_api(self):
+        for text, kind in (("GET sensor gsk", "gsk_get"),
+                           ("SET sensor gsk 0x016D", "gsk_set")):
+            command = decode_command(text)
+            self.assertEqual(command.kind, kind)
+            self.assertEqual(wire_command(command, 2), text)
+            self.assertTrue(command.blocks_controls)
+            with self.assertRaises(ValueError):
+                wire_command(command, 1)
 
     def test_toolkit_and_firmware_cfg_registries_match_when_checkout_is_available(self):
         workspace = Path(__file__).resolve().parents[1]

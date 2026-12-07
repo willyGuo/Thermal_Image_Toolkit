@@ -24,7 +24,10 @@ from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.features.serial_terminal.file_transfer import TableTransferPanel
 from .device_panel import DevicePanel, FFC_RAW_COMMAND
-from .commands import decode_command, wire_command, TEMPERATURE_COMMANDS
+from .commands import (
+    GSK_READ_COMMAND, GSK_WRITE_COMMAND, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
+    decode_command, wire_command,
+)
 from .nuc_dialog import NucCalibrationDialog
 from .bpr_dialog import BprCalibrationDialog
 from .firmware_dialog import FirmwareUpdateDialog
@@ -36,6 +39,40 @@ from .file_download import FileDownloadClient
 
 LINE_ENDING = b"\r\n"
 PORT_REFRESH_INTERVAL_MS = 1000
+
+
+class _ConsoleInput(QLineEdit):
+    """Recall messages sent from this input during the current Toolkit session."""
+
+    def __init__(self):
+        super().__init__()
+        self._history = []
+        self._history_index = 0
+        self._draft = ""
+
+    def finish_send(self, text):
+        if text.strip():
+            self._history.append(text)
+        self._history_index = len(self._history)
+        self._draft = ""
+        self.clear()
+        self.setFocus()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if event.modifiers() or key not in (Qt.Key_Up, Qt.Key_Down) or not self._history:
+            super().keyPressEvent(event)
+            return
+
+        end = len(self._history)
+        step = -1 if key == Qt.Key_Up else 1
+        index = max(0, min(end, self._history_index + step))
+        if index != self._history_index:
+            if self._history_index == end:
+                self._draft = self.text()
+            self._history_index = index
+            self.setText(self._draft if index == end else self._history[index])
+        event.accept()
 
 
 class SerialTerminalPage(QWidget):
@@ -196,10 +233,13 @@ class SerialTerminalPage(QWidget):
         self.console.document().setMaximumBlockCount(2000)
         self.console.setStyleSheet("font-family: Consolas, monospace; font-size: 14px;")
         console_layout.addWidget(self.console, 1)
-        self.message_edit = QLineEdit()
+        self.message_edit = _ConsoleInput()
         self.message_edit.setMaxLength(4096)
         self.message_edit.setPlaceholderText("Type a message and press Enter")
-        self.message_edit.setToolTip("Enter or Send transmits UTF-8 text followed by CRLF.")
+        self.message_edit.setToolTip(
+            "Enter or Send transmits UTF-8 text followed by CRLF. "
+            "Use Up and Down to recall messages sent during this session."
+        )
         send_row = QHBoxLayout()
         send_row.addWidget(self.message_edit, 1)
         self.send_btn = QPushButton("Send")
@@ -408,7 +448,7 @@ class SerialTerminalPage(QWidget):
         text = self.message_edit.text()
         if text.split(" ", 1)[0] in {"LIST", "GET", "SET", "STATUS", "SNAPSHOT", "RECORD", "NUC", "FFC", "TDC", "SHUTTER", "GAMMA", "LIVEVIEW", "FIRMWARE", "EXEC", "HELP", "FILE"}:
             if self.send_command(text):
-                self.message_edit.clear()
+                self.message_edit.finish_send(text)
             return
         if any(ch in text for ch in "\r\n\0"):
             self.append_record("ERROR", "Enter one line of text at a time.")
@@ -423,8 +463,7 @@ class SerialTerminalPage(QWidget):
             return
         # TX records bytes accepted by Qt, not an acknowledgement from the device.
         self.append_record("TX", text)
-        self.message_edit.clear()
-        self.message_edit.setFocus()
+        self.message_edit.finish_send(text)
 
     def read_received(self):
         data = bytes(self.port.readAll())
@@ -552,6 +591,8 @@ class SerialTerminalPage(QWidget):
         self._pending[self._request_id] = (command, sent, quiet)
         if cmd.kind in ("sensor_temperature", "lens_temperature"):
             self.device.temperature_notice("Reading...", cmd.module)
+        elif cmd.kind in ("gsk_get", "gsk_set"):
+            self.device.gsk_notice("")
         if cmd.kind == "status" and cmd.module in ("system", "raw"):
             self._last_status_sent = sent
         if cmd.kind == "ffc_raw":
@@ -612,10 +653,14 @@ class SerialTerminalPage(QWidget):
             self._sync_control_pending()
             return
         if not value.get("ok"):
+            if command == SENSOR_COMMAND_LIST and quiet:
+                return
             error = value.get("error", "Device rejected request")
             self.append_record("ERROR", f"{command}: {error}")
             if cmd.kind in ("sensor_temperature", "lens_temperature"):
                 self.device.temperature_notice("Read failed", cmd.module)
+            elif cmd.kind in ("gsk_get", "gsk_set"):
+                self.device.gsk_notice("GSK read failed." if cmd.kind == "gsk_get" else "GSK write failed.")
             if cmd.kind == "ffc_raw":
                 self._ffc_raw_request = None
                 self.device.capture_status.setText(f"FFC RAW capture failed. {error}")
@@ -679,6 +724,15 @@ class SerialTerminalPage(QWidget):
             self.status_label.setText(f"Connected: {self.port_combo.currentData()} / {device}{firmware}")
             self.send_command("LIST", quiet=True)
             self.send_command("STATUS", quiet=True)
+            if self._command_api >= 2:
+                self.send_command(SENSOR_COMMAND_LIST, quiet=True)
+        elif command == SENSOR_COMMAND_LIST:
+            commands = value.get("commands")
+            self.device.set_gsk_supported(
+                isinstance(commands, list) and GSK_READ_COMMAND in commands and any(
+                    isinstance(item, str) and item.startswith(GSK_WRITE_COMMAND + " ") for item in commands
+                )
+            )
         elif cmd.kind == "list_settings" and cmd.module == "system":
             self.device.load_schema(value["settings"])
             self.device.set_ready(True)
@@ -699,6 +753,8 @@ class SerialTerminalPage(QWidget):
             self.send_command("STATUS", quiet=True)
         elif cmd.kind in ("sensor_temperature", "lens_temperature"):
             self.device.update_temperature(cmd.module, value)
+        elif cmd.kind in ("gsk_get", "gsk_set"):
+            self.device.update_gsk(value.get("value"))
         elif cmd.kind == "gamma_get":
             self.device.update_gamma(value.get("gamma") if "gamma" in value else str(value.get("value")) == "1")
         elif cmd.kind == "shutter_get":
@@ -946,11 +1002,13 @@ class SerialTerminalPage(QWidget):
 
     def _check_timeouts(self):
         now = time.monotonic()
-        for request, (command, sent, _quiet) in list(self._pending.items()):
+        for request, (command, sent, quiet) in list(self._pending.items()):
             cmd = decode_command(command)
             limit = cmd.timeout
             if now - sent > limit:
                 self._pending.pop(request, None)
+                if command == SENSOR_COMMAND_LIST and quiet:
+                    continue
                 transfer = self.active_file_transfer()
                 if cmd.kind == "file" and transfer:
                     if transfer.retry_interrupted(command):
@@ -987,6 +1045,8 @@ class SerialTerminalPage(QWidget):
                     self.send_command("STATUS", quiet=True)
                 elif cmd.kind in ("sensor_temperature", "lens_temperature"):
                     self.device.temperature_notice("Read timed out", cmd.module)
+                elif cmd.kind in ("gsk_get", "gsk_set"):
+                    self.device.gsk_notice("GSK read timed out." if cmd.kind == "gsk_get" else "GSK write timed out. Read to verify.")
         self._sync_control_pending()
         capture_pending = self.device.capture_active or self.bpr_dialog.capture_request is not None
         if self._protocol_ready and capture_pending and now - self._last_capture_rx > 20:

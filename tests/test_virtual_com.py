@@ -217,7 +217,7 @@ class QtProtocolTests(unittest.TestCase):
 
     def handshake(self, *, nuc_calibration=False, bpr_capture=False, firmware=None, initial_status=None,
                   record_crc_retry=False, ffc_raw_capture=False, snapshot_crc_retry=False, tdc_temperature=False,
-                  bpr_crc_retry=False, nuc_crc_retry=False):
+                  bpr_crc_retry=False, nuc_crc_retry=False, sensor_commands=()):
         hello = {"ok": True, "protocol": 1, "raw_ack": True, "link_session": 5, "device": "NT533"}
         if tdc_temperature:
             hello.update(command_api=2, sensor_temperature=True, lens_temperature=True)
@@ -247,6 +247,9 @@ class QtProtocolTests(unittest.TestCase):
         self.response(2, {"ok": True, "settings": schema})
         self.response(3, {"ok": True, "liveview": True, "recording": False, "capture_busy": False,
                           **(initial_status or {})})
+        if hello.get("command_api") == 2:
+            self.assertEqual(self.page.port.writes[-1], b"@4 LIST sensor commands\r\n")
+            self.response(4, {"ok": True, "commands": list(sensor_commands)})
         self.assertTrue(self.page.device.snapshot.isEnabled())
 
     def pump_until(self, predicate, timeout=3):
@@ -452,7 +455,7 @@ class QtProtocolTests(unittest.TestCase):
                "min": 1, "max": 60, "step": 1, "apply": "restart"}
         sensor_fps = {**fps, "key": "sensor_fps", "value": "60", "min": 0}
         device.refresh.click()
-        self.response(4, {"ok": True, "settings": [fps, sensor_fps]})
+        self.response(5, {"ok": True, "settings": [fps, sensor_fps]})
         device.group.setCurrentText("Liveview")
         self.assertEqual(device.key.currentData(), "fps")
         self.assertEqual([device.choice.itemData(i) for i in range(device.choice.count())], ["30", "60"])
@@ -461,18 +464,16 @@ class QtProtocolTests(unittest.TestCase):
 
         device.choice.setCurrentIndex(device.choice.findData("60"))
         device.apply.click()
-        self.assertEqual(p.port.writes[-1], b"@5 SET liveview fps 60\r\n")
-        self.response(5, {"ok": True, "key": "fps", "value": "60", "apply": "restart"})
-        self.response(6, {"ok": True, "settings": [{**fps, "value": "60"}, sensor_fps]})
+        self.assertEqual(p.port.writes[-1], b"@6 SET liveview fps 60\r\n")
+        self.response(6, {"ok": True, "key": "fps", "value": "60", "apply": "restart"})
+        self.response(7, {"ok": True, "settings": [{**fps, "value": "60"}, sensor_fps]})
         self.assertEqual(device.choice.currentData(), "60")
 
-        device.key.setCurrentIndex(device.key.findData("sensor_fps"))
-        self.assertTrue(device.choice.isHidden())
-        self.assertEqual(device.value.value(), 60)
+        self.assertEqual(device.key.findData("sensor_fps"), -1)
         device.key.setCurrentIndex(device.key.findData("fps"))
         device.choice.setCurrentIndex(device.choice.findData("30"))
         device.apply.click()
-        self.assertEqual(p.port.writes[-1], b"@7 SET liveview fps 30\r\n")
+        self.assertEqual(p.port.writes[-1], b"@8 SET liveview fps 30\r\n")
 
     def test_liveview_fps_preserves_legacy_value_and_respects_firmware_limit(self):
         self.handshake()
@@ -932,18 +933,18 @@ class QtProtocolTests(unittest.TestCase):
         sensor = p.device.action_buttons["GET sensor temperature"]
         lens = p.device.action_buttons["GET lens temperature"]
         sensor.click()
-        self.assertEqual(p.port.writes[-1], b"@4 GET sensor temperature\r\n")
+        self.assertEqual(p.port.writes[-1], b"@5 GET sensor temperature\r\n")
         self.assertEqual(p.device.sensor_temperature.text(), "Reading...")
         self.assertEqual(p.device.lens_temperature.text(), "Not read")
         self.assertFalse(sensor.isEnabled())
-        self.response(4, dict(ok=True, module="sensor", parameter="temperature", value=31.125, unit="C"))
+        self.response(5, dict(ok=True, module="sensor", parameter="temperature", value=31.125, unit="C"))
         self.assertEqual(p.device.sensor_temperature.text(), "31.1250")
         lens.click()
-        self.assertEqual(p.port.writes[-1], b"@5 GET lens temperature\r\n")
-        self.response(5, dict(ok=True, module="lens", parameter="temperature", value=-5.0625, unit="C"))
+        self.assertEqual(p.port.writes[-1], b"@6 GET lens temperature\r\n")
+        self.response(6, dict(ok=True, module="lens", parameter="temperature", value=-5.0625, unit="C"))
         self.assertEqual(p.device.lens_temperature.text(), "-5.0625")
         sensor.click()
-        self.response(6, dict(ok=False, error="SENSOR_TEMPERATURE_READ_FAILED"))
+        self.response(7, dict(ok=False, error="SENSOR_TEMPERATURE_READ_FAILED"))
         self.assertEqual(p.device.sensor_temperature.text(), "Read failed")
         self.assertEqual(p.device.lens_temperature.text(), "-5.0625")
         p.disconnect_port()
@@ -956,14 +957,14 @@ class QtProtocolTests(unittest.TestCase):
         p = self.page
         button = p.device.action_buttons["GET sensor temperature"]
         button.click()
-        self.response(4, dict(ok=True, value=True))
+        self.response(5, dict(ok=True, value=True))
         self.assertEqual(p.device.sensor_temperature.text(), "Read failed")
         button.click()
-        self.response(5, dict(ok=True, value=float("nan")))
+        self.response(6, dict(ok=True, value=float("nan")))
         self.assertEqual(p.device.sensor_temperature.text(), "Read failed")
         button.click()
-        command, sent, quiet = p._pending[6]
-        p._pending[6] = (command, sent - 11, quiet)
+        command, sent, quiet = p._pending[7]
+        p._pending[7] = (command, sent - 11, quiet)
         p._check_timeouts()
         self.assertEqual(p.device.sensor_temperature.text(), "Read timed out")
         self.assertEqual(p.device.lens_temperature.text(), "Not read")
@@ -973,21 +974,66 @@ class QtProtocolTests(unittest.TestCase):
         self.handshake()
         for command in ("GET sensor temperature", "GET lens temperature"):
             self.assertFalse(self.page.device.action_buttons[command].isEnabled())
+        self.assertTrue(self.page.device.gsk_input.isHidden())
+
+    def test_gsk_row_reads_writes_and_preserves_input_on_failure(self):
+        self.command_api = 2
+        self.handshake(sensor_commands=("GET sensor gsk", "SET sensor gsk <0x0000-0x03FF>"))
+        p = self.page
+        device = p.device
+        self.assertIn("Sensor & Lens", device.sensors_section.title().replace("&&", "&"))
+        self.assertFalse(device.gsk_input.isHidden())
+        self.assertFalse(device.gsk_write.isEnabled())
+
+        device.gsk_read.click()
+        self.assertEqual(p.port.writes[-1], b"@5 GET sensor gsk\r\n")
+        self.assertFalse(device.gsk_input.isEnabled())
+        self.response(5, dict(ok=True, value="0x016d"))
+        self.assertEqual(device.gsk_input.text(), "016D")
+
+        device.gsk_input.setText("0400")
+        self.assertFalse(device.gsk_write.isEnabled())
+        self.assertIn("03FF", device.gsk_status.text())
+        device.gsk_input.setText("2ab")
+        device.gsk_write.click()
+        self.assertEqual(p.port.writes[-1], b"@6 SET sensor gsk 0x02AB\r\n")
+        self.response(6, dict(ok=False, error="SENSOR_GSK_WRITE_FAILED"))
+        self.assertEqual(device.gsk_input.text(), "2ab")
+        self.assertIn("write failed", device.gsk_status.text())
+
+        device.gsk_write.click()
+        self.response(7, dict(ok=True, value="0x02AB"))
+        self.assertEqual(device.gsk_input.text(), "02AB")
+        self.assertTrue(device.gsk_status.isHidden())
+
+        device.gsk_read.click()
+        command, sent, quiet = p._pending[8]
+        p._pending[8] = (command, sent - 11, quiet)
+        p._check_timeouts()
+        self.assertIn("timed out", device.gsk_status.text())
+        self.assertTrue(device.gsk_read.isEnabled())
+
+        device.sensors_section.set_expanded(False)
+        p.disconnect_port()
+        device.sensors_section.set_expanded(True)
+        self.assertTrue(device.gsk_input.isHidden())
+        self.assertEqual(device.gsk_input.text(), "")
 
     def test_command_api2_console_settings_runtime_reads_and_filtered_lists(self):
         self.command_api = 2
         self.handshake(initial_status={"gamma": False, "shutter": "open"})
         p = self.page
+        self.assertTrue(p.device.gsk_input.isHidden())
         self.assertEqual(p.port.writes[:3], [b"@1 HELLO\r\n", b"@2 LIST system settings\r\n", b"@3 GET system status\r\n"])
         p.message_edit.setText("GET weighted_mapping clip_limit")
         p.send_message()
-        self.assertEqual(p.port.writes[-1], b"@4 GET weighted_mapping clip_limit\r\n")
-        self.response(4, dict(ok=True, key="agc_weighted_clip_limit", value="2.3"))
+        self.assertEqual(p.port.writes[-1], b"@5 GET weighted_mapping clip_limit\r\n")
+        self.response(5, dict(ok=True, key="agc_weighted_clip_limit", value="2.3"))
         p.message_edit.setText("SET agc_weighted_clip_limit 3.0")
         p.send_message()
-        self.assertEqual(p.port.writes[-1], b"@5 SET weighted_mapping clip_limit 3.0\r\n")
-        self.response(5, dict(ok=True, key="agc_weighted_clip_limit", value="3.0", apply="frame"))
-        self.assertEqual(p.port.writes[-1], b"@6 LIST system settings\r\n")
+        self.assertEqual(p.port.writes[-1], b"@6 SET weighted_mapping clip_limit 3.0\r\n")
+        self.response(6, dict(ok=True, key="agc_weighted_clip_limit", value="3.0", apply="frame"))
+        self.assertEqual(p.port.writes[-1], b"@7 LIST system settings\r\n")
         descriptors = [dict(item) for item in p.device.schema.values()]
         for item in descriptors:
             if item["key"] == "gamma":
@@ -995,20 +1041,20 @@ class QtProtocolTests(unittest.TestCase):
                 item["value"] = "1"
             elif item["key"] == "shutter":
                 item["value"] = "closed"
-        self.response(6, dict(ok=True, settings=descriptors))
+        self.response(7, dict(ok=True, settings=descriptors))
         self.assertGreaterEqual(p.device.group.findText("Gamma"), 0)
         self.assertEqual(p.device.schema["gamma"]["value"], "1")
         self.assertEqual(p.device.schema["shutter"]["value"], "closed")
         p.send_command("GET gamma enable")
-        self.assertEqual(p.port.writes[-1], b"@7 GET gamma enable\r\n")
-        self.response(7, dict(ok=True, key="gamma", value="1", persistent=False))
+        self.assertEqual(p.port.writes[-1], b"@8 GET gamma enable\r\n")
+        self.response(8, dict(ok=True, key="gamma", value="1", persistent=False))
         self.assertEqual(p.device.schema["gamma"]["value"], "1")
         p.send_command("GET shutter state")
-        self.response(8, dict(ok=True, key="shutter", value="closed", persistent=False))
+        self.response(9, dict(ok=True, key="shutter", value="closed", persistent=False))
         self.assertEqual(p.device.schema["shutter"]["value"], "closed")
         keys = set(p.device.schema)
         p.send_command("LIST weighted_mapping settings")
-        self.response(9, dict(ok=True, settings=[p.device.schema["agc_weighted_clip_limit"]]))
+        self.response(10, dict(ok=True, settings=[p.device.schema["agc_weighted_clip_limit"]]))
         self.assertEqual(set(p.device.schema), keys)
 
     def assert_last_command(self, request, command):
@@ -1073,14 +1119,16 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(dialog.capture_button.text(), "Capture Low")
         self.assertIn("28.25 °C", dialog.instruction.text())
         dialog.capture_button.click()
-        self.assert_last_command(4, "RECORD START original 12 BPR")
-        self.feed_bpr_frames(4, 1, 1000)
+        request = 5 if p._command_api == 2 else 4
+        self.assert_last_command(request, "RECORD START original 12 BPR")
+        self.feed_bpr_frames(request, 1, 1000)
         self.pump_until(lambda: dialog.phase == "high")
         self.assertIn("53.5 °C", dialog.instruction.text())
         self.assertTrue(dialog.result_banner.isHidden())
         dialog.capture_button.click()
-        self.assert_last_command(5, "RECORD START original 12 BPR")
-        self.feed_bpr_frames(5, 2, 2000)
+        request += 1
+        self.assert_last_command(request, "RECORD START original 12 BPR")
+        self.feed_bpr_frames(request, 2, 2000)
         self.pump_until(lambda: p.uploader.phase == "begin", timeout=15)
         self.assertTrue(dialog.result_banner.isHidden())
 
@@ -1097,17 +1145,20 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(report["union_count"], 1)
         self.assertEqual(len(table), 16384)
         self.assertEqual(len(list((Path(self.tmp.name) / "virtual_com").rglob("*.raw"))), 24)
-        self.assertEqual(p.port.writes[-1], f"@6 FILE BEGIN dpc 16384 {zlib.crc32(table)}\r\n".encode())
+        request += 1
+        self.assertEqual(p.port.writes[-1], f"@{request} FILE BEGIN dpc 16384 {zlib.crc32(table)}\r\n".encode())
         device_path = "/mnt/userdata/thermal_op/dpc_table.bin"
-        self.response(6, dict(ok=True, upload_id=7, chunk=256, path=device_path))
+        self.response(request, dict(ok=True, upload_id=7, chunk=256, path=device_path))
         for seq in range(64):
+            request += 1
             data = table[seq * 256:(seq + 1) * 256]
-            self.assertEqual(p.port.writes[-1], f"@{7 + seq} FILE DATA 7 {seq} {data.hex()}\r\n".encode())
-            self.response(7 + seq, dict(ok=True, upload_id=7, received=(seq + 1) * 256, next_sequence=seq + 1))
-        self.assertEqual(p.port.writes[-1], b"@71 FILE END 7\r\n")
+            self.assertEqual(p.port.writes[-1], f"@{request} FILE DATA 7 {seq} {data.hex()}\r\n".encode())
+            self.response(request, dict(ok=True, upload_id=7, received=(seq + 1) * 256, next_sequence=seq + 1))
+        request += 1
+        self.assertEqual(p.port.writes[-1], f"@{request} FILE END 7\r\n".encode())
         self.assertTrue(dialog.result_banner.isHidden())
-        self.response(71, dict(ok=True, upload_id=7, completed="dpc_upload", bytes=len(table),
-                               crc32=zlib.crc32(table), path=device_path))
+        self.response(request, dict(ok=True, upload_id=7, completed="dpc_upload", bytes=len(table),
+                                    crc32=zlib.crc32(table), path=device_path))
         self.assertIn(device_path, dialog.notice.text())
         self.assertFalse(dialog.phase)
         self.assertTrue(dialog.result_banner.isVisible())
@@ -1187,10 +1238,10 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual((field.minimum(), field.value(), field.maximum()), (1, 4, 64))
         field.lineEdit().setText("2")
         dialog.start.click()
-        self.assert_last_command(4, "NUC START")
+        request = self._nuc_command("NUC START")
         self.assertEqual(field.value(), 2)
         self.assertFalse(dialog.parameters.isEnabled())
-        self.response(4, {"ok": True, "nuc_phase": 1, "nuc_active": False, "nuc_table_loaded": False})
+        self.response(request, {"ok": True, "nuc_phase": 1, "nuc_active": False, "nuc_table_loaded": False})
         self.assertTrue(dialog.low.isEnabled())
         self.assertFalse(p.device.start.isEnabled())
         dialog.low.click()
@@ -1432,7 +1483,7 @@ class QtProtocolTests(unittest.TestCase):
         self.app.processEvents()
         sections = device.layout()
         self.assertEqual([sections.itemAt(i).widget().title() for i in range(sections.count() - 1)],
-                     ["-  Connection", "-  Device Settings", "-  Temperature", "-  RAW Capture to PC",
+                         ["-  Connection", "-  Device Settings", "-  Sensor && Lens", "-  RAW Capture to PC",
                           "-  Calibration", "-  Maintenance", "-  File Transfer"])
         for control in (device.start, device.apply, device.action_buttons["NUC"], p.file_transfer):
             self.assertTrue(control.isVisible())

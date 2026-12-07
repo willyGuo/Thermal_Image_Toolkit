@@ -118,6 +118,33 @@ class SerialTerminalTests(unittest.TestCase):
         ):
             page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
 
+    def test_weighted_band_weight_write_and_readback(self):
+        p = self.page
+        self.connect()
+
+        def reply(request, data):
+            p.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
+
+        reply(1, dict(ok=True, protocol=1, command_api=2, raw_ack=True, link_session=5, device="NT533"))
+        weight = dict(key="agc_weighted_band_weight", value="1.0", min=1, max=4, step=0.1,
+                      group="Weighted", apply="frame")
+        reply(2, dict(ok=True, settings=[weight]))
+        reply(3, dict(ok=True, liveview=True))
+        reply(4, dict(ok=True, commands=[]))
+        self.assertEqual(p.device.group.currentText(), "Weighted Mapping")
+        self.assertEqual(p.device.key.currentText(), "CDF Band Weight")
+        self.assertEqual(p.device.value.specialValueText(), "1.0 (Off)")
+        p.device.value.setValue(1.5)
+        p.device.apply.click()
+        self.assertEqual(p.port.writes[-1], b"@5 SET weighted_mapping band_weight 1.5\r\n")
+        reply(5, dict(ok=True, key=weight["key"], value="1.5", apply="frame"))
+        self.assertEqual(p.port.writes[-1], b"@6 LIST system settings\r\n")
+        reply(6, dict(ok=True, settings=[dict(weight, value="1.5")]))
+        p.device.read.click()
+        self.assertEqual(p.port.writes[-1], b"@7 GET weighted_mapping band_weight\r\n")
+        reply(7, dict(ok=True, key=weight["key"], value="1.5", apply="frame"))
+        self.assertEqual(p.device.value.value(), 1.5)
+
     def test_default_connect_send_enter_and_disconnect(self):
         p = self.page
         self.assertEqual(p.port_combo.currentData(), "COM7")
@@ -139,6 +166,70 @@ class SerialTerminalTests(unittest.TestCase):
         self.assertFalse(p.port.isOpen())
         self.assertFalse(p.send_btn.isEnabled())
         self.assertTrue(p.refresh_btn.isEnabled())
+
+    def test_console_history_recalls_plain_and_framed_input_without_sending(self):
+        p = self.page
+        self.connect()
+        edit = p.message_edit
+        edit.setText("溫度")
+        p.send_btn.click()
+        edit.setText("STATUS")
+        QTest.keyClick(edit, Qt.Key_Return)
+        self.assertEqual(p.port.writes, [b"@1 HELLO\r\n", "溫度\r\n".encode(), b"@2 STATUS\r\n"])
+
+        edit.setText("draft")
+        for key, expected in (
+            (Qt.Key_Down, "draft"),
+            (Qt.Key_Up, "STATUS"),
+            (Qt.Key_Up, "溫度"),
+            (Qt.Key_Up, "溫度"),
+            (Qt.Key_Down, "STATUS"),
+            (Qt.Key_Down, "draft"),
+        ):
+            QTest.keyClick(edit, key)
+            self.assertEqual(edit.text(), expected)
+        self.assertEqual(len(p.port.writes), 3)
+
+        QTest.keyClick(edit, Qt.Key_Up)
+        edit.setText("STATUS edited")
+        QTest.keyClick(edit, Qt.Key_Return)
+        QTest.keyClick(edit, Qt.Key_Up)
+        self.assertEqual(edit.text(), "STATUS edited")
+        QTest.keyClick(edit, Qt.Key_Up)
+        self.assertEqual(edit.text(), "STATUS")
+
+    def test_console_history_keeps_only_sent_input_in_the_open_session(self):
+        self.connect()
+        p = self.page
+        edit = p.message_edit
+        edit.setText("ping")
+        p.send_message()
+        p.send_message()  # Blank lines can be sent but do not belong to history.
+        p.port.pending = p.MAX_PENDING_BYTES
+        edit.setText("unsent")
+        p.send_message()
+        self.assertEqual(edit.text(), "unsent")
+        p.clear_btn.click()
+        p.disconnect_port()
+        p.port.pending = 0
+        self.connect()
+
+        QTest.keyClick(edit, Qt.Key_Up)
+        self.assertEqual(edit.text(), "ping")
+        QTest.keyClick(edit, Qt.Key_Up)
+        self.assertEqual(edit.text(), "ping")
+        QTest.keyClick(edit, Qt.Key_Down)
+        self.assertEqual(edit.text(), "unsent")
+
+        new_session = terminal.SerialTerminalPage()
+        try:
+            new_session.connect_btn.click()
+            QTest.keyClick(new_session.message_edit, Qt.Key_Up)
+            self.assertEqual(new_session.message_edit.text(), "")
+        finally:
+            new_session.shutdown()
+            new_session.console_widget.deleteLater()
+            new_session.deleteLater()
 
     def test_fixed_crlf_unicode_queue_limit_and_empty_enter(self):
         p = self.page
