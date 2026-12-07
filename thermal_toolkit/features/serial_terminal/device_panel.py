@@ -17,7 +17,7 @@ from .commands import (
 )
 
 
-FFC_RAW_COMMAND = "FFC RUN RAW"
+FFC_RAW_COMMAND = "EXEC ffc RUN RAW"
 
 
 SETTING_LABELS = {
@@ -42,12 +42,6 @@ SETTING_LABELS = {
     "raw_temporal_denoise_motion_history_limit_dn": "History Correction Limit (DN)",
 }
 
-REMOVED_SETTINGS = frozenset({
-    "sensor_fps",
-    "runtime_bpr_enable",
-    "runtime_bpr_threshold",
-    "raw_temporal_denoise_enable",
-})
 RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter"}
 
 
@@ -55,16 +49,7 @@ def _setting_group(item):
     key = item["key"]
     if key in RUNTIME_GROUPS:
         return RUNTIME_GROUPS[key]
-    module = CFG_KEYS.get(key, ("", ""))[0]
-    if module in GROUP_LABELS:
-        return GROUP_LABELS[module]
-    if item["group"] != "Denoise" or not key.startswith("raw_temporal_denoise_"):
-        return item["group"]
-    if key.startswith("raw_temporal_denoise_spatial_"):
-        return "Spatial Denoise"
-    if key.startswith("raw_temporal_denoise_motion_"):
-        return "Motion Protection"
-    return "Legacy Temporal"
+    return GROUP_LABELS.get(CFG_KEYS[key][0], item["group"])
 
 
 def _is_switch(item):
@@ -88,7 +73,7 @@ class DevicePanel(QWidget):
         self.control_pending = False
         self.unsupported_actions = {"NUC", "BPR", "FIRMWARE", FFC_RAW_COMMAND, *TEMPERATURE_COMMANDS}
         self.action_buttons = {}
-        self.read_status = self._action_button("Read Status", "STATUS")
+        self.read_status = self._action_button("Read Status", "GET system status")
 
         self.settings_section = CollapsibleGroupBox("Device Settings")
         form = QFormLayout(self.settings_section)
@@ -124,7 +109,7 @@ class DevicePanel(QWidget):
         maintenance = CollapsibleGroupBox("Maintenance")
         layout = QVBoxLayout(maintenance)
         layout.setSpacing(8)
-        layout.addWidget(self._action_button("Restart Liveview", "LIVEVIEW RESTART", "primaryButton"))
+        layout.addWidget(self._action_button("Restart Liveview", "EXEC liveview RESTART", "primaryButton"))
         layout.addWidget(self._action_button("Firmware Update", "FIRMWARE", "warningButton"))
         capture = CollapsibleGroupBox("RAW Capture to PC")
         form = QFormLayout(capture)
@@ -185,8 +170,8 @@ class DevicePanel(QWidget):
         layout = QGridLayout(calibration)
         layout.addWidget(self._action_button("Calibrate BPR", "BPR", "captureButton"), 0, 0, 1, 2)
         layout.addWidget(self._action_button("Calibrate NUC", "NUC", "startButton"), 1, 0, 1, 2)
-        layout.addWidget(self._action_button("Run FFC", "FFC RUN", "primaryButton"), 2, 0)
-        layout.addWidget(self._action_button("FFC Shading", "FFC SHADING", "primaryButton"), 2, 1)
+        layout.addWidget(self._action_button("Run FFC", "EXEC ffc RUN", "primaryButton"), 2, 0)
+        layout.addWidget(self._action_button("FFC Shading", "EXEC ffc SHADING", "primaryButton"), 2, 1)
         layout.addWidget(self._action_button("Run FFC + Save RAW", FFC_RAW_COMMAND, "primaryButton"), 3, 0, 1, 2)
         layout.setColumnStretch(0, 1)
         layout.setColumnStretch(1, 1)
@@ -257,12 +242,12 @@ class DevicePanel(QWidget):
         self.group.currentIndexChanged.connect(self._group_changed)
         self.key.currentIndexChanged.connect(self._key_changed)
         self.choice.currentIndexChanged.connect(self._update_apply_enabled)
-        self.refresh.clicked.connect(lambda: self.command.emit("LIST"))
+        self.refresh.clicked.connect(lambda: self.command.emit("LIST system settings"))
         self.read.clicked.connect(self._read)
         self.apply.clicked.connect(self._apply)
-        self.snapshot.clicked.connect(lambda: self._capture("SNAPSHOT " + self.snapshot_stage.currentData()))
-        self.start.clicked.connect(lambda: self._capture(f"RECORD START {self.record_stage.currentData()} {self.record_count.value()}"))
-        self.stop.clicked.connect(lambda: self.command.emit("RECORD STOP"))
+        self.snapshot.clicked.connect(lambda: self._capture("EXEC raw SNAPSHOT " + self.snapshot_stage.currentData()))
+        self.start.clicked.connect(lambda: self._capture(f"EXEC raw RECORD {self.record_stage.currentData()} {self.record_count.value()}"))
+        self.stop.clicked.connect(lambda: self.command.emit("EXEC raw STOP"))
         self.set_ready(False)
 
     def _action_button(self, title, command, style_name=""):
@@ -323,16 +308,12 @@ class DevicePanel(QWidget):
         for item in descriptors:
             if not isinstance(item, dict) or not isinstance(item.get("key"), str):
                 raise ValueError("Invalid device settings schema")
-            if item["key"] in REMOVED_SETTINGS:
-                continue
-            if not item["key"].replace("_", "").isalnum():
-                raise ValueError("Invalid device setting key")
+            if item["key"] not in CFG_KEYS and item["key"] not in RUNTIME_GROUPS:
+                raise ValueError("Unknown device setting")
             for field in ("value", "min", "max", "step", "group", "apply"):
                 if field not in item:
                     raise ValueError("Incomplete device settings schema")
             schema[item["key"]] = item
-        schema.update({key: self.schema[key] for key in RUNTIME_GROUPS
-                       if key in self.schema and key not in schema})
         self._replace_schema(schema)
 
     def _replace_schema(self, schema):
@@ -352,7 +333,7 @@ class DevicePanel(QWidget):
 
     def update_gamma(self, enabled):
         if isinstance(enabled, bool):
-            self._update_runtime_setting("gamma", "1" if enabled else "0")
+            self.update_value("gamma", "1" if enabled else "0")
 
     def temperature_notice(self, message, module=None):
         for name, label in (("sensor", self.sensor_temperature), ("lens", self.lens_temperature)):
@@ -407,17 +388,7 @@ class DevicePanel(QWidget):
 
     def update_shutter(self, state):
         if state in ("open", "closed", "unknown"):
-            self._update_runtime_setting("shutter", state)
-        elif "shutter" not in self.schema:
-            self._update_runtime_setting("shutter", "unknown")
-
-    def _update_runtime_setting(self, key, value):
-        if key in self.schema:
-            self.update_value(key, value)
-        else:
-            item = {"key": key, "group": RUNTIME_GROUPS[key], "min": 0, "max": 1, "step": 1,
-                    "value": value, "apply": "runtime_only"}
-            self._replace_schema({**self.schema, key: item})
+            self.update_value("shutter", state)
 
     def saved_cfg_settings(self):
         return {key: item["value"] for key, item in self.schema.items() if item["apply"] != "runtime_only"}
@@ -543,10 +514,10 @@ class DevicePanel(QWidget):
         elif command == "FIRMWARE":
             self.firmware_update_requested.emit()
             return
-        if command == "FFC SHADING":
+        if command == "EXEC ffc SHADING":
             if QMessageBox.question(self, "FFC Shading", "Aim at a uniform blackbody covering the full image. This captures blackbody and shutter frames and replaces the shading correction. Continue?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
-        elif command == "LIVEVIEW RESTART":
+        elif command == "EXEC liveview RESTART":
             if QMessageBox.question(self, "Restart Liveview", "The USB device will disconnect. Reconnect the COM port after it reappears. Restart now?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
         self.command.emit(command)

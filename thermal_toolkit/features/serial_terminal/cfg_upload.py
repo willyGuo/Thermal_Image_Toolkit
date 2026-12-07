@@ -201,23 +201,24 @@ class FileUploadClient:
                     or value.get("upload_id") != self.upload_id or value.get("bytes") != len(self.data)
                     or value.get("crc32") != self.crc or value.get("path") != self.destination):
                     raise ValueError("Invalid device file commit confirmation")
-                if self.require_loaded and value.get("apply") != "loaded":
+                apply = value.get("apply")
+                if self.require_loaded and apply != "loaded":
                     raise ValueError("The device did not confirm that the new NUC is active.")
+                if self.kind in CFG_KINDS:
+                    if apply != "restart":
+                        raise ValueError("Invalid device file apply confirmation")
+                    next_step = "Restart Liveview to apply, then reconnect COM."
+                else:
+                    next_steps = {
+                        "loaded": "Loaded into Liveview.",
+                        "next_liveview": "Will load when Liveview starts.",
+                        "reload_failed": "Could not confirm Liveview reload. Restart Liveview to retry.",
+                    }
+                    if apply not in next_steps:
+                        raise ValueError("Invalid device file apply confirmation")
+                    next_step = next_steps[apply]
                 self.active = False
                 self.data, self.pending, self.phase = b"", "", ""
-                next_step = "Restart Liveview to apply, then reconnect COM."
-                if self.kind not in CFG_KINDS:
-                    apply = value.get("apply")
-                    if apply == "loaded":
-                        next_step = "Loaded into Liveview."
-                    elif apply == "next_liveview":
-                        next_step = "Will load when Liveview starts."
-                    elif apply == "reload_failed":
-                        next_step = "Could not confirm Liveview reload. Restart Liveview to retry."
-                    elif self.kind == "dpc":
-                        next_step = "Loads when NUC calibration starts or Liveview restarts."
-                    else:
-                        next_step = "Restart Liveview to load the pair, then reconnect COM."
                 saved = f"K.bin and B.bin in {self.destination}" if self.kind == "nuc_kb" else self.destination
                 self.changed(f"Saved: {saved}\n{next_step}", 100, False, False)
             elif self.phase == "abort":

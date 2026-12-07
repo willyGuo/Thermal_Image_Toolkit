@@ -89,6 +89,7 @@ class CfgQtTests(unittest.TestCase):
                               calibration_file_retry=calibration_file_retry))
         self.response(2, dict(ok=True, settings=[dict(x) for x in SCHEMA]))
         self.response(3, dict(ok=True, recording=False, capture_busy=False))
+        self.response(4, dict(ok=True, commands=[]))
 
     def select(self, kind="app_cfg", data=APP_DATA):
         panel = self.page.file_transfer
@@ -146,7 +147,7 @@ class CfgQtTests(unittest.TestCase):
         self.assertFalse(self.page._pending)
         self.assertEqual(self.page.device.schema["fps"]["value"], "30")
         self.assertEqual(path.read_bytes(), APP_DATA)
-        self.assertFalse(any(b"LIVEVIEW RESTART" in write for write in self.page.port.writes))
+        self.assertFalse(any(b"EXEC liveview RESTART" in write for write in self.page.port.writes))
         self.assertFalse((Path(self.tmp.name) / "virtual_com").exists())
 
     def test_isp_multichunk_uses_isp_target_and_keeps_console_free_of_hex(self):
@@ -199,7 +200,6 @@ class CfgQtTests(unittest.TestCase):
         for apply, expected in (
             ("reload_failed", "Could not confirm Liveview reload"),
             ("next_liveview", "Will load when Liveview starts"),
-            ("next_nuc_or_restart", "NUC calibration starts"),
         ):
             with self.subTest(apply=apply):
                 panel, _ = self.select("dpc", payload)
@@ -211,7 +211,20 @@ class CfgQtTests(unittest.TestCase):
                 self.assertIn(f"Saved: {DPC_TARGET}", panel.transfer_status.text())
                 self.assertIn(expected, panel.transfer_status.text())
 
-    def test_older_firmware_keeps_dpc_unavailable(self):
+    def test_table_upload_rejects_unsupported_apply_confirmation(self):
+        self.handshake(dpc_supported=True)
+        payload = bytes.fromhex("04800700ffff0000").ljust(16384, b"\0")
+        panel, _ = self.select("dpc", payload)
+        panel.send_btn.click()
+        self.begin("dpc", payload)
+        rid = self.transfer_until_end(payload)
+        self.response(rid, dict(ok=True, completed="dpc_upload", upload_id=89, path=DPC_TARGET,
+                                bytes=len(payload), crc32=zlib.crc32(payload), apply="next_nuc_or_restart"))
+        self.assertFalse(self.page.uploader.active)
+        self.assertIn("Invalid device file apply confirmation", panel.transfer_status.text())
+        self.assertNotIn("Saved:", panel.transfer_status.text())
+
+    def test_missing_dpc_upload_target_keeps_controls_unavailable(self):
         self.handshake()
         panel, _ = self.select("dpc", b"\0" * 16384)
         self.assertTrue(panel.size_valid)

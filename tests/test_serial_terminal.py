@@ -114,7 +114,7 @@ class SerialTerminalTests(unittest.TestCase):
                      table_targets={"dpc": "/mnt/userdata/thermal_op/dpc_table.bin",
                                     "nuc_kb": "/mnt/userdata/thermal_op"})
         for request, data in (
-            (1, hello), (2, dict(ok=True, settings=[])), (3, dict(ok=True, liveview=True)),
+            (1, hello), (2, dict(ok=True, settings=[])), (3, dict(ok=True, liveview=True)), (4, dict(ok=True, commands=[])),
         ):
             page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
 
@@ -125,7 +125,7 @@ class SerialTerminalTests(unittest.TestCase):
         def reply(request, data):
             p.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
 
-        reply(1, dict(ok=True, protocol=1, command_api=2, raw_ack=True, link_session=5, device="NT533"))
+        reply(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5, device="NT533"))
         weight = dict(key="agc_weighted_band_weight", value="1.0", min=1, max=4, step=0.1,
                       group="Weighted", apply="frame")
         reply(2, dict(ok=True, settings=[weight]))
@@ -173,17 +173,17 @@ class SerialTerminalTests(unittest.TestCase):
         edit = p.message_edit
         edit.setText("溫度")
         p.send_btn.click()
-        edit.setText("STATUS")
+        edit.setText("GET system status")
         QTest.keyClick(edit, Qt.Key_Return)
-        self.assertEqual(p.port.writes, [b"@1 HELLO\r\n", "溫度\r\n".encode(), b"@2 STATUS\r\n"])
+        self.assertEqual(p.port.writes, [b"@1 HELLO\r\n", "溫度\r\n".encode(), b"@2 GET system status\r\n"])
 
         edit.setText("draft")
         for key, expected in (
             (Qt.Key_Down, "draft"),
-            (Qt.Key_Up, "STATUS"),
+            (Qt.Key_Up, "GET system status"),
             (Qt.Key_Up, "溫度"),
             (Qt.Key_Up, "溫度"),
-            (Qt.Key_Down, "STATUS"),
+            (Qt.Key_Down, "GET system status"),
             (Qt.Key_Down, "draft"),
         ):
             QTest.keyClick(edit, key)
@@ -191,12 +191,12 @@ class SerialTerminalTests(unittest.TestCase):
         self.assertEqual(len(p.port.writes), 3)
 
         QTest.keyClick(edit, Qt.Key_Up)
-        edit.setText("STATUS edited")
+        edit.setText("GET raw status")
         QTest.keyClick(edit, Qt.Key_Return)
         QTest.keyClick(edit, Qt.Key_Up)
-        self.assertEqual(edit.text(), "STATUS edited")
+        self.assertEqual(edit.text(), "GET raw status")
         QTest.keyClick(edit, Qt.Key_Up)
-        self.assertEqual(edit.text(), "STATUS")
+        self.assertEqual(edit.text(), "GET system status")
 
     def test_console_history_keeps_only_sent_input_in_the_open_session(self):
         self.connect()
@@ -510,7 +510,7 @@ class SerialTerminalTests(unittest.TestCase):
                     self.assertNotIn("terminal_nuc_calibration", json.loads(path.read_text(encoding="utf-8")))
                     dialog.start.click()
                     self.assertEqual(dialog._frame_count, 7)
-                    self.assertEqual(terminal_page.port.writes[-1], b"@4 NUC START\r\n")
+                    self.assertEqual(terminal_page.port.writes[-1], b"@5 EXEC nuc START\r\n")
                     self.assertEqual(load_toolkit_settings()["terminal_nuc_calibration"], {"average_frames": 7})
 
                     window.apply_toolkit_settings(general_settings.current_settings(), announce=False)

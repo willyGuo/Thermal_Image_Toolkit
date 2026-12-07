@@ -1,7 +1,6 @@
-"""Application command vocabulary, legacy adapters and workflow metadata.
+"""Application commands and workflow metadata for the fixed module-based API.
 
-Binary framing and FILE/ACK transactions have their own unchanged protocols.
-UI workflows may submit either spelling; pending requests use canonical text.
+Binary framing and FILE/ACK transactions have their own protocols.
 """
 from dataclasses import dataclass
 
@@ -66,27 +65,26 @@ SENSOR_COMMAND_LIST = "LIST sensor commands"
 GSK_READ_COMMAND = "GET sensor gsk"
 GSK_WRITE_COMMAND = "SET sensor gsk"
 
-# External operation, internal workflow spelling, semantic kind, argument count.
+# Module operation, semantic kind, argument count.
 EXEC_OPERATIONS = (
-    ("raw SNAPSHOT", "SNAPSHOT", "snapshot", 0, 1),
-    ("raw RECORD", "RECORD START", "record", 2, 3),
-    ("raw STOP", "RECORD STOP", "stop", 0, 0),
-    ("nuc START", "NUC START", "nuc_start", 0, 0),
-    ("nuc CAPTURE", "NUC CAPTURE", "nuc_capture", 1, 1),
-    ("nuc FINISH", "NUC FINISH", "nuc_finish", 1, 1),
-    ("nuc CANCEL", "NUC CANCEL", "nuc_cancel", 0, 0),
-    ("ffc RUN RAW", "FFC RUN RAW", "ffc_raw", 0, 0),
-    ("ffc RUN", "FFC RUN", "ffc", 0, 0),
-    ("ffc SHADING", "FFC SHADING", "ffc", 0, 0),
-    ("liveview RESTART", "LIVEVIEW RESTART", "restart", 0, 0),
-    ("firmware ENTER DFU", "FIRMWARE ENTER_DFU", "dfu", 0, 0),
+    ("raw SNAPSHOT", "snapshot", 0, 1),
+    ("raw RECORD", "record", 2, 3),
+    ("raw STOP", "stop", 0, 0),
+    ("nuc START", "nuc_start", 0, 0),
+    ("nuc CAPTURE", "nuc_capture", 1, 1),
+    ("nuc FINISH", "nuc_finish", 1, 1),
+    ("nuc CANCEL", "nuc_cancel", 0, 0),
+    ("ffc RUN RAW", "ffc_raw", 0, 0),
+    ("ffc RUN", "ffc", 0, 0),
+    ("ffc SHADING", "ffc", 0, 0),
+    ("liveview RESTART", "restart", 0, 0),
+    ("firmware ENTER DFU", "dfu", 0, 0),
 )
 
 
 @dataclass(frozen=True)
 class Command:
     text: str
-    legacy: str | None
     kind: str
     module: str = ""
     parameter: str = ""
@@ -107,71 +105,41 @@ class Command:
 
 
 def setting_command(action, key, value=None):
-    module, parameter = CFG_KEYS.get(key, {"gamma": ("gamma", "enable"),
-                                          "shutter": ("shutter", "state")}.get(key, ("", "")))
-    if not module:
-        return f"{action} {key}" + (f" {value}" if value is not None else "")
+    path = CFG_KEYS.get(key, {"gamma": ("gamma", "enable"), "shutter": ("shutter", "state")}.get(key))
+    if path is None:
+        raise ValueError(f"Unknown device setting: {key}")
+    module, parameter = path
     return f"{action} {module} {parameter}" + (f" {value}" if value is not None else "")
 
 
 def decode_command(text):
-    """Normalize accepted spellings once; classify by intent rather than wire prefix."""
+    """Normalize whitespace and classify the supported command format."""
     words = text.split()
     clean = " ".join(words)
-    if not words:
-        return Command(clean, None, "other")
-    if words[0] == "HELLO":
-        return Command(clean, clean, "hello")
-    if words[0] == "FILE":
-        return Command(clean, clean, "file", "file")
-    if clean in ("LIST", "HELP", "STATUS"):
-        return {"LIST": Command("LIST system settings", "LIST", "list_settings", "system"),
-                "HELP": Command("LIST system commands", "HELP", "list_info", "system"),
-                "STATUS": Command("GET system status", "STATUS", "status", "system")}[clean]
-    if words[0] == "LIST" and len(words) == 3:
-        return Command(clean, "LIST" if words[1:] == ["system", "settings"] else None,
-                       "list_settings" if words[2] == "settings" else "list_info", words[1], words[2])
-    if words[0] in ("GET", "SET"):
+    if clean == "HELLO":
+        return Command(clean, "hello")
+    if len(words) >= 2 and words[0] == "FILE":
+        return Command(clean, "file", "file")
+    if len(words) == 3 and words[0] == "LIST" and words[2] in ("settings", "commands", "modules"):
+        return Command(clean, "list_settings" if words[2] == "settings" else "list_info", words[1], words[2])
+    if words and words[0] in ("GET", "SET"):
         action = words[0]
-        # Legacy CFG forms are translated through the exact key registry.
-        if len(words) == (2 if action == "GET" else 3) and words[1] in CFG_KEYS:
-            return decode_command(setting_command(action, words[1], words[2] if action == "SET" else None))
         if len(words) == (3 if action == "GET" else 4):
             module, parameter = words[1:3]
-            value = words[3] if action == "SET" else ""
             key = CFG_PATHS.get(module, {}).get(parameter)
             if key:
-                legacy = f"{action} {key}" + (f" {value}" if action == "SET" else "")
-                return Command(clean, legacy, "cfg_get" if action == "GET" else "cfg_set", module, parameter, key)
+                return Command(clean, "cfg_get" if action == "GET" else "cfg_set", module, parameter, key)
             if (module, parameter) in (("gamma", "enable"), ("shutter", "state")):
-                legacy = "STATUS" if action == "GET" else f"{'GAMMA' if module == 'gamma' else 'SHUTTER'} {value}"
-                return Command(clean, legacy, f"{module}_{action.lower()}", module, parameter, module)
+                return Command(clean, f"{module}_{action.lower()}", module, parameter, module)
             if action == "GET" and parameter == "status" and module in ("system", "liveview", "nuc", "ffc", "raw"):
-                return Command(clean, "STATUS", "status", module, parameter)
+                return Command(clean, "status", module, parameter)
             if action == "GET" and module in ("sensor", "lens") and parameter == "temperature":
-                return Command(clean, None, f"{module}_temperature", module, parameter)
+                return Command(clean, f"{module}_temperature", module, parameter)
             if (module, parameter) == ("sensor", "gsk"):
-                return Command(clean, None, f"gsk_{action.lower()}", module, parameter)
-        # Preserve legacy validation/error replies for unknown CFG keys.
-        if len(words) == (2 if action == "GET" else 3):
-            return Command(clean, clean, "cfg_get" if action == "GET" else "cfg_set", key=words[1])
-    if words[0] in ("GAMMA", "SHUTTER") and len(words) == 2:
-        return decode_command(f"SET {'gamma enable' if words[0] == 'GAMMA' else 'shutter state'} {words[1]}")
-    # Match the longest fixed operation first (FFC RUN RAW precedes FFC RUN).
-    for external, legacy, kind, minimum, maximum in EXEC_OPERATIONS:
-        for prefix in ("EXEC " + external, legacy):
-            prefix_words = prefix.split()
-            if words[:len(prefix_words)] == prefix_words:
-                arguments = words[len(prefix_words):]
-                if minimum <= len(arguments) <= maximum:
-                    suffix = " " + " ".join(arguments) if arguments else ""
-                    return Command("EXEC " + external + suffix, legacy + suffix, kind, external.split()[0])
-    return Command(clean, None if words[0] == "EXEC" else clean, "other")
-
-
-def wire_command(command, api_version):
-    if api_version >= 2:
-        return command.text
-    if command.legacy is None:
-        raise ValueError("This command requires firmware with Application Command API 2.")
-    return command.legacy
+                return Command(clean, f"gsk_{action.lower()}", module, parameter)
+    if words and words[0] == "EXEC":
+        for operation, kind, minimum, maximum in EXEC_OPERATIONS:
+            prefix = ["EXEC", *operation.split()]
+            if words[:len(prefix)] == prefix and minimum <= len(words) - len(prefix) <= maximum:
+                return Command(clean, kind, prefix[1])
+    return Command(clean, "other")

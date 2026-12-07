@@ -268,14 +268,11 @@ class FirmwareHandoffTests(unittest.TestCase):
         self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
 
     def handshake(self, supported):
-        command_api = getattr(self, "command_api", 1)
         self.response(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5,
-                              device="NT533", firmware_dfu=supported,
-                              command_api=command_api))
+                              device="NT533", firmware_dfu=supported))
         self.response(2, dict(ok=True, settings=[]))
         self.response(3, dict(ok=True, recording=False, capture_busy=False))
-        if command_api == 2:
-            self.response(4, dict(ok=True, commands=[]))
+        self.response(4, dict(ok=True, commands=[]))
 
     def pump_until(self, predicate):
         timeout = time.monotonic() + 4
@@ -405,9 +402,8 @@ class FirmwareHandoffTests(unittest.TestCase):
                    ) as flash:
             self.dialog.start_button.click()
             self.assertFalse(self.dialog.mode_combo.isEnabled())
-            api2 = self.page._command_api == 2
-            command = "EXEC firmware ENTER DFU" if api2 else DFU_ENTER_COMMAND
-            request = 5 if api2 else 4
+            command = DFU_ENTER_COMMAND
+            request = 5
             self.pump_until(lambda: self.page.port.writes[-1] == f"@{request} {command}\r\n".encode())
             flash.assert_not_called()
             self.assertEqual(scan.call_count, 1)
@@ -430,10 +426,6 @@ class FirmwareHandoffTests(unittest.TestCase):
             self.dialog.browse_button.click()
         self.assertTrue(self.dialog.result_banner.isHidden())
 
-    def test_command_api2_dfu_handoff(self):
-        self.command_api = 2
-        self.test_handoff_flashes_only_after_ack_and_runtime_usb_disappears()
-
     def test_app_only_progress_moves_before_flash_worker_finishes(self):
         self.handshake(True)
         self.open_update()
@@ -454,7 +446,7 @@ class FirmwareHandoffTests(unittest.TestCase):
             try:
                 self.dialog.start_button.click()
                 self.pump_until(lambda: self.dialog.request_id is not None)
-                self.response(4, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
+                self.response(5, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
                 self.pump_until(lambda: self.dialog.progress.value() > 0)
                 self.assertEqual(self.dialog.progress.value(), 3)
                 self.assertEqual(self.dialog.progress.maximum(), 6)
@@ -477,7 +469,7 @@ class FirmwareHandoffTests(unittest.TestCase):
                    ), patch("thermal_toolkit.features.serial_terminal.firmware_dialog.flash_bundle") as flash:
             self.dialog.start_button.click()
             self.pump_until(lambda: self.dialog.request_id is not None)
-            self.response(4, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
+            self.response(5, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
             self.pump_until(lambda: not self.dialog.active)
             flash.assert_called_once()
             self.assertEqual([image.key for image in flash.call_args.args[0].images],
@@ -493,7 +485,7 @@ class FirmwareHandoffTests(unittest.TestCase):
                             side_effect=RuntimeError("Firmware write failed.")) as flash:
             self.dialog.start_button.click()
             self.pump_until(lambda: self.dialog.request_id is not None)
-            self.response(4, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
+            self.response(5, dict(ok=True, accepted="firmware_dfu", reconnect_required=True))
             self.pump_until(lambda: not self.dialog.active)
             flash.assert_called_once()
             self.assertIn("Firmware write failed", self.dialog.status.text())
@@ -522,9 +514,9 @@ class FirmwareHandoffTests(unittest.TestCase):
                    ) as flash:
             self.dialog.start_button.click()
             self.pump_until(lambda: self.dialog.request_id is not None)
-            self.response(4, dict(ok=True, accepted="firmware_dfu"))
+            self.response(5, dict(ok=True, accepted="firmware_dfu"))
             event = dict(event="firmware_dfu_failed", link_session=5, reason="FW_DFU_REBOOT_FAILED")
-            self.page.port.feed(encode_frame(EVENT, 4, 0, 0, json.dumps(event).encode()))
+            self.page.port.feed(encode_frame(EVENT, 5, 0, 0, json.dumps(event).encode()))
             self.assertFalse(self.dialog.active)
             self.assertIn("could not set the DFU reboot request", self.dialog.status.text())
             self.assertTrue(self.dialog.result_banner.isHidden())

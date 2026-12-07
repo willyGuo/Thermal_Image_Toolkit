@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 DFU_USB_ID = "07b4:0109"
-DFU_ENTER_COMMAND = "FIRMWARE ENTER_DFU"
+DFU_ENTER_COMMAND = "EXEC firmware ENTER DFU"
 DFU_DOWNLOAD_PROGRESS = re.compile(rb"Download\s+\[[^\]\r\n]*\]\s*\d+%\s+(\d+)\s+bytes")
 DFU_PARTITIONS = (
     ("bootloader", 0, "loader", "LD98533A.bin"),

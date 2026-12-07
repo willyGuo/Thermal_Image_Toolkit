@@ -26,7 +26,7 @@ from thermal_toolkit.features.serial_terminal.file_transfer import TableTransfer
 from .device_panel import DevicePanel, FFC_RAW_COMMAND
 from .commands import (
     GSK_READ_COMMAND, GSK_WRITE_COMMAND, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
-    decode_command, wire_command,
+    decode_command,
 )
 from .nuc_dialog import NucCalibrationDialog
 from .bpr_dialog import BprCalibrationDialog
@@ -105,7 +105,6 @@ class SerialTerminalPage(QWidget):
         self._request_id = 0
         self._pending = {}
         self._protocol_ready = False
-        self._command_api = 1
         self._link_session = None
         self._firmware_version = None
         self._last_capture_rx = 0
@@ -207,7 +206,7 @@ class SerialTerminalPage(QWidget):
                                              self.output_root_provider, self.result_saved.emit)
         self.bpr_dimensions = None
         self.bpr_dialog = BprCalibrationDialog(
-            self._start_bpr_capture, lambda: self.send_command("RECORD STOP"),
+            self._start_bpr_capture, lambda: self.send_command("EXEC raw STOP"),
             self._upload_bpr_table, self.uploader.cancel, self.output_root_provider,
             bpr_params, save_bpr_params, self,
         )
@@ -332,7 +331,7 @@ class SerialTerminalPage(QWidget):
     def toggle_connection(self):
         if self._connected:
             if self.nuc_dialog.active or any(decode_command(command).kind.startswith("nuc_") for command, _, _ in self._pending.values()):
-                if self.send_command("NUC CANCEL"):
+                if self.send_command("EXEC nuc CANCEL"):
                     self._disconnect_after_nuc = True
                     self.status_label.setText("Cancelling NUC before disconnecting…")
                     self.nuc_dialog.cancel_raw()
@@ -379,7 +378,6 @@ class SerialTerminalPage(QWidget):
         was_connected = self._connected
         self._connected = False
         self._protocol_ready = False
-        self._command_api = 1
         self._link_session = None
         self._firmware_version = None
         self._recording = False
@@ -446,7 +444,7 @@ class SerialTerminalPage(QWidget):
         if not self._connected or not self.port.isOpen():
             return
         text = self.message_edit.text()
-        if text.split(" ", 1)[0] in {"LIST", "GET", "SET", "STATUS", "SNAPSHOT", "RECORD", "NUC", "FFC", "TDC", "SHUTTER", "GAMMA", "LIVEVIEW", "FIRMWARE", "EXEC", "HELP", "FILE"}:
+        if text.split(" ", 1)[0] in {"LIST", "GET", "SET", "EXEC", "FILE"}:
             if self.send_command(text):
                 self.message_edit.finish_send(text)
             return
@@ -561,10 +559,8 @@ class SerialTerminalPage(QWidget):
             return False
         cmd = decode_command(command)
         command = cmd.text
-        try:
-            wire = wire_command(cmd, self._command_api)
-        except ValueError as exc:
-            self.append_record("ERROR", str(exc))
+        if cmd.kind == "other":
+            self.append_record("ERROR", "Unknown or incomplete device command.")
             return False
         if cmd.kind == "ffc_raw" and self._ffc_raw_request is not None:
             return False
@@ -579,7 +575,7 @@ class SerialTerminalPage(QWidget):
             self.append_record("ERROR", "Device command queue is full; wait for replies.")
             return False
         self._request_id = self._request_id % 0xffffffff + 1
-        payload = f"@{self._request_id} {wire}".encode("utf-8") + LINE_ENDING
+        payload = f"@{self._request_id} {command}".encode("utf-8") + LINE_ENDING
         if len(payload) > 1026 or b"\n" in payload[:-2] or b"\r" in payload[:-2] or b"\0" in payload or self.port.bytesToWrite() + len(payload) > self.MAX_PENDING_BYTES:
             self.append_record("ERROR", "Invalid command or transmit queue is full.")
             return False
@@ -609,7 +605,7 @@ class SerialTerminalPage(QWidget):
             self._last_capture_rx = time.monotonic()
         self._sync_control_pending()
         if not quiet and not command.startswith(("FILE DATA ", "FILE READ ")):
-            self.append_record("TX", f"@{self._request_id} {wire}")
+            self.append_record("TX", f"@{self._request_id} {command}")
         return True
 
     def _response(self, frame):
@@ -640,16 +636,16 @@ class SerialTerminalPage(QWidget):
                 return
             if "nuc_phase" in value:
                 self.nuc_dialog.update_status(value)
-            self.nuc_dialog.reply(frame.request_id, cmd.legacy, value)
+            self.nuc_dialog.reply(frame.request_id, cmd.text, value)
             if not value.get("ok"):
                 self.append_record("ERROR", f"{command}: {value.get('error', 'NUC_FAILED')}")
-                if self.nuc_dialog.pending != "NUC CANCEL":
-                    self.send_command("STATUS", quiet=True)
+                if self.nuc_dialog.pending != "EXEC nuc CANCEL":
+                    self.send_command("GET system status", quiet=True)
             else:
                 if not quiet:
                     self.append_record("RX", f"@{frame.request_id} {command} {json.dumps(value)}")
                 if cmd.kind == "nuc_cancel":
-                    self.send_command("LIST", quiet=True)
+                    self.send_command("LIST system settings", quiet=True)
             self._sync_control_pending()
             return
         if not value.get("ok"):
@@ -674,21 +670,18 @@ class SerialTerminalPage(QWidget):
                     ),
                     "RAW_CAPTURE_BUSY": "Device busy. Wait for the current capture or file transfer to finish.",
                     "RAW_LIVEVIEW_UNAVAILABLE": "RAW capture unavailable. Check the device Liveview status.",
-                    "CAPTURE_UNAVAILABLE_OR_BUSY": "Snapshot unavailable. Check the selected RAW stage and device status.",
-                    "RECORD_UNAVAILABLE_OR_BUSY": "Recording unavailable. Check the selected RAW stage and device status.",
                 }.get(error, str(error))
                 self.device.capture_status.setText(detail)
                 self.bpr_dialog.capture_failed(frame.request_id, error)
                 self._sync_control_pending()
             elif cmd.kind in ("gamma_set", "shutter_set"):
-                self.send_command("STATUS", quiet=True)
+                self.send_command("GET system status", quiet=True)
             return
         if cmd.kind == "hello":
             if value.get("protocol") != 1 or not value.get("raw_ack"):
                 raise ValueError("Unsupported device protocol")
-            self._command_api = 2 if value.get("command_api") == 2 else 1
             for module, command in zip(("sensor", "lens"), TEMPERATURE_COMMANDS):
-                self.device.set_action_supported(command, self._command_api >= 2 and value.get(f"{module}_temperature") is True)
+                self.device.set_action_supported(command, value.get(f"{module}_temperature") is True)
             self._link_session = value["link_session"]
             version = value.get("firmware")
             self._firmware_version = version if isinstance(version, str) and version else None
@@ -722,10 +715,9 @@ class SerialTerminalPage(QWidget):
             device = value.get("device") or "Device"
             firmware = f" / {self._firmware_version}" if self._firmware_version else ""
             self.status_label.setText(f"Connected: {self.port_combo.currentData()} / {device}{firmware}")
-            self.send_command("LIST", quiet=True)
-            self.send_command("STATUS", quiet=True)
-            if self._command_api >= 2:
-                self.send_command(SENSOR_COMMAND_LIST, quiet=True)
+            self.send_command("LIST system settings", quiet=True)
+            self.send_command("GET system status", quiet=True)
+            self.send_command(SENSOR_COMMAND_LIST, quiet=True)
         elif command == SENSOR_COMMAND_LIST:
             commands = value.get("commands")
             self.device.set_gsk_supported(
@@ -738,27 +730,27 @@ class SerialTerminalPage(QWidget):
             self.device.set_ready(True)
             if not quiet:
                 settings = self.device.saved_cfg_settings()
-                lines = [f"@{frame.request_id} LIST ({len(settings)} device settings)"]
+                lines = [f"@{frame.request_id} {command} ({len(settings)} device settings)"]
                 lines.extend(f"  {key} = {setting}" for key, setting in settings.items())
                 self.append_record("RX", "\n".join(lines))
             return
         elif cmd.kind in ("cfg_get", "cfg_set"):
             self.device.update_value(value["key"], value["value"])
             if cmd.kind == "cfg_set":
-                self.send_command("LIST", quiet=True)  # Related settings can change together.
+                self.send_command("LIST system settings", quiet=True)  # Related settings can change together.
         elif cmd.kind == "gamma_set":
-            self.send_command("STATUS", quiet=True)
+            self.send_command("GET system status", quiet=True)
         elif cmd.kind == "shutter_set":
             self.device.update_shutter("open" if command.split()[-1] == "OPEN" else "closed")
-            self.send_command("STATUS", quiet=True)
+            self.send_command("GET system status", quiet=True)
         elif cmd.kind in ("sensor_temperature", "lens_temperature"):
             self.device.update_temperature(cmd.module, value)
         elif cmd.kind in ("gsk_get", "gsk_set"):
             self.device.update_gsk(value.get("value"))
         elif cmd.kind == "gamma_get":
-            self.device.update_gamma(value.get("gamma") if "gamma" in value else str(value.get("value")) == "1")
+            self.device.update_gamma(str(value.get("value")) == "1")
         elif cmd.kind == "shutter_get":
-            self.device.update_shutter(value.get("value", value.get("shutter")))
+            self.device.update_shutter(value.get("value"))
         elif cmd.kind == "status" and cmd.module in ("system", "raw"):
             self.device.update_gamma(value.get("gamma"))
             self.device.update_shutter(value.get("shutter"))
@@ -784,14 +776,14 @@ class SerialTerminalPage(QWidget):
                     self._normal_record_request = None
                     self._bpr_record_request = None
                 self.device.set_capture_active(active)
-                # Idle STATUS retains the device's last recording counters.
+                # Idle status retains the device's last recording counters.
                 if recording or (self._recording and not active):
                     self._record_status(value)
                     self._recording = recording
             self._sync_control_pending()
             if not quiet:
                 status = {"firmware": self._firmware_version, **value} if self._firmware_version else value
-                self.append_record("RX", f"@{frame.request_id} STATUS {json.dumps(status, ensure_ascii=False)}")
+                self.append_record("RX", f"@{frame.request_id} {command} {json.dumps(status, ensure_ascii=False)}")
             return
         elif cmd.kind == "status":
             if "nuc_phase" in value:
@@ -830,8 +822,8 @@ class SerialTerminalPage(QWidget):
             )
         if value.get("event") == "nuc_cancelled":
             self.nuc_dialog.expired(value.get("reason") or "Device cancelled NUC calibration.")
-            self.send_command("STATUS", quiet=True)
-            self.send_command("LIST", quiet=True)
+            self.send_command("GET system status", quiet=True)
+            self.send_command("LIST system settings", quiet=True)
         if value.get("event") in ("snapshot_complete", "recording"):
             bpr_request = self.bpr_dialog.capture_request
             if bpr_request is not None and request_id != bpr_request:
@@ -998,7 +990,7 @@ class SerialTerminalPage(QWidget):
         self.device.progress.setValue(0)
         self.device.capture_status.setText(f"RAW transfer failed. {message}")
         if self._protocol_ready and self._ffc_raw_request is None:
-            self.send_command("RECORD STOP")
+            self.send_command("EXEC raw STOP")
 
     def _check_timeouts(self):
         now = time.monotonic()
@@ -1016,7 +1008,7 @@ class SerialTerminalPage(QWidget):
                     transfer.disconnected("File transfer timed out. Reconnect before retrying.")
                     self.disconnect_port()
                     break
-                self.append_record("ERROR", f"No reply: {command}. Check STATUS before retrying an action.")
+                self.append_record("ERROR", f"No reply: {command}. Check GET system status before retrying an action.")
                 if cmd.kind == "hello":
                     self.status_label.setText("Connected in text mode; device did not answer protocol HELLO.")
                 elif cmd.kind == "dfu":
@@ -1027,9 +1019,9 @@ class SerialTerminalPage(QWidget):
                     if cmd.kind == "nuc_cancel" and self._disconnect_after_nuc:
                         self.disconnect_port()
                         break
-                    self.nuc_dialog.reply(request, cmd.legacy, {"ok": False, "error": "No reply. Checking device status."})
-                    if self.nuc_dialog.pending != "NUC CANCEL":
-                        self.send_command("STATUS", quiet=True)
+                    self.nuc_dialog.reply(request, cmd.text, {"ok": False, "error": "No reply. Checking device status."})
+                    if self.nuc_dialog.pending != "EXEC nuc CANCEL":
+                        self.send_command("GET system status", quiet=True)
                 elif cmd.kind in ("snapshot", "record"):
                     if request == self.bpr_dialog.capture_request:
                         self._raw_failed("BPR capture request timed out")
@@ -1042,7 +1034,7 @@ class SerialTerminalPage(QWidget):
                     self.device.capture_status.setText("FFC RAW capture timed out. Reconnect before retrying.")
                     break
                 elif cmd.kind in ("gamma_set", "shutter_set"):
-                    self.send_command("STATUS", quiet=True)
+                    self.send_command("GET system status", quiet=True)
                 elif cmd.kind in ("sensor_temperature", "lens_temperature"):
                     self.device.temperature_notice("Read timed out", cmd.module)
                 elif cmd.kind in ("gsk_get", "gsk_set"):
@@ -1054,7 +1046,7 @@ class SerialTerminalPage(QWidget):
             self.disconnect_port()
             self.status_label.setText("RAW receive timed out. Reconnect the COM port.")
         elif self._protocol_ready and self._ffc_raw_request is None and self.device.capture_active and now - self._last_status_sent > 2 and not any(decode_command(command).kind == "status" and decode_command(command).module in ("system", "raw") for command, _sent, _quiet in self._pending.values()):
-            self.send_command("STATUS", quiet=True)
+            self.send_command("GET system status", quiet=True)
 
     def _sync_control_pending(self):
         pending = self.active_file_transfer() is not None or any(decode_command(command).blocks_controls for command, _sent, _quiet in self._pending.values())
@@ -1109,7 +1101,7 @@ class SerialTerminalPage(QWidget):
             self.bpr_dialog.open_calibration(self.bpr_dimensions)
 
     def _start_bpr_capture(self, count):
-        if self.send_command(f"RECORD START original {count} BPR"):
+        if self.send_command(f"EXEC raw RECORD original {count} BPR"):
             return self._request_id
         return None
 

@@ -103,7 +103,7 @@ class NucCalibrationDialog(QDialog):
 
     @property
     def receiving_raw(self):
-        return self._sum is not None and self.pending.startswith("NUC CAPTURE ")
+        return self._sum is not None and self.pending.startswith("EXEC nuc CAPTURE ")
 
     @property
     def active(self):
@@ -143,7 +143,7 @@ class NucCalibrationDialog(QDialog):
         self._reset_samples()
         self._frame_count = parameters["average_frames"]
         self._cancel_result = ""
-        self.request("NUC START", "Checking the BPR table and opening the shutter…")
+        self.request("EXEC nuc START", "Checking the BPR table and opening the shutter…")
 
     def capture(self, point):
         if point == "HIGH" and self.low_raw is None:
@@ -166,7 +166,7 @@ class NucCalibrationDialog(QDialog):
         self._raw_error = ""
         self._rejected_transfer = 0
         message = f"Receiving {point.lower()} RAW frame {self._collected + 1} / {self._frame_count}…"
-        if not self.request(f"NUC CAPTURE {point}", message, quiet=bool(self._collected)):
+        if not self.request(f"EXEC nuc CAPTURE {point}", message, quiet=bool(self._collected)):
             self._cancel("Toolkit could not request the next RAW frame.")
 
     def request(self, command, message, *, quiet=False):
@@ -194,7 +194,7 @@ class NucCalibrationDialog(QDialog):
             return
         self.pending = ""
         self.request_id = None
-        if command.startswith("NUC CAPTURE "):
+        if command.startswith("EXEC nuc CAPTURE "):
             if self._capture_cancelled:
                 self._cancel()
             elif self._raw_error or not value.get("ok"):
@@ -208,15 +208,15 @@ class NucCalibrationDialog(QDialog):
         if not value.get("ok"):
             error = value.get("error", "NUC_FAILED")
             message = self.errors.get(error, error)
-            if command.startswith("NUC FINISH "):
+            if command.startswith("EXEC nuc FINISH "):
                 self._cancel(message)
                 return
             self.notice.setText(message)
-        elif command == "NUC START":
+        elif command == "EXEC nuc START":
             self.notice.setText("BPR table loaded. Ready for low-temperature capture.")
-        elif command.startswith("NUC FINISH "):
+        elif command.startswith("EXEC nuc FINISH "):
             self._point_finished(command.endswith(" HIGH"))
-        elif command == "NUC CANCEL":
+        elif command == "EXEC nuc CANCEL":
             self.notice.setText(self._cancel_result or "Calibration cancelled.")
             self._cancel_result = ""
         self.state_changed.emit()
@@ -307,7 +307,7 @@ class NucCalibrationDialog(QDialog):
             self._cancel("Toolkit could not allocate memory for the averaged RAW.")
             return
         self._sum = None
-        if not self.request(f"NUC FINISH {point}", f"Toolkit averaged {self._collected} {point.lower()} RAW frames."):
+        if not self.request(f"EXEC nuc FINISH {point}", f"Toolkit averaged {self._collected} {point.lower()} RAW frames."):
             self._cancel("Toolkit could not confirm the completed RAW capture.")
 
     def _point_finished(self, high):
@@ -338,8 +338,8 @@ class NucCalibrationDialog(QDialog):
             self.result_banner.show_success(
                 "NUC Calibration Successful", "K/B tables saved on the device. NUC is active.",
             )
-            self.send("STATUS", quiet=True)
-            self.send("LIST", quiet=True)
+            self.send("GET system status", quiet=True)
+            self.send("LIST system settings", quiet=True)
         else:
             self._cancel(message)
             return
@@ -357,7 +357,7 @@ class NucCalibrationDialog(QDialog):
         self.raw_failed("")
         self._reset_samples()
         self._cancel_result = result
-        if not self.request("NUC CANCEL", "Cancelling calibration…"):
+        if not self.request("EXEC nuc CANCEL", "Cancelling calibration…"):
             if self._online:
                 self.notice.setText(result or "Could not cancel. Check device status.")
             self.state_changed.emit()
