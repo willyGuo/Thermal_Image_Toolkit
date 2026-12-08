@@ -77,7 +77,7 @@ EXEC_OPERATIONS = (
     ("nuc CAPTURE", "nuc_capture", 1, 1),
     ("nuc FINISH", "nuc_finish", 1, 1),
     ("nuc CANCEL", "nuc_cancel", 0, 0),
-    ("tdc CAPTURE", "tdc_capture", 0, 0),
+    ("tdc CAPTURE", "tdc_capture", 0, 1),
     ("tdc RELOAD", "tdc_reload", 0, 0),
     ("ffc RUN RAW", "ffc_raw", 0, 0),
     ("ffc RUN", "ffc", 0, 0),

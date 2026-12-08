@@ -279,6 +279,8 @@ class SingleUvcPageMixin:
         self.log.append(f'Saved Single UVC Statistic Excel analysis: {excel_path}')
 
     def start_uvc_viewer(self, _checked=False):
+        if self._closing:
+            return
         if cv2 is None:
             message = 'OpenCV not installed. pip install opencv-python'
             self.log.append(f'\nERROR: {message}')
@@ -362,7 +364,7 @@ class SingleUvcPageMixin:
             self.viewer_uvc_status.setText(message)
 
     def handle_uvc_viewer_stream_interrupted(self, message):
-        if self.sender() is not self.viewer_uvc_worker:
+        if self._closing or self.sender() is not self.viewer_uvc_worker:
             return
         self.log.append(f'Single UVC Statistic automatically stopped: {message}')
         if self.stop_uvc_viewer(log_message=False):
@@ -405,7 +407,7 @@ class SingleUvcPageMixin:
         self.viewer_uvc_restart_when_stopped = False
         self.close_uvc_video_window('Single UVC Statistic')
         self.close_uvc_histogram_window()
-        self.stop_uvc_viewer_recording(reason='Single UVC Statistic capture thread finished')
+        self.stop_uvc_viewer_recording(reason='Single UVC Statistic capture thread finished', wait_ms=0)
         self.viewer_uvc_worker = None
         self.viewer_uvc_display_timer.stop()
         self.viewer_uvc_actual_fps = 0.0

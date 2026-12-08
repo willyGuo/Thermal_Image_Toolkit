@@ -32,6 +32,7 @@ class TdcCalibrationDialog(QDialog):
         self.send_raw_status = send_raw_status
         self.uploader = FileUploadClient(lambda command: send(command, quiet=True), self._upload_changed)
         self.available = False
+        self.capture_component = False
         self.chunk = 0
         self.request_id = None
         self.point = None
@@ -147,7 +148,10 @@ class TdcCalibrationDialog(QDialog):
         self.retry_metadata = None
         self.sample_error = ""
         self.notice.setText(f"Capturing {self.point.lower()} RAW {len(self.temperatures) + 1}/{FRAMES_PER_POINT}.")
-        self.request_id = self.send(CAPTURE_COMMAND, quiet=True)
+        command = CAPTURE_COMMAND
+        if self.capture_component:
+            command = f"{command} {self.channel.currentText().upper()}"
+        self.request_id = self.send(command, quiet=True)
         if self.request_id is None:
             self._finish_capture("Could not request TDC RAW from the device.")
         self.state_changed.emit()
@@ -209,35 +213,34 @@ class TdcCalibrationDialog(QDialog):
         if self.request_id is None or request_id != self.request_id:
             return
         self.request_id = None
-        readings = (value.get("sensor_c"), value.get("lens_c"))
+        channel = self.channel.currentText()
+        temperature = value.get(f"{channel.lower()}_c")
         if (self.sample_error or not value.get("ok") or self.raw is not None
                 or len(self.payload) != TDC_RAW_BYTES
-                or not all(type(temp) in (int, float) and math.isfinite(temp) for temp in readings)):
+                or type(temperature) not in (int, float) or not math.isfinite(temperature)):
             self._finish_capture(self.sample_error or value.get("error", "Incomplete RAW or temperature sample."))
             self.state_changed.emit()
             return
 
         self.sum += np.frombuffer(self.payload, dtype="<u2")
-        self.temperatures.append(readings)
+        self.temperatures.append(temperature)
         if len(self.temperatures) < FRAMES_PER_POINT:
             self._request_sample()
             return
         average = ((self.sum + FRAMES_PER_POINT // 2) // FRAMES_PER_POINT).astype("<u2").tobytes()
-        means = tuple(sum(channel) / FRAMES_PER_POINT for channel in zip(*self.temperatures))
+        mean = sum(self.temperatures) / FRAMES_PER_POINT
         point = self.point
         self._finish_capture("")
-        text = f"Sensor {means[0]:.4f} °C  /  Lens {means[1]:.4f} °C"
+        text = f"{channel} {mean:.4f} °C"
         if point == "Low":
             self.low_label.setText(text)
-            self.low = (average, means)
+            self.low = (average, mean)
             self.notice.setText("Low sample captured.")
         else:
             self.high_label.setText(text)
-            channel = self.channel.currentText()
-            selected = 0 if channel == "Sensor" else 1
-            low, low_means = self.low
+            low, low_mean = self.low
             try:
-                table = build_tdc_table(low, average, low_means[selected], means[selected])
+                table = build_tdc_table(low, average, low_mean, mean)
             except (ValueError, MemoryError) as exc:
                 self.notice.setText(str(exc) or "Could not calculate the TDC table.")
             else:
@@ -263,6 +266,7 @@ class TdcCalibrationDialog(QDialog):
 
     def disconnected(self):
         self.available = False
+        self.capture_component = False
         self.uploader.disconnected()
         self._reset_points()
         self._finish_capture("Device disconnected.")

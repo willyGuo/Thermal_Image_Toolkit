@@ -3,15 +3,17 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 import numpy as np
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PyQt5.QtTest import QSignalSpy
+from PyQt5.QtTest import QSignalSpy, QTest
 from thermal_toolkit.core.qt import QApplication, QThread, pyqtSignal
 from thermal_toolkit.core.opencv import cv2
 from thermal_toolkit.ui.main_window import ThermalRawToolkit
+from thermal_toolkit.uvc.processing import UvcProcessingThread
 from thermal_toolkit.uvc.recording import UvcRecordingThread, UvcViewerRecordingThread
 
 
@@ -253,6 +255,80 @@ class MultiUvcTests(unittest.TestCase):
             self.app.processEvents()
             self.assertIsNone(w.uvc_worker)
             self.assertIsNone(w.uvc_processing_worker)
+
+    def test_close_waits_for_capture_and_processing_threads(self):
+        w = self.window
+        w.show()
+        self.start_frames(2)
+        capture = w.dual_uvc_workers()[0]
+        capture.allow_stop = False
+        processing_started = Event()
+        allow_finish = Event()
+
+        def process(*args, **kwargs):
+            processing_started.set()
+            allow_finish.wait(2)
+            return {"revision": -1}
+
+        with patch("thermal_toolkit.uvc.processing.process_uvc_pipeline_frame", process):
+            worker = UvcProcessingThread(w)
+            w.uvc_processing_worker = worker
+            worker.start()
+            worker.submit(np.zeros((2, 2), np.uint8), {"revision": -1})
+            try:
+                self.assertTrue(processing_started.wait(2))
+                self.assertFalse(w.close())
+                self.assertTrue(w.isVisible())
+                self.assertIs(w.uvc_processing_worker, worker)
+                self.assertIn(capture, w.dual_uvc_workers())
+                capture.allow_stop = True
+                self.assertFalse(w.close())
+                self.assertTrue(w.isVisible())
+                self.assertIs(w.uvc_processing_worker, worker)
+            finally:
+                capture.allow_stop = True
+                allow_finish.set()
+                worker.wait(2000)
+            QTest.qWait(650)
+            self.assertFalse(w.isVisible())
+            self.assertIsNone(w.uvc_processing_worker)
+            self.assertTrue(all(worker is None for worker in w.dual_uvc_workers()))
+
+    def test_processing_revision_isolates_in_flight_cache_updates(self):
+        started = Event()
+        release = Event()
+        worker = UvcProcessingThread()
+        observations = []
+
+        def process(frame, config, clahe_cache, fieldscale_states):
+            observations.append((config["revision"], dict(clahe_cache), dict(fieldscale_states)))
+            if config["revision"] == 1:
+                started.set()
+                release.wait(2)
+            clahe_cache["last"] = config["revision"]
+            fieldscale_states["last"] = config["revision"]
+            return {"revision": config["revision"]}
+
+        with patch("thermal_toolkit.uvc.processing.process_uvc_pipeline_frame", process):
+            completed = QSignalSpy(worker.frame_processed)
+            frame = np.zeros((2, 2), np.uint8)
+            worker.set_config({"revision": 1})
+            worker.start()
+            worker.submit_frame(frame)
+            try:
+                self.assertTrue(started.wait(2))
+                worker.set_config({"revision": 2})
+                worker.submit_frame(frame)
+                release.set()
+                while len(completed) < 2:
+                    self.assertTrue(completed.wait(2000))
+                worker.submit_frame(frame)
+                self.assertTrue(completed.wait(2000))
+            finally:
+                release.set()
+                worker.stop()
+                worker.wait(2000)
+        self.assertEqual(observations, [(1, {}, {}), (2, {}, {}), (2, {"last": 2}, {"last": 2})])
 
     def test_waiting_for_camera_d_blocks_restart_until_finished(self):
         w = self.window

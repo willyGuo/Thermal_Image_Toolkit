@@ -11,7 +11,6 @@ from thermal_toolkit.core.constants import (
     DEFAULT_HEIGHT,
     DEFAULT_WIDTH,
     RESOLUTION_OPTIONS,
-    UVC_CLOSE_TIMEOUT_MS,
 )
 from thermal_toolkit.core.paths import unique_result_dir
 from thermal_toolkit.core.qt import (
@@ -234,6 +233,10 @@ class ThermalRawToolkit(
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
+        self._closing = False
+        self._close_retry_timer = QTimer(self)
+        self._close_retry_timer.setSingleShot(True)
+        self._close_retry_timer.timeout.connect(self.close)
         self.resize(1450, 900)
         self.active_function_index = 0
         self.app_settings = load_toolkit_settings()
@@ -298,7 +301,6 @@ class ThermalRawToolkit(
         self.dual_uvc_recording_stop_reason = None
         self.dual_uvc_recording_started_perf = 0.0
         self.dual_uvc_restart_when_stopped = False
-        self.dual_uvc_close_pending = False
         self.dual_uvc_display_timer = QTimer(self)
         self.dual_uvc_display_timer.setInterval(10)
         self.dual_uvc_display_timer.timeout.connect(
@@ -328,7 +330,6 @@ class ThermalRawToolkit(
         self.uvc_waiting_for_frame = False
         self.uvc_reconnect_requested = False
         self.uvc_restart_when_stopped = False
-        self.uvc_close_pending = False
         self.uvc_watchdog_timer = QTimer(self)
         self.uvc_watchdog_timer.setInterval(200)
         self.uvc_watchdog_timer.timeout.connect(self.check_uvc_stream)
@@ -746,16 +747,18 @@ class ThermalRawToolkit(
         self.log.append(f"\nVirtual COM output: {directory}")
 
     def closeEvent(self, event):
+        self._close_retry_timer.stop()
         if not self.serial_terminal.shutdown():
-            QTimer.singleShot(200, self.close)
+            self._close_retry_timer.start(200)
             event.ignore()
             return
-        self._drift_closing = True
+        self._closing = True
+        self.setEnabled(False)
         self.drift_preview_timer.stop()
         if self._drift_worker is not None:
             self._drift_worker.requestInterruption()
-            if not self._drift_worker.wait(100):
-                QTimer.singleShot(200, self.close)
+            if not self._drift_worker.wait(0):
+                self._close_retry_timer.start(200)
                 event.ignore()
                 return
         self.uvc_restart_when_stopped = False
@@ -769,68 +772,36 @@ class ThermalRawToolkit(
         self.uvc_watchdog_timer.stop()
         self.viewer_uvc_display_timer.stop()
         self.dual_uvc_display_timer.stop()
-        if not self.stop_uvc_viewer(
-            log_message=False, wait_ms=3000
-        ):
-            QTimer.singleShot(500, self.close)
-            event.ignore()
-            return
-        if not self.stop_dual_uvc_recording(
-            reason="Application closing", wait_ms=3000
-        ):
-            QTimer.singleShot(500, self.close)
-            event.ignore()
-            return
-        dual_workers = self.dual_uvc_workers()
-        if any(
-            worker is not None and worker.isRunning()
-            for worker in dual_workers
-        ):
-            if not self.dual_uvc_close_pending:
-                self.dual_uvc_close_pending = True
-                self.dual_uvc_start_btn.setEnabled(False)
-                self.dual_uvc_stop_btn.setEnabled(False)
-                self.dual_uvc_capture_btn.setEnabled(False)
-                self.dual_uvc_record_start_btn.setEnabled(False)
-                self.dual_uvc_record_stop_btn.setEnabled(False)
-                for key in self.dual_uvc_active_keys():
-                    self.dual_uvc_get('status', key).setText(f'Stopping Camera {key.upper()} before exit...')
-                for dual_worker in dual_workers:
-                    if dual_worker is not None:
-                        dual_worker.stop()
-                QTimer.singleShot(
-                    UVC_CLOSE_TIMEOUT_MS,
-                    self.force_close_after_dual_uvc_timeout,
-                )
-            event.ignore()
-            return
+        viewer_stopped = self.stop_uvc_viewer(log_message=False, wait_ms=0)
+        dual_recording_stopped = self.stop_dual_uvc_recording(
+            reason="Application closing", log_message=False, wait_ms=0
+        )
+        recording_stopped = self.stop_uvc_recording(
+            reason="Application closing", log_message=False, wait_ms=0
+        )
+        dual_capture_stopped = True
         for key in self.CAMERA_KEYS:
-            self.dual_uvc_set('worker', key, None)
-        if not self.stop_uvc_recording(
-            reason="Application closing", wait_ms=3000
-        ):
-            self.uvc_status.setText("Finishing recording before exit...")
-            QTimer.singleShot(500, self.close)
-            event.ignore()
-            return
-        worker = self.uvc_worker
-        if worker is not None and worker.isRunning():
-            if not self.uvc_close_pending:
-                self.uvc_close_pending = True
-                self.uvc_start_btn.setEnabled(False)
-                self.uvc_stop_btn.setEnabled(False)
-                self.uvc_capture_btn.setEnabled(False)
-                self.uvc_record_start_btn.setEnabled(False)
-                self.uvc_record_stop_btn.setEnabled(False)
-                self.uvc_status.setText("Stopping camera before exit...")
+            worker = self.dual_uvc_get('worker', key)
+            if worker is not None:
                 worker.stop()
-                QTimer.singleShot(
-                    UVC_CLOSE_TIMEOUT_MS,
-                    self.force_close_after_uvc_timeout,
-                )
+                if worker.wait(0):
+                    self.dual_uvc_set('worker', key, None)
+                else:
+                    self.dual_uvc_get('status', key).setText(f'Stopping Camera {key.upper()} before exit...')
+                    dual_capture_stopped = False
+        worker = self.uvc_worker
+        if worker is not None:
+            worker.stop()
+            if worker.wait(0):
+                self.uvc_worker = None
+        processing_stopped = self.stop_uvc_processing_worker(wait_ms=0)
+        if self.uvc_worker is not None:
+            self.uvc_status.setText("Stopping camera before exit...")
+        elif not processing_stopped:
+            self.uvc_status.setText("Stopping UVC processing before exit...")
+        if not (viewer_stopped and dual_recording_stopped and recording_stopped
+                and dual_capture_stopped and self.uvc_worker is None and processing_stopped):
+            self._close_retry_timer.start(500)
             event.ignore()
             return
-        self.uvc_worker = None
-        self.stop_uvc_processing_worker()
-        self.uvc_close_pending = False
         super().closeEvent(event)

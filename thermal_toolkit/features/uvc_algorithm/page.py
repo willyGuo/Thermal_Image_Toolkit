@@ -11,7 +11,7 @@ from thermal_toolkit.reports.pipeline import save_pipeline_overview_png, save_uv
 from thermal_toolkit.ui.pipeline_editor import AlgorithmPipelineEditor
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.uvc.capture import UvcCaptureThread
-from thermal_toolkit.uvc.processing import UvcProcessingThread, process_uvc_pipeline_frame
+from thermal_toolkit.uvc.processing import UvcProcessingThread
 
 class UvcAlgorithmPageMixin:
     """features / uvc_algorithm / page behavior composed by the main window."""
@@ -137,9 +137,6 @@ class UvcAlgorithmPageMixin:
         self.preview_result.set_array(preview)
         self.update_uvc_result_title()
 
-    def process_uvc_frame(self, original_gray):
-        return process_uvc_pipeline_frame(original_gray, self.build_uvc_processing_config(), clahe_cache={}, fieldscale_states={})
-
     def build_uvc_overview_items(self):
         input_label = 'Native DN' if self.uvc_pipeline_input_max > 255 else 'UVC Gray'
         items = [('00 Original UVC', self.uvc_original_frame, 255), (f'01 Pipeline Input - {input_label}', self.uvc_pipeline_input, self.uvc_pipeline_input_max)]
@@ -148,6 +145,8 @@ class UvcAlgorithmPageMixin:
         return items
 
     def start_uvc_camera(self, _checked=False):
+        if self._closing:
+            return
         if cv2 is None:
             message = 'OpenCV not installed. pip install opencv-python'
             self.log.append(f'\nERROR: {message}')
@@ -176,6 +175,7 @@ class UvcAlgorithmPageMixin:
         processing_worker.set_config(processing_config)
         processing_worker.frame_processed.connect(self.handle_uvc_processed_frame)
         processing_worker.frame_failed.connect(self.handle_uvc_processing_failed)
+        processing_worker.finished.connect(self.handle_uvc_processing_finished)
         processing_worker.finished.connect(processing_worker.deleteLater)
         worker = UvcCaptureThread(camera_index, self.width, self.height, requested_fps, UVC_RECONNECT_SECONDS, self, frame_consumer=processing_worker.submit_frame, capture_mode=capture_mode, camera_device_id=camera_info['device_id'], camera_name=camera_info['name'])
         worker.frame_seen.connect(self.handle_uvc_frame_seen)
@@ -218,12 +218,12 @@ class UvcAlgorithmPageMixin:
         processing_worker.start()
         worker.start()
 
-    def stop_uvc_processing_worker(self, wait_ms=5000):
+    def stop_uvc_processing_worker(self, wait_ms=100):
         worker = self.uvc_processing_worker
         if worker is None:
             return True
         worker.stop()
-        if worker.isRunning() and (not worker.wait(wait_ms)):
+        if not worker.wait(wait_ms):
             return False
         self.uvc_processing_worker = None
         return True
@@ -254,6 +254,14 @@ class UvcAlgorithmPageMixin:
             self.uvc_record_stop_btn.setEnabled(False)
             self.uvc_status.setText('UVC processing thread is stopping...')
             return False
+        self.finish_uvc_camera_stop()
+        if was_running and log_message:
+            self.log.append('Camera stopped')
+        return True
+
+    def finish_uvc_camera_stop(self):
+        restart = self.uvc_restart_when_stopped
+        self.uvc_restart_when_stopped = False
         self.uvc_start_btn.setEnabled(True)
         self.uvc_stop_btn.setEnabled(False)
         self.uvc_capture_btn.setEnabled(False)
@@ -261,9 +269,8 @@ class UvcAlgorithmPageMixin:
         self.uvc_record_stop_btn.setEnabled(False)
         self.uvc_actual_fps = 0.0
         self.uvc_status.setText('Camera stopped')
-        if was_running and log_message:
-            self.log.append('Camera stopped')
-        return True
+        if restart and self.current_function_index() == len(self.FUNCTIONS) - 1:
+            QTimer.singleShot(0, self.start_uvc_camera)
 
     def switch_uvc_camera(self, _combo_index):
         if self.uvc_worker is not None:
@@ -285,7 +292,7 @@ class UvcAlgorithmPageMixin:
         self.uvc_status.setText(message)
 
     def handle_uvc_stream_interrupted(self, message):
-        if self.sender() is not self.uvc_worker:
+        if self._closing or self.sender() is not self.uvc_worker:
             return
         self.log.append(f'UVC Algorithm Compare automatically stopped: {message}')
         if self.stop_uvc_camera(log_message=False):
@@ -294,59 +301,21 @@ class UvcAlgorithmPageMixin:
     def handle_uvc_worker_finished(self):
         if self.sender() is not self.uvc_worker:
             return
-        self.stop_uvc_recording(reason='Camera capture thread finished')
-        restart = self.uvc_restart_when_stopped
-        close_pending = self.uvc_close_pending
-        self.uvc_restart_when_stopped = False
+        self.stop_uvc_recording(reason='Camera capture thread finished', wait_ms=0)
         self.uvc_worker = None
         self.close_uvc_video_window('UVC Algorithm Compare')
-        self.stop_uvc_processing_worker()
         self.uvc_watchdog_timer.stop()
-        self.uvc_start_btn.setEnabled(True)
-        self.uvc_stop_btn.setEnabled(False)
-        self.uvc_capture_btn.setEnabled(False)
-        self.uvc_record_start_btn.setEnabled(False)
-        self.uvc_record_stop_btn.setEnabled(False)
-        self.uvc_actual_fps = 0.0
-        self.uvc_status.setText('Camera stopped')
-        if close_pending:
-            self.uvc_close_pending = False
-            QTimer.singleShot(0, self.close)
-        elif restart and self.current_function_index() == len(self.FUNCTIONS) - 1:
-            QTimer.singleShot(0, self.start_uvc_camera)
+        if self.stop_uvc_processing_worker():
+            self.finish_uvc_camera_stop()
+        else:
+            self.uvc_status.setText('UVC processing thread is stopping...')
 
-    def force_close_after_uvc_timeout(self):
-        if not self.uvc_close_pending:
+    def handle_uvc_processing_finished(self):
+        if self.sender() is not self.uvc_processing_worker:
             return
-        worker = self.uvc_worker
-        if worker is not None and worker.isRunning():
-            worker.terminate()
-            if not worker.wait(500):
-                QTimer.singleShot(500, self.force_close_after_uvc_timeout)
-                return
-        self.uvc_worker = None
-        self.stop_uvc_processing_worker(wait_ms=500)
-        self.uvc_close_pending = False
-        QTimer.singleShot(0, self.close)
-
-    def force_close_after_dual_uvc_timeout(self):
-        if not self.dual_uvc_close_pending:
-            return
-        self.dual_uvc_display_timer.stop()
-        still_running = False
-        for worker in self.dual_uvc_workers():
-            if worker is not None and worker.isRunning():
-                worker.terminate()
-                if not worker.wait(500):
-                    still_running = True
-        if still_running:
-            QTimer.singleShot(500, self.force_close_after_dual_uvc_timeout)
-            return
-        for key in self.CAMERA_KEYS:
-            self.dual_uvc_set('worker', key, None)
-        self.stop_dual_uvc_recording(reason='Application closing', wait_ms=500)
-        self.dual_uvc_close_pending = False
-        QTimer.singleShot(0, self.close)
+        self.uvc_processing_worker = None
+        if self.uvc_worker is None:
+            self.finish_uvc_camera_stop()
 
     def check_uvc_stream(self):
         worker = self.uvc_worker
@@ -390,7 +359,7 @@ class UvcAlgorithmPageMixin:
         processing_worker.submit(frame, config)
 
     def handle_uvc_processed_frame(self, payload):
-        if self.sender() is not self.uvc_processing_worker:
+        if self._closing or self.sender() is not self.uvc_processing_worker:
             return
         if payload['revision'] != self.uvc_processing_revision:
             return
@@ -457,7 +426,7 @@ class UvcAlgorithmPageMixin:
         self.uvc_status.setText(f'Frame processing error: {message}')
 
     def handle_uvc_processing_failed(self, payload):
-        if self.sender() is not self.uvc_processing_worker:
+        if self._closing or self.sender() is not self.uvc_processing_worker:
             return
         if payload.get('revision') != self.uvc_processing_revision:
             return

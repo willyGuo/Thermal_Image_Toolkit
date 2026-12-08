@@ -49,8 +49,6 @@ class UvcCaptureThread(QThread):
         self._camera_info_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._reconnect_event = threading.Event()
-        self._capture_lock = threading.Lock()
-        self._capture = None
 
     def stop(self):
         self._stop_event.set()
@@ -73,14 +71,8 @@ class UvcCaptureThread(QThread):
         with self._camera_info_lock:
             return self.camera_index, self.camera_name
 
-    def _set_capture(self, capture):
-        with self._capture_lock:
-            self._capture = capture
-
-    def _clear_capture(self, capture):
-        with self._capture_lock:
-            if self._capture is capture:
-                self._capture = None
+    @staticmethod
+    def _release_capture(capture):
         try:
             capture.release()
         except Exception:
@@ -223,7 +215,7 @@ class UvcCaptureThread(QThread):
 
                 if capture is None or not capture.isOpened():
                     if capture is not None:
-                        self._clear_capture(capture)
+                        self._release_capture(capture)
                         capture = None
                     if stream_started:
                         message = (
@@ -245,7 +237,6 @@ class UvcCaptureThread(QThread):
                         break
                     continue
 
-                self._set_capture(capture)
                 if not sys.platform.startswith("win") and hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
                     capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 if not sys.platform.startswith("win") and hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
@@ -264,7 +255,7 @@ class UvcCaptureThread(QThread):
                         f"{camera_name} negotiated {actual_fourcc!r}, "
                         f"expected {UVC_CAPTURE_FOURCC}; retrying..."
                     )
-                    self._clear_capture(capture)
+                    self._release_capture(capture)
                     capture = None
                     if self.capture_mode == "auto_detect":
                         next_auto_mode = "generic_auto"
@@ -357,7 +348,7 @@ class UvcCaptureThread(QThread):
                     if self._stop_event.wait(0.03):
                         break
 
-                self._clear_capture(capture)
+                self._release_capture(capture)
                 capture = None
                 if not self._stop_event.is_set():
                     self._stop_event.wait(0.25)
@@ -365,4 +356,4 @@ class UvcCaptureThread(QThread):
             if self.fps_logger is not None:
                 self.fps_logger.close()
             if capture is not None:
-                self._clear_capture(capture)
+                self._release_capture(capture)

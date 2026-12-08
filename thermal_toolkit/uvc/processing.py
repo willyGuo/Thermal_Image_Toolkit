@@ -75,18 +75,10 @@ class UvcProcessingThread(QThread):
         self._condition = threading.Condition()
         self._pending = None
         self._config = None
-        self._config_revision = None
         self._stop_requested = False
-        self._clahe_cache = {}
-        self._fieldscale_states = {}
 
     def set_config(self, config):
         with self._condition:
-            revision = None if config is None else config.get("revision")
-            if revision != self._config_revision:
-                self._clahe_cache.clear()
-                self._fieldscale_states.clear()
-                self._config_revision = revision
             self._config = config
             self._pending = None
 
@@ -112,6 +104,9 @@ class UvcProcessingThread(QThread):
             self._condition.notify_all()
 
     def run(self):
+        revision = None
+        clahe_cache = {}
+        fieldscale_states = {}
         while True:
             with self._condition:
                 while self._pending is None and not self._stop_requested:
@@ -120,12 +115,16 @@ class UvcProcessingThread(QThread):
                     return
                 frame, config = self._pending
                 self._pending = None
+            if config["revision"] != revision:
+                revision = config["revision"]
+                clahe_cache.clear()
+                fieldscale_states.clear()
             try:
                 payload = process_uvc_pipeline_frame(
                     frame,
                     config,
-                    clahe_cache=self._clahe_cache,
-                    fieldscale_states=self._fieldscale_states,
+                    clahe_cache=clahe_cache,
+                    fieldscale_states=fieldscale_states,
                 )
             except Exception as exc:
                 self.frame_failed.emit(

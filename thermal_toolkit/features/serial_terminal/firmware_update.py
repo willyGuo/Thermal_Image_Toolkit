@@ -4,7 +4,10 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event, Timer
 
+DFU_IMAGE_TIMEOUT = 600
+DFU_COMPLETION_TIMEOUT = 90
 DFU_USB_ID = "07b4:0109"
 DFU_ENTER_COMMAND = "EXEC firmware ENTER DFU"
 DFU_DOWNLOAD_PROGRESS = re.compile(rb"Download\s+\[[^\]\r\n]*\]\s*\d+%\s+(\d+)\s+bytes")
@@ -110,18 +113,40 @@ def _run_dfu(bundle, args, *, cwd=None, timeout=None, download_progress=None):
     pending = b""
     last_written = -1
     with subprocess.Popen(argv, **options) as process:
-        while chunk := process.stdout.read1(4096):
-            output.extend(chunk)
-            pending += chunk
-            consumed = 0
-            for match in DFU_DOWNLOAD_PROGRESS.finditer(pending):
-                written = int(match[1])
-                if written > last_written:
-                    download_progress(written)
-                    last_written = written
-                consumed = match.end()
-            pending = pending[consumed:][-512:]
-        code = process.wait()
+        expired = Event()
+
+        def kill_on_timeout():
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    return
+                expired.set()
+
+        watchdog = None
+        if timeout is not None:
+            watchdog = Timer(timeout, kill_on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+        try:
+            while chunk := process.stdout.read1(4096):
+                output.extend(chunk)
+                pending += chunk
+                consumed = 0
+                for match in DFU_DOWNLOAD_PROGRESS.finditer(pending):
+                    written = int(match[1])
+                    if written > last_written:
+                        download_progress(written)
+                        last_written = written
+                    consumed = match.end()
+                pending = pending[consumed:][-512:]
+            code = process.wait()
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+                watchdog.join()
+    if expired.is_set():
+        raise subprocess.TimeoutExpired(argv, timeout, output=bytes(output))
     return code, output.decode("utf-8", errors="replace")
 
 
@@ -165,15 +190,25 @@ def flash_bundle(bundle, devices, progress):
 
             # The shipped Windows utility receives ASCII image arguments even in a Unicode folder.
             relative_image = image.path.relative_to(bundle.utility.parent)
-            code, output = _run_dfu(bundle, [*prefix, "-a", str(image.alt), "-D", str(relative_image)],
-                                    download_progress=download_progress)
+            try:
+                code, output = _run_dfu(
+                    bundle, [*prefix, "-a", str(image.alt), "-D", str(relative_image)],
+                    timeout=DFU_IMAGE_TIMEOUT, download_progress=download_progress,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"DFU timed out writing {image.key} after {exc.timeout:g} seconds.") from exc
             if code:
                 raise RuntimeError(f"DFU failed at {image.key} ({code}). {output.strip()[-1000:]}")
             completed += image.size
             progress(min(completed, total - 1), total, f"{message} (100%)")
         progress(total - 1, total, "Saving the firmware version and restarting the device.")
-        code, output = _run_dfu(bundle, [*prefix, "-a", "update_done", "-D", marker.name, "-R"],
-                                cwd=marker.parent)
+        try:
+            code, output = _run_dfu(
+                bundle, [*prefix, "-a", "update_done", "-D", marker.name, "-R"],
+                cwd=marker.parent, timeout=DFU_COMPLETION_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"DFU completion was not confirmed within {exc.timeout:g} seconds.") from exc
         if code:
             raise RuntimeError(f"DFU completion failed ({code}). {output.strip()[-1000:]}")
     progress(total, total, "Firmware written. Reconnect Virtual COM when it reappears.")

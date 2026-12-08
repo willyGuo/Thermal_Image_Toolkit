@@ -193,6 +193,8 @@ class DualUvcPageMixin:
         self.dual_uvc_record_stop_btn.setEnabled(recording)
 
     def start_dual_uvc_cameras(self, _checked=False):
+        if self._closing:
+            return
         if cv2 is None:
             QMessageBox.critical(self, 'Camera Error', 'OpenCV not installed. pip install opencv-python')
             return
@@ -278,7 +280,7 @@ class DualUvcPageMixin:
             self.dual_uvc_get('status', key).setText(message)
 
     def handle_dual_uvc_stream_interrupted(self, message):
-        if self.dual_uvc_sender_key() is None:
+        if self._closing or self.dual_uvc_sender_key() is None:
             return
         self.log.append(f'UVC comparison automatically stopped: {message}')
         self.stop_dual_uvc_cameras(log_message=False)
@@ -336,15 +338,12 @@ class DualUvcPageMixin:
             return
         self.dual_uvc_set('worker', key, None)
         self.dual_uvc_get('status', key).setText(f'Camera {key.upper()} stopped')
-        self.stop_dual_uvc_recording(reason='A UVC capture thread finished')
+        self.stop_dual_uvc_recording(reason='A UVC capture thread finished', wait_ms=0)
         self.update_dual_uvc_button_states()
         if all(worker is None for worker in self.dual_uvc_workers()):
             self.close_uvc_video_window('Dual UVC Compare')
             self.dual_uvc_display_timer.stop()
-            if self.dual_uvc_close_pending:
-                self.dual_uvc_close_pending = False
-                QTimer.singleShot(0, self.close)
-            elif self.dual_uvc_restart_when_stopped:
+            if self.dual_uvc_restart_when_stopped:
                 self.dual_uvc_restart_when_stopped = False
                 QTimer.singleShot(0, self.start_dual_uvc_cameras)
 

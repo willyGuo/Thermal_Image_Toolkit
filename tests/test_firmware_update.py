@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from thermal_toolkit.core.qt import QApplication
 from thermal_toolkit.features.serial_terminal import page as terminal
 from thermal_toolkit.features.serial_terminal.firmware_update import (
-    DFU_ENTER_COMMAND, _run_dfu, flash_bundle, parse_dfu_devices, read_bundle,
+    DFU_COMPLETION_TIMEOUT, DFU_ENTER_COMMAND, DFU_IMAGE_TIMEOUT, _run_dfu, flash_bundle, parse_dfu_devices, read_bundle,
 )
 from thermal_toolkit.features.serial_terminal.protocol import EVENT, RESPONSE, encode_frame
 from test_serial_terminal import FakePort, PortInfo
@@ -123,6 +123,44 @@ Found Runtime: [07b4:0109] ver=0200, devnum=12, cfg=1, intf=0, path="1-1", alt=0
         self.assertTrue(all(args[:2] == ["-p", "1-2.3"] for args in calls))
         self.assertEqual(calls[-1][-1], "-R")
         self.assertEqual(updates[-1][:2], (6, 6))
+
+    def test_streaming_timeout_kills_a_silent_subprocess(self):
+        bundle = read_bundle(self.folder, app_only=True)
+        real_popen = subprocess.Popen
+        processes = []
+
+        def launch(_argv, **options):
+            process = real_popen([sys.executable, "-c", "import time; time.sleep(20)"], **options)
+            processes.append(process)
+            return process
+
+        with patch("thermal_toolkit.features.serial_terminal.firmware_update.subprocess.Popen", launch):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _run_dfu(bundle, ["-D", "rootfs"], timeout=0.3, download_progress=lambda _: None)
+        self.assertIsNotNone(processes[0].returncode)
+
+    def test_flash_timeout_prevents_success_and_leaves_failed_image_unfinalized(self):
+        bundle = read_bundle(self.folder, app_only=True)
+        for failed_alt in ("4", "update_done"):
+            with self.subTest(alt=failed_alt):
+                progress = []
+                calls = []
+
+                def run(_bundle, args, *, timeout, **_):
+                    alt = args[3]
+                    calls.append((alt, timeout))
+                    if alt == failed_alt:
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    return 0, ""
+
+                with patch("thermal_toolkit.features.serial_terminal.firmware_update._run_dfu", run):
+                    with self.assertRaisesRegex(RuntimeError, "timed out writing rootfs|completion was not confirmed"):
+                        flash_bundle(bundle, DEVICE, lambda *update: progress.append(update))
+                expected = [("4", DFU_IMAGE_TIMEOUT)]
+                if failed_alt == "update_done":
+                    expected.append(("update_done", DFU_COMPLETION_TIMEOUT))
+                self.assertEqual(calls, expected)
+                self.assertTrue(all(current < total for current, total, _ in progress))
 
     def test_streaming_progress_handles_split_carriage_return_records(self):
         bundle = read_bundle(self.folder, app_only=True)

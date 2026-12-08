@@ -759,6 +759,7 @@ class SerialTerminalPage(QWidget):
                 and self.file_transfer.maximum >= TDC_TABLE_BYTES
             )
             self.tdc_dialog.chunk = self.file_transfer.chunk
+            self.tdc_dialog.capture_component = value.get("tdc_capture_component") is True
             self.device.set_action_supported("TDC", self.tdc_supported)
             self.bpr_dimensions = (
                 dimensions if value.get("bpr_capture") is True and "dpc" in self.file_transfer.targets

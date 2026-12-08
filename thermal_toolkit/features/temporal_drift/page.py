@@ -20,7 +20,6 @@ class TemporalDriftPageMixin:
         self._drift_result = None
         self._drift_result_source = None
         self._drift_needs_analysis = False
-        self._drift_closing = False
         self.drift_folder = PathRow("folder", dialog_title="Select RAW Folder for Temporal Drift Analysis")
         f.addRow("RAW Folder", self.drift_folder)
         f.labelForField(self.drift_folder).setToolTip(TEMPORAL_DRIFT_FIELD_HELP["folder"])
@@ -99,11 +98,11 @@ class TemporalDriftPageMixin:
             self.run_btn.setEnabled(False)
             self.current_original = self.current_result = None
             self.preview_result.set_array(None)
-            if self._drift_needs_analysis and not self._drift_closing:
+            if self._drift_needs_analysis and not self._closing:
                 self.drift_preview_timer.start()
 
     def auto_preview_drift(self):
-        if (self._drift_closing or not self.drift_page_active()
+        if (self._closing or not self.drift_page_active()
                 or not self._drift_needs_analysis or self._drift_worker is not None):
             return
         self._drift_needs_analysis = False
@@ -117,18 +116,18 @@ class TemporalDriftPageMixin:
         worker.start()
 
     def update_drift_progress(self, request_id, processed, total, valid, skipped):
-        if request_id == self._drift_request_id and not self._drift_closing:
+        if request_id == self._drift_request_id and not self._closing:
             self.drift_status.setText(f"Analyzing {processed:,} / {total:,} files | valid {valid:,} | skipped {skipped:,}")
 
     def receive_drift_result(self, request_id, result):
-        if request_id != self._drift_request_id or self._drift_closing:
+        if request_id != self._drift_request_id or self._closing:
             return
         self._drift_result = result
         self._drift_result_source = self.drift_source_key()
         self.show_drift_result()
 
     def drift_analysis_failed(self, request_id, message):
-        if request_id == self._drift_request_id and not self._drift_closing:
+        if request_id == self._drift_request_id and not self._closing:
             self.drift_status.setText("Analysis error: " + message)
             if self.drift_page_active():
                 self.run_btn.setEnabled(False)
@@ -139,7 +138,7 @@ class TemporalDriftPageMixin:
             self._drift_worker = None
         worker.deleteLater()
         if (self._drift_needs_analysis and self.drift_page_active()
-                and not self._drift_closing and not self.drift_preview_timer.isActive()):
+                and not self._closing and not self.drift_preview_timer.isActive()):
             self.drift_preview_timer.start()
 
     def show_drift_result(self):
