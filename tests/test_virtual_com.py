@@ -488,9 +488,10 @@ class QtProtocolTests(unittest.TestCase):
                 ("ffc_startup_enable", "FFC", 0, 1),
                 ("ffc_shading_enable", "FFC", 0, 1),
                 ("fps", "Liveview", 1, 30),
-                ("output_mode", "Liveview", 0, 1),
             )
         ]
+        settings.append(dict(key="output_mode", group="Liveview", value="1", min=0, max=1,
+                             step=1, apply="restart_disconnect"))
         device.refresh.click()
         self.response(5, {"ok": True, "settings": settings})
         device.group.setCurrentText("FFC")
@@ -501,7 +502,8 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(device.choice.currentText(), "Off")
         device.group.setCurrentText("Liveview")
         self.assertEqual([device.key.itemData(i) for i in range(device.key.count())],
-                         ["fps", "output_mode"])
+                         ["fps"])
+        self.assertNotIn("output_mode", device.saved_cfg_settings())
 
     def test_liveview_fps_offers_and_writes_only_30_or_60(self):
         self.handshake()
@@ -1574,8 +1576,8 @@ class QtProtocolTests(unittest.TestCase):
         files.set_expanded(False)
         self.handshake()
         device.load_schema([{
-            "key": "output_mode", "group": "Liveview", "value": "0",
-            "min": 0, "max": 1, "step": 1, "apply": "restart_disconnect",
+            "key": "pseudo_color_mode", "group": "Display", "value": "0",
+            "min": 0, "max": 3, "step": 1, "apply": "frame",
         }])
         files.type_combo.setCurrentIndex(files.type_combo.findData("nuc_kb"))
         files.transfer_state("Receiving tables", 40, True, True)

@@ -58,7 +58,7 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 
 在 BPR 或 NUC 子視窗按 **Cancel** 或 **Close** 關閉時，Toolkit 也會保存已修改的有效參數。下次開啟會帶入這些值。
 
-手動按 **Read All** 或在 Console 送出 `LIST system settings` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。`LIST <module> settings` 只在 Console 顯示指定模組。在 NT533 v4.1.6，Schema 包含 46 項保存設定與 Gamma／快門兩項 runtime-only 設定。
+手動按 **Read All** 或在 Console 送出 `LIST system settings` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。`LIST <module> settings` 只在 Console 顯示指定模組。設定清單包含可儲存的 CFG 參數與 Gamma／快門兩項即時設定。
 
 接收由 `QSerialPort.readyRead` 事件驅動，binary frame 依長度與 CRC 分離，RAW 不送進文字解碼器。磁碟工作在固定大小背景佇列執行。每張完成 sequence／長度／CRC 檢查、flush/fsync、RAW rename 與 metadata 保存後，才回 ACK OK。未完成檔用 `.raw.part`，失敗清理並回 ERROR；不覆蓋既有檔案。20 秒沒有 RAW／完成事件會中斷連線，須重連 COM。控制用 timer 僅處理逾時及擷取期間的 STATUS 更新，沒有接收 polling。
 

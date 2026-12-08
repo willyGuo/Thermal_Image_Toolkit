@@ -10,8 +10,8 @@ from thermal_toolkit.features.serial_terminal.commands import (
 
 class CommandVocabularyTests(unittest.TestCase):
     def test_cfg_parameters_use_only_module_paths(self):
-        self.assertEqual(len(CFG_KEYS), 46)
-        self.assertEqual(sum(map(len, CFG_PATHS.values())), 46)
+        self.assertEqual(len(CFG_KEYS), 45)
+        self.assertEqual(sum(map(len, CFG_PATHS.values())), 45)
         for key, (module, parameter) in CFG_KEYS.items():
             for action in ("GET", "SET"):
                 value = "1" if action == "SET" else None
@@ -44,7 +44,8 @@ class CommandVocabularyTests(unittest.TestCase):
         for text in ("LIST", "HELP", "STATUS", "GET fps", "SET fps 60", "GAMMA 1", "SHUTTER OPEN",
                      "NUC START", "NUC CAPTURE LOW", "NUC FINISH HIGH", "NUC CANCEL", "SNAPSHOT all",
                      "RECORD START original 12 BPR", "RECORD STOP", "FFC RUN", "FFC RUN RAW", "FFC SHADING",
-                     "LIVEVIEW RESTART", "FIRMWARE ENTER_DFU", "HELLO extra"):
+                     "LIVEVIEW RESTART", "FIRMWARE ENTER_DFU", "HELLO extra",
+                     "GET liveview output_mode", "SET liveview output_mode 1"):
             with self.subTest(text=text):
                 self.assertEqual(decode_command(text).kind, "other")
 

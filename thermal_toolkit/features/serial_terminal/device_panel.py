@@ -63,7 +63,7 @@ def _setting_group(item):
 
 
 def _is_switch(item):
-    return item["key"] != "output_mode" and (item["min"], item["max"], item["step"]) == (0, 1, 1)
+    return (item["min"], item["max"], item["step"]) == (0, 1, 1)
 
 
 class _GroupSectionDelegate(QStyledItemDelegate):
@@ -333,6 +333,8 @@ class DevicePanel(QWidget):
         for item in descriptors:
             if not isinstance(item, dict) or not isinstance(item.get("key"), str):
                 raise ValueError("Invalid device settings schema")
+            if item["key"] == "output_mode":  # Retired setting still listed by older firmware.
+                continue
             if item["key"] not in CFG_KEYS and item["key"] not in RUNTIME_GROUPS:
                 raise ValueError("Unknown device setting")
             for field in ("value", "min", "max", "step", "group", "apply"):
@@ -459,9 +461,7 @@ class DevicePanel(QWidget):
         options = None
         if _is_switch(item):
             options = [("Off", "0"), ("On", "1")]
-        if key == "output_mode":
-            options = [("USB UVC + Virtual COM", "0"), ("RTSP (Virtual COM unavailable)", "1")]
-        elif key == "fps":
+        if key == "fps":
             options = [(f"{fps} FPS", str(fps)) for fps in UVC_FPS_OPTIONS
                        if item["min"] <= fps <= item["max"]]
         elif key == "pseudo_color_mode":
@@ -494,8 +494,7 @@ class DevicePanel(QWidget):
                  "immediate": "Saved to CFG; applied immediately.",
                  "runtime_only": "Applied immediately. Liveview Restart reloads Gamma from the ISP CFG.",
                  "next_start": "Saved to CFG; used on the next Liveview start.",
-                 "restart": "Saved to CFG; restart Liveview to apply.",
-                 "restart_disconnect": "Saved to CFG; changing output mode requires restart and may remove Virtual COM."}
+                 "restart": "Saved to CFG; restart Liveview to apply."}
         if key == "shutter":
             self.apply_hint.setText("Controls the shutter now. Read refreshes the reported GPIO state.")
         else:
@@ -545,9 +544,6 @@ class DevicePanel(QWidget):
             if value in ("open", "closed"):
                 self.command.emit(setting_command("SET", key, "OPEN" if value == "open" else "CLOSE"))
             return
-        if key == "output_mode" and value == "1":
-            if QMessageBox.question(self, "Switch to RTSP", "After restarting, Virtual COM will be unavailable. Use UART to switch back to UVC. Save this setting?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                return
         self.command.emit(setting_command("SET", key, value))
 
     def _capture(self, command):

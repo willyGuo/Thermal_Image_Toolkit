@@ -8,7 +8,7 @@ from dataclasses import dataclass
 CFG_PATHS = {
     "liveview": {
         "fps": "fps",
-        "output_mode": "output_mode", "mirror": "liveview_mirror",
+        "mirror": "liveview_mirror",
         "pseudo_color_mode": "pseudo_color_mode", "startup_skip_frames": "startup_skip_frames",
         "runtime_skip_frames": "runtime_skip_frames",
     },
