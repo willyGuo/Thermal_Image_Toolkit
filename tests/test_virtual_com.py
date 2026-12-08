@@ -610,6 +610,61 @@ class QtProtocolTests(unittest.TestCase):
         device.update_shutter("open")
         self.assertEqual(list(device.schema), ["agc_weighted_clip_limit"])
 
+    def test_tdc_reference_temperature_settings_send_independent_values(self):
+        self.handshake()
+        device = self.page.device
+        device.refresh.click()
+        sensor_key = "tdc_sensor_reference_temperature_c"
+        lens_key = "tdc_lens_reference_temperature_c"
+        settings = [
+            {"key": key, "group": "TDC", "value": value,
+             "min": -40.0, "max": 125.0, "step": 0.1, "apply": "immediate"}
+            for key, value in ((sensor_key, "25.0"), (lens_key, "32.5"))
+        ]
+        self.response(5, {"ok": True, "settings": settings})
+        self.assertEqual(device.group.currentText(), "TDC")
+        self.assertEqual(device.key.currentText(), "Sensor Reference Temperature (°C)")
+        self.assertIn("background TDC update", device.apply_hint.text())
+        self.assertEqual(device.value.value(), 25.0)
+        self.assertEqual(device.value.decimals(), 1)
+        device.value.setValue(-10.5)
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET tdc sensor_reference_temperature_c -10.5\r\n")
+        self.response(6, {"ok": True, "key": sensor_key, "value": "-10.5", "apply": "immediate", "persistent": True})
+        self.assertEqual(self.page.port.writes[-1], b"@7 LIST system settings\r\n")
+        settings[0]["value"] = "-10.5"
+        self.response(7, {"ok": True, "settings": settings})
+        device.key.setCurrentIndex(device.key.findData(lens_key))
+        self.assertEqual(device.key.currentText(), "Lens Reference Temperature (°C)")
+        self.assertEqual(device.value.value(), 32.5)
+        device.value.setValue(30.5)
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@8 SET tdc lens_reference_temperature_c 30.5\r\n")
+        self.response(8, {"ok": True, "key": lens_key, "value": "30.5", "apply": "immediate", "persistent": True})
+        self.assertEqual(device.saved_cfg_settings(), {sensor_key: "-10.5", lens_key: "30.5"})
+
+    def test_tdc_component_switches_send_independent_commands(self):
+        self.handshake()
+        device = self.page.device
+        sensor_key, lens_key = "tdc_sensor_enable", "tdc_lens_enable"
+        settings = [dict(key=key, group="TDC", value="1", min=0, max=1, step=1, apply="immediate")
+                    for key in (sensor_key, lens_key)]
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": settings})
+        self.assertEqual(device.key.currentText(), "Sensor TDC")
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET tdc sensor_enable 0\r\n")
+        self.response(6, dict(ok=True, key=sensor_key, value="0", apply="immediate"))
+        settings[0]["value"] = "0"
+        self.response(7, {"ok": True, "settings": settings})
+        device.key.setCurrentIndex(device.key.findData(lens_key))
+        self.assertEqual(device.key.currentText(), "Lens TDC")
+        self.assertEqual(device.choice.currentData(), "1")
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@8 SET tdc lens_enable 0\r\n")
+
     def test_bad_crc_nacks_and_stale_worker_ack_after_disconnect_ignored(self):
         self.handshake()
         p = self.page

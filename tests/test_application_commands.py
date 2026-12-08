@@ -10,8 +10,8 @@ from thermal_toolkit.features.serial_terminal.commands import (
 
 class CommandVocabularyTests(unittest.TestCase):
     def test_cfg_parameters_use_only_module_paths(self):
-        self.assertEqual(len(CFG_KEYS), 43)
-        self.assertEqual(sum(map(len, CFG_PATHS.values())), 43)
+        self.assertEqual(len(CFG_KEYS), 46)
+        self.assertEqual(sum(map(len, CFG_PATHS.values())), 46)
         for key, (module, parameter) in CFG_KEYS.items():
             for action in ("GET", "SET"):
                 value = "1" if action == "SET" else None
@@ -35,10 +35,10 @@ class CommandVocabularyTests(unittest.TestCase):
             command = decode_command(text)
             self.assertEqual(command.text, text)
             self.assertEqual(command.kind, kind)
-            self.assertEqual(command.timeout, 20 if kind == "nuc_capture" else
-                             120 if kind.startswith("nuc_") or kind in ("ffc", "ffc_raw") else 10)
+            default_timeout = 120 if kind.startswith("nuc_") or kind in ("ffc", "ffc_raw") else 10
+            self.assertEqual(command.timeout, {"nuc_capture": 20, "tdc_capture": 45}.get(kind, default_timeout))
             self.assertEqual(decode_command(text + " extra" * (maximum - len(arguments) + 1)).kind, "other")
-        self.assertEqual(len(EXEC_OPERATIONS), 12)
+        self.assertEqual(len(EXEC_OPERATIONS), 14)
 
     def test_retired_commands_are_not_decoded_as_operations(self):
         for text in ("LIST", "HELP", "STATUS", "GET fps", "SET fps 60", "GAMMA 1", "SHUTTER OPEN",

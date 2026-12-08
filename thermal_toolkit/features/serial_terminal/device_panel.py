@@ -33,6 +33,10 @@ SETTING_LABELS = {
     "gamma": "Gamma",
     "shutter": "Position",
     "shutter_interval_sec": "Periodic FFC Interval (s)",
+    "tdc_sensor_enable": "Sensor TDC",
+    "tdc_lens_enable": "Lens TDC",
+    "tdc_sensor_reference_temperature_c": "Sensor Reference Temperature (°C)",
+    "tdc_lens_reference_temperature_c": "Lens Reference Temperature (°C)",
     "raw_temporal_denoise_legacy_enable": "Enable",
     "raw_temporal_denoise_spatial_enable": "Enable",
     "raw_temporal_denoise_spatial_kernel_size": "Mean Filter Size",
@@ -59,6 +63,7 @@ def _is_switch(item):
 class DevicePanel(QWidget):
     command = pyqtSignal(str)
     nuc_calibration_requested = pyqtSignal()
+    tdc_calibration_requested = pyqtSignal()
     bpr_calibration_requested = pyqtSignal()
     firmware_update_requested = pyqtSignal()
 
@@ -71,7 +76,7 @@ class DevicePanel(QWidget):
         self.ready = False
         self.capture_active = False
         self.control_pending = False
-        self.unsupported_actions = {"NUC", "BPR", "FIRMWARE", FFC_RAW_COMMAND, *TEMPERATURE_COMMANDS}
+        self.unsupported_actions = {"NUC", "BPR", "TDC", "FIRMWARE", FFC_RAW_COMMAND, *TEMPERATURE_COMMANDS}
         self.action_buttons = {}
         self.read_status = self._action_button("Read Status", "GET system status")
 
@@ -167,12 +172,14 @@ class DevicePanel(QWidget):
         form.addRow(self.capture_status)
 
         calibration = CollapsibleGroupBox("Calibration")
+        calibration.setObjectName("terminalCalibration")
         layout = QGridLayout(calibration)
         layout.addWidget(self._action_button("Calibrate BPR", "BPR", "captureButton"), 0, 0, 1, 2)
-        layout.addWidget(self._action_button("Calibrate NUC", "NUC", "startButton"), 1, 0, 1, 2)
-        layout.addWidget(self._action_button("Run FFC", "EXEC ffc RUN", "primaryButton"), 2, 0)
-        layout.addWidget(self._action_button("FFC Shading", "EXEC ffc SHADING", "primaryButton"), 2, 1)
-        layout.addWidget(self._action_button("Run FFC + Save RAW", FFC_RAW_COMMAND, "primaryButton"), 3, 0, 1, 2)
+        layout.addWidget(self._action_button("Calibrate TDC", "TDC", "tdcCalibrationButton"), 1, 0, 1, 2)
+        layout.addWidget(self._action_button("Calibrate NUC", "NUC", "startButton"), 2, 0, 1, 2)
+        layout.addWidget(self._action_button("Run FFC", "EXEC ffc RUN", "snapshotButton"), 3, 0)
+        layout.addWidget(self._action_button("FFC Shading", "EXEC ffc SHADING", "snapshotButton"), 3, 1)
+        layout.addWidget(self._action_button("Run FFC + Save RAW", FFC_RAW_COMMAND, "snapshotButton"), 4, 0, 1, 2)
         layout.setColumnStretch(0, 1)
         layout.setColumnStretch(1, 1)
 
@@ -455,6 +462,11 @@ class DevicePanel(QWidget):
             self.apply_hint.setText("Controls the shutter now. Read refreshes the reported GPIO state.")
         else:
             hint = hints.get(item["apply"], str(item["apply"]))
+            if item["apply"] == "immediate" and key in (
+                "tdc_sensor_enable", "tdc_lens_enable",
+                "tdc_sensor_reference_temperature_c", "tdc_lens_reference_temperature_c",
+            ):
+                hint = "Saved to CFG. Applies when the background TDC update completes."
             if key == "fps" and self.choice.currentIndex() < 0:
                 hint = f"The saved value is {item['value']} FPS. {hint}"
             self.apply_hint.setText(hint)
@@ -507,6 +519,9 @@ class DevicePanel(QWidget):
     def action(self, command):
         if command == "NUC":
             self.nuc_calibration_requested.emit()
+            return
+        elif command == "TDC":
+            self.tdc_calibration_requested.emit()
             return
         elif command == "BPR":
             self.bpr_calibration_requested.emit()

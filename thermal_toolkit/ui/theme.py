@@ -403,11 +403,11 @@ class ThemeMixin:
                 color: #737a84;
                 border-color: #383d44;
             }
-            QPushButton#primaryButton {
+            QPushButton#primaryButton, QPushButton#tdcCalibrationButton {
                 background-color: #3f7eae;
                 border-color: #69a5d0;
             }
-            QPushButton#primaryButton:hover {
+            QPushButton#primaryButton:hover, QPushButton#tdcCalibrationButton:hover {
                 background-color: #4d90c1;
             }
             QPushButton#startButton, QPushButton#saveButton {
@@ -453,6 +453,18 @@ class ThemeMixin:
                 background-color: #292d33;
                 color: #737a84;
                 border-color: #383d44;
+            }
+            QGroupBox#terminalCalibration QPushButton#captureButton:disabled {
+                background-color: #3b3047;
+                border-color: #4d405c;
+            }
+            QGroupBox#terminalCalibration QPushButton#tdcCalibrationButton:disabled {
+                background-color: #2b3b4a;
+                border-color: #3c4f63;
+            }
+            QGroupBox#terminalCalibration QPushButton#startButton:disabled {
+                background-color: #2c4133;
+                border-color: #3c5545;
             }
             QPushButton[buttonRole="browse"] {
                 background-color: #376f8d;

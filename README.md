@@ -28,7 +28,7 @@ python main.py
 
 支援 CDF 區間加權的 NT533 韌體會在 **Device Settings → Weighted Mapping** 提供 **CDF Band Weight**、**CDF Band Low Percentile** 和 **CDF Band High Percentile**。P90／P99、倍率 1.5 對應區間加權試算；倍率 1.0 關閉區間加權。按 **Write** 寫入裝置 CFG，**Read** 或 **Read All** 可回讀。
 
-選擇 **Communication → Serial Terminal**，連接 USB CDC COM。Toolkit 自動完成 `HELLO`；韌體回報 `command_api:2` 時，使用 `LIST system settings`、`GET system status` 及新版 Application 指令。舊韌體沿用相容格式。一般 COM／舊 echo 韌體仍可用右側 Console；沒有協定握手時，裝置設定與 RAW 擷取保持停用。
+選擇 **Communication → Serial Terminal**，連接 USB CDC COM。Toolkit 完成 `HELLO` 握手後，以 `LIST system settings` 和 `GET system status` 讀取裝置設定與狀態。一般 COM／echo 韌體可使用右側 Console。
 
 在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
 
@@ -52,9 +52,13 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 
 連上支援 BPR 擷取的 533 韌體後，可在 **Calibration** 按 **Calibrate BPR**。先按 **Start Calibration** 確認，再於黑體穩定後依設定的黑體溫度依序擷取 Low（預設 25 °C）及 High（預設 50 °C），各保存 12 張 Original RAW 至輸出目錄。Toolkit 用 Low 第一張、High 第一張及 Low 全部 12 張執行 DC Level、Responsivity 和 NETD，保存校正報告，再自動上傳 `dpc_table.bin`。支援即時載入的韌體會在存檔後重新載入 DPC。
 
+開啟 **Calibration → Calibrate TDC**，選擇 **Sensor** 或 **Lens**。固定黑體溫度，調整所選元件至低溫後按 **Capture Low**。低溫取樣完成後同一按鈕會切換為 **Capture High**，待高溫時再按第二次。每個溫點擷取 4 張 Original RAW，並顯示 Sensor／Lens 的平均溫度。Toolkit 算出所選元件的逐像素溫漂係數並自動上傳。Liveview 套用各自已啟用且有有效表的元件。
+
+在 **Device Settings → TDC**，可分別調整 Sensor／Lens 的補償開關和參考溫度。切換開關或參考溫度後，背景更新完成時會在影格間套用。
+
 在 BPR 或 NUC 子視窗按 **Cancel** 或 **Close** 關閉時，Toolkit 也會保存已修改的有效參數。下次開啟會帶入這些值。
 
-手動按 **Read All** 或在 Console 送出 `LIST system settings` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。`LIST <module> settings` 只在 Console 顯示指定模組，不覆蓋完整設定介面。Schema 包含 40 項保存設定與 Gamma／快門兩項 runtime-only 設定。
+手動按 **Read All** 或在 Console 送出 `LIST system settings` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。`LIST <module> settings` 只在 Console 顯示指定模組。在 NT533 v4.1.6，Schema 包含 46 項保存設定與 Gamma／快門兩項 runtime-only 設定。
 
 接收由 `QSerialPort.readyRead` 事件驅動，binary frame 依長度與 CRC 分離，RAW 不送進文字解碼器。磁碟工作在固定大小背景佇列執行。每張完成 sequence／長度／CRC 檢查、flush/fsync、RAW rename 與 metadata 保存後，才回 ACK OK。未完成檔用 `.raw.part`，失敗清理並回 ERROR；不覆蓋既有檔案。20 秒沒有 RAW／完成事件會中斷連線，須重連 COM。控制用 timer 僅處理逾時及擷取期間的 STATUS 更新，沒有接收 polling。
 
@@ -94,6 +98,8 @@ LIST system modules
 此功能需要板上的 SPI NOR U-Boot 支援 `dfu_update_flag` 與 `update_done`，且 Linux 已安裝 SDK 的 `fw_setenv` 與 `fw_env.config`。現有 `dfu.cfg` 的 `uenv=0` 支援自動重啟。更新 uenv 請使用現有 DFU 工具的操作流程。
 
 在 **File Transfer** 選 **FFC Shading (ffc_shading.bin)**，可用 **Receive File** 備份，或用 **Send File** 還原。檔案共 614,432 bytes，包含校正檔頭及校驗值。533 會在驗證後保存，並依現有 FFC Shading、NUC 及 TDC 設定套用。
+
+單獨上傳 TDC 表時，在 **File Transfer** 選 **Sensor TDC (DCC_value.bin)** 或 **Lens TDC (LC_value.bin)**，按 **Browse** 選擇對應的 `.bin` 後按 **Send File**。每張表為 640×480 little-endian float32，共 1,228,800 bytes。裝置驗證並保存後，Liveview 會載入該表，並依元件的補償開關決定是否套用。
 
 **Receive File** 可下載 CFG、DPC、NUC K/B 或 FFC Shading。Toolkit 驗證後存到 `virtual_com/download_YYYYMMDD_HHMMSS_<項目>`，例如 `download_20261127_165556_ffc_shading`。同名時依序加上 `_01`、`_02`。可用 **Open Last Result Folder** 開啟。
 

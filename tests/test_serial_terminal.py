@@ -145,6 +145,42 @@ class SerialTerminalTests(unittest.TestCase):
         reply(7, dict(ok=True, key=weight["key"], value="1.5", apply="frame"))
         self.assertEqual(p.device.value.value(), 1.5)
 
+    def test_calibration_button_order_and_distinct_styles(self):
+        buttons = self.page.device.action_buttons
+        grid = buttons["BPR"].parentWidget().layout()
+        for row, command in enumerate(("BPR", "TDC", "NUC")):
+            self.assertIs(grid.itemAtPosition(row, 0).widget(), buttons[command])
+        self.assertEqual(tuple(buttons[key].objectName() for key in ("BPR", "TDC", "NUC")),
+                         ("captureButton", "tdcCalibrationButton", "startButton"))
+        for command in ("EXEC ffc RUN", "EXEC ffc SHADING", terminal.FFC_RAW_COMMAND):
+            self.assertEqual(buttons[command].objectName(), self.page.device.snapshot.objectName())
+        self.assertEqual(self.page.tdc_dialog.objectName(), self.page.nuc_dialog.objectName())
+
+    def test_tdc_math_diagnostic_renders_the_device_table(self):
+        p = self.page
+        self.connect_calibration(p)
+        self.assertTrue(p.send_command("GET tdc diagnostic"))
+        self.assertEqual(p.port.writes[-1], b"@5 GET tdc diagnostic\r\n")
+        datum = dict(point=6, sensor_k=1.5, lens_k=0.75, drift_dn=4.5, expected_drift_dn=4.5,
+                     correction_dn=5, expected_dn=5, predicted_raw_dn=1995, **{"pass": True})
+        reply = dict(ok=True, diagnostic="tdc_math", synthetic=True, reference_c=25, sensor_c=30,
+                     lens_c=21, raw_in_dn=2000, passed=10, total=10, points=[datum])
+        p.port.feed(encode_frame(RESPONSE, 5, 0, 0, json.dumps(reply).encode()))
+        console = p.console.toPlainText()
+        self.assertIn("TDC CPU math (synthetic)", console)
+        self.assertRegex(console, r"6 +1\.5 +0\.75 +4\.5 +4\.5 +5 +5 +1995 +PASS")
+        self.assertIn("10/10 passed", console)
+
+        self.assertTrue(p.send_command("GET tdc diagnostic"))
+        datum.update(gfx_raw_dn=1996, **{"pass": False})
+        reply.update(gfx=True, passed=9)
+        p.port.feed(encode_frame(RESPONSE, 6, 0, 0, json.dumps(reply).encode()))
+        console = p.console.toPlainText()
+        self.assertIn("TDC GFX (synthetic)", console)
+        self.assertIn("GFX RAW", console)
+        self.assertRegex(console, r"6 +1\.5 +0\.75 +4\.5 +4\.5 +5 +5 +1995 +1996 +FAIL")
+        self.assertIn("9/10 passed", console)
+
     def test_default_connect_send_enter_and_disconnect(self):
         p = self.page
         self.assertEqual(p.port_combo.currentData(), "COM7")

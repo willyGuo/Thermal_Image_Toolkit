@@ -10,8 +10,13 @@ from thermal_toolkit.core.qt import (
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from .cfg_upload import CFG_KINDS, DPC_TABLE_BYTES, FFC_SHADING_BYTES, MAX_CFG_BYTES, NUC_TABLE_BYTES
+from .tdc_calibration import TDC_TABLE_BYTES, TDC_TARGETS, TDC_UPLOAD_KINDS
 
-SINGLE_TABLE_LABELS = {"dpc": "DPC", "ffc_shading": "FFC Shading"}
+SINGLE_TABLE_LABELS = {
+    "dpc": "DPC",
+    "ffc_shading": "FFC Shading",
+    **{kind: f"{channel} TDC" for channel, kind in TDC_TARGETS.items()},
+}
 
 
 class TableTransferPanel(CollapsibleGroupBox):
@@ -20,6 +25,7 @@ class TableTransferPanel(CollapsibleGroupBox):
     def __init__(self, parent=None):
         super().__init__("File Transfer", parent)
         self.selected_path = None
+        self.tdc_paths = {}
         self.nuc_k_path = self.nuc_b_path = None
         self.size_valid = False
         self.connected = self.blocked = self.busy = self.cfg_supported = False
@@ -39,7 +45,9 @@ class TableTransferPanel(CollapsibleGroupBox):
                             ("ISP CFG (isp_atto640_0.cfg)", "isp_cfg"),
                             ("NUC K/B (K.bin + B.bin)", "nuc_kb"),
                             ("DPC (dpc_table.bin)", "dpc"),
-                            ("FFC Shading (ffc_shading.bin)", "ffc_shading")):
+                            ("FFC Shading (ffc_shading.bin)", "ffc_shading"),
+                            ("Sensor TDC (DCC_value.bin)", TDC_TARGETS["Sensor"]),
+                            ("Lens TDC (LC_value.bin)", TDC_TARGETS["Lens"])):
             self.type_combo.addItem(label, kind)
         type_label = QLabel("File Type")
         type_label.setBuddy(self.type_combo)
@@ -121,7 +129,7 @@ class TableTransferPanel(CollapsibleGroupBox):
 
     def browse_file(self):
         kind = self.type_combo.currentData()
-        selected = self.nuc_k_path if kind == "nuc_kb" else self.selected_path
+        selected = self._selected_file(kind)
         start = str(selected.parent) if selected is not None else ""
         path, _ = QFileDialog.getOpenFileName(
             self, "Select K Table" if kind == "nuc_kb" else "Select File", start,
@@ -130,9 +138,19 @@ class TableTransferPanel(CollapsibleGroupBox):
         if path:
             self.select_file(path)
 
+    def _selected_file(self, kind):
+        if kind == "nuc_kb":
+            return self.nuc_k_path
+        if kind in TDC_UPLOAD_KINDS:
+            return self.tdc_paths.get(kind)
+        return self.selected_path
+
     def select_file(self, path):
-        if self.type_combo.currentData() == "nuc_kb":
+        kind = self.type_combo.currentData()
+        if kind == "nuc_kb":
             self.nuc_k_path = Path(path)
+        elif kind in TDC_UPLOAD_KINDS:
+            self.tdc_paths[kind] = Path(path)
         else:
             self.selected_path = Path(path)
         self.progress.setValue(0)
@@ -151,9 +169,10 @@ class TableTransferPanel(CollapsibleGroupBox):
         self.refresh_validation()
 
     def upload_source(self):
-        if self.type_combo.currentData() == "nuc_kb":
+        kind = self.type_combo.currentData()
+        if kind == "nuc_kb":
             return self.nuc_k_path, self.nuc_b_path
-        return self.selected_path
+        return self._selected_file(kind)
 
     def configure(self, capabilities):
         self.cfg_supported = capabilities.get("cfg_upload") is True
@@ -163,7 +182,7 @@ class TableTransferPanel(CollapsibleGroupBox):
         self.targets = dict(capabilities.get("cfg_targets", {}))
         table_targets = capabilities.get("table_targets")
         if capabilities.get("table_upload") is True and isinstance(table_targets, dict):
-            for kind in ("dpc", "nuc_kb", "ffc_shading"):
+            for kind in ("nuc_kb", *SINGLE_TABLE_LABELS):
                 path = table_targets.get(kind)
                 if isinstance(path, str) and path:
                     self.targets[kind] = path
@@ -179,7 +198,10 @@ class TableTransferPanel(CollapsibleGroupBox):
         available = self.connected and not self.busy and not self.blocked
         self.send_btn.setEnabled(available and supported and self.size_valid)
         source = self.targets.get(kind)
-        self.receive_btn.setEnabled(available and self.download_supported and isinstance(source, str) and bool(source))
+        self.receive_btn.setEnabled(
+            available and self.download_supported and kind not in TDC_UPLOAD_KINDS
+            and isinstance(source, str) and bool(source)
+        )
         self.type_combo.setEnabled(not self.busy)
         self.browse_btn.setEnabled(not self.busy)
         self.b_browse.setEnabled(not self.busy)
@@ -200,6 +222,8 @@ class TableTransferPanel(CollapsibleGroupBox):
             return DPC_TABLE_BYTES, f"{DPC_TABLE_BYTES:,} bytes (Novatek DPC)"
         if self.type_combo.currentData() == "ffc_shading":
             return FFC_SHADING_BYTES, f"{FFC_SHADING_BYTES:,} bytes (NT533 FFC Shading)"
+        if self.type_combo.currentData() in TDC_UPLOAD_KINDS:
+            return TDC_TABLE_BYTES, f"{TDC_TABLE_BYTES:,} bytes (640 × 480, little-endian float32)"
         return NUC_TABLE_BYTES, f"{NUC_TABLE_BYTES:,} bytes per file (640 × 480, 16-bit)"
 
     def refresh_validation(self, _index=None):
@@ -209,7 +233,7 @@ class TableTransferPanel(CollapsibleGroupBox):
         self.file_label.setText("K File" if is_nuc else "File")
         self.set_body_widget_visible(self.b_row, is_nuc)
         self.set_body_widget_visible(self.b_label, is_nuc)
-        selected = self.nuc_k_path if is_nuc else self.selected_path
+        selected = self._selected_file(kind)
         self.file_edit.setText(selected.name if selected else "")
         self.file_edit.setToolTip(str(selected) if selected else "")
         self.b_file.setText(self.nuc_b_path.name if self.nuc_b_path else "")
@@ -233,7 +257,11 @@ class TableTransferPanel(CollapsibleGroupBox):
             "nuc_kb": "NT533 Q7 K gains and signed B offsets. The device reports when the saved pair is loaded.",
             "ffc_shading": "NT533 shading table with its calibration header. FFC Shading uses the current device settings.",
         }
-        self.expected_label.setToolTip(tooltips.get(kind, "Upload the complete CFG file. Liveview Restart loads the saved file."))
+        if kind in TDC_UPLOAD_KINDS:
+            tooltip = "NT533 TDC slope table for the selected component. The device reports when it is loaded into Liveview."
+        else:
+            tooltip = tooltips.get(kind, "Upload the complete CFG file. Liveview Restart loads the saved file.")
+        self.expected_label.setToolTip(tooltip)
         self.size_label.setText("—")
         self.validation_label.setStyleSheet("")
         if is_nuc:
@@ -243,21 +271,23 @@ class TableTransferPanel(CollapsibleGroupBox):
             self.validation_label.setText("Select a .cfg file to send." if kind in CFG_KINDS else "Select a .bin table to send.")
             return
         try:
-            if not self.selected_path.is_file():
+            if not selected.is_file():
                 raise ValueError("File not found or not a regular file.")
-            size = self.selected_path.stat().st_size
+            size = selected.stat().st_size
             self.size_label.setText(f"{size:,} bytes")
             if kind in CFG_KINDS:
-                if self.selected_path.suffix.lower() != ".cfg":
+                if selected.suffix.lower() != ".cfg":
                     raise ValueError("Select a .cfg file.")
                 if not 0 < size <= self.maximum:
                     raise ValueError(f"CFG size must be 1..{self.maximum:,} bytes.")
             else:
-                if self.selected_path.suffix.lower() != ".bin":
+                if selected.suffix.lower() != ".bin":
                     raise ValueError("Select a .bin file.")
                 if size != expected:
                     raise ValueError(f"Size mismatch: expected {expected:,} bytes.")
-                with self.selected_path.open("rb") as source:
+                if kind in TDC_UPLOAD_KINDS and size > self.maximum:
+                    raise ValueError("The device upload limit is smaller than a TDC table.")
+                with selected.open("rb") as source:
                     source.read(1)
         except (OSError, ValueError) as exc:
             self.validation_label.setStyleSheet("color: #f2b38b;")

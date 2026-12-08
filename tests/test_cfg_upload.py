@@ -14,13 +14,16 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from thermal_toolkit.core.qt import QApplication
 from thermal_toolkit.features.serial_terminal import page as terminal
 from thermal_toolkit.features.serial_terminal.protocol import encode_frame, RESPONSE
-from thermal_toolkit.features.serial_terminal.cfg_upload import NUC_TABLE_BYTES, read_cfg
+from thermal_toolkit.features.serial_terminal.cfg_upload import NUC_TABLE_BYTES, read_cfg, read_tdc_table
+from thermal_toolkit.features.serial_terminal.tdc_calibration import TDC_TABLE_BYTES
 from test_serial_terminal import FakePort, PortInfo
 
 TARGETS = {"app_cfg": "/mnt/userdata/tiffany_thermal.cfg", "isp_cfg": "/mnt/userdata/isp_atto640_0.cfg"}
 DPC_TARGET = "/mnt/userdata/thermal_op/dpc_table.bin"
 NUC_TARGET = "/mnt/userdata/thermal_op"
 SHADING_TARGET = f"{NUC_TARGET}/ffc_shading.bin"
+TDC_FILES = {"tdc_sensor": "DCC_value.bin", "tdc_lens": "LC_value.bin"}
+TDC_DEVICE_PATHS = {kind: f"{NUC_TARGET}/{name}" for kind, name in TDC_FILES.items()}
 SHADING_CHECKSUM = (2166136261 * pow(16777619, NUC_TABLE_BYTES, 2**32)) & 0xFFFFFFFF
 SHADING_DATA = struct.pack("<8I", 0x53434646, 1, 0x05330002, 640, 480, 7, 1,
                            SHADING_CHECKSUM ^ 1) + bytes(NUC_TABLE_BYTES)
@@ -46,6 +49,21 @@ class CfgFileTests(unittest.TestCase):
             self.assertEqual(read_cfg(path, "isp_cfg"), path.read_bytes())
             with self.assertRaises(ValueError):
                 read_cfg(path, "isp_cfg", maximum=8)
+
+
+    def test_tdc_table_size_finite_values_and_upload_limit(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "calibration.bin"
+            payload = struct.pack("<f", -12.5) * (TDC_TABLE_BYTES // 4)
+            path.write_bytes(payload)
+            self.assertEqual(read_tdc_table(path), payload)
+            with self.assertRaisesRegex(ValueError, "upload limit"):
+                read_tdc_table(path, TDC_TABLE_BYTES - 1)
+            for invalid in (payload[:-1], payload + b"\0", struct.pack("<f", float("nan")) + payload[4:],
+                            struct.pack("<f", 655351) + payload[4:]):
+                path.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    read_tdc_table(path)
 
 
 class CfgQtTests(unittest.TestCase):
@@ -75,8 +93,8 @@ class CfgQtTests(unittest.TestCase):
         self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(value).encode()))
 
     def handshake(self, supported=True, dpc_supported=False, nuc_supported=False, download_supported=False,
-                  shading_supported=False, calibration_file_retry=False):
-        tables = {}
+                  shading_supported=False, calibration_file_retry=False, tdc_supported=False):
+        tables = dict(TDC_DEVICE_PATHS) if tdc_supported else {}
         if dpc_supported:
             tables["dpc"] = DPC_TARGET
         if nuc_supported:
@@ -94,7 +112,7 @@ class CfgQtTests(unittest.TestCase):
     def select(self, kind="app_cfg", data=APP_DATA):
         panel = self.page.file_transfer
         panel.type_combo.setCurrentIndex(panel.type_combo.findData(kind))
-        name = {"dpc": "dpc_table.bin", "ffc_shading": "ffc_shading.bin"}.get(kind, "selected.cfg")
+        name = {"dpc": "dpc_table.bin", "ffc_shading": "ffc_shading.bin", **TDC_FILES}.get(kind, "selected.cfg")
         path = Path(self.tmp.name) / name
         path.write_bytes(data)
         panel.select_file(str(path))
@@ -108,7 +126,8 @@ class CfgQtTests(unittest.TestCase):
     def begin(self, kind, payload):
         rid, command = self.pending_file()
         self.assertEqual(command, f"FILE BEGIN {kind} {len(payload)} {zlib.crc32(payload)}")
-        target = {**TARGETS, "dpc": DPC_TARGET, "nuc_kb": NUC_TARGET, "ffc_shading": SHADING_TARGET}[kind]
+        target = {**TARGETS, "dpc": DPC_TARGET, "nuc_kb": NUC_TARGET, "ffc_shading": SHADING_TARGET,
+                  **TDC_DEVICE_PATHS}[kind]
         self.response(rid, dict(ok=True, upload_id=89, chunk=256, path=target))
 
     def transfer_until_end(self, payload):
@@ -175,6 +194,41 @@ class CfgQtTests(unittest.TestCase):
         self.assertFalse(self.page.uploader.active)
         self.assertEqual(panel.progress.value(), 0)
         self.assertFalse(any(b"FILE DATA" in write for write in self.page.port.writes))
+
+    def test_independent_tdc_uploads_preserve_payload_and_show_apply_state(self):
+        self.handshake(tdc_supported=True, download_supported=True)
+        panel = self.page.file_transfer
+        for kind, slope, apply, report in (
+            ("tdc_sensor", 2.0, "loaded", "Loaded into Liveview"),
+            ("tdc_lens", -0.75, "loaded", "Loaded into Liveview"),
+        ):
+            with self.subTest(kind=kind):
+                panel.type_combo.setCurrentIndex(panel.type_combo.findData(kind))
+                self.assertIsNone(panel.upload_source())
+                self.assertFalse(panel.send_btn.isEnabled())
+                payload = struct.pack("<f", slope) * (TDC_TABLE_BYTES // 4)
+                self.select(kind, payload[:-1])
+                self.assertFalse(panel.send_btn.isEnabled())
+                panel, path = self.select(kind, payload)
+                self.assertTrue(panel.send_btn.isEnabled())
+                self.assertEqual(panel.destination_label.text(), TDC_DEVICE_PATHS[kind])
+                self.assertEqual(panel.upload_source(), path)
+                panel.send_btn.click()
+                self.begin(kind, payload)
+                rid = self.transfer_until_end(payload)
+                self.response(rid, dict(ok=True, completed="tdc_table_upload", upload_id=89,
+                                        path=TDC_DEVICE_PATHS[kind], bytes=len(payload),
+                                        crc32=zlib.crc32(payload), apply=apply))
+                self.assertEqual(panel.progress.value(), 100)
+                self.assertIn(report, panel.transfer_status.text())
+        panel.type_combo.setCurrentIndex(panel.type_combo.findData("tdc_sensor"))
+        self.assertEqual(panel.upload_source().name, "DCC_value.bin")
+
+    def test_tdc_file_upload_requires_an_advertised_target(self):
+        self.handshake(dpc_supported=True)
+        panel, _ = self.select("tdc_sensor", bytes(TDC_TABLE_BYTES))
+        self.assertFalse(panel.send_btn.isEnabled())
+        self.assertIn("unavailable", panel.destination_label.text())
 
     def test_dpc_upload_reloads_liveview(self):
         self.handshake(dpc_supported=True)

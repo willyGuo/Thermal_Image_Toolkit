@@ -29,6 +29,8 @@ from .commands import (
     decode_command,
 )
 from .nuc_dialog import NucCalibrationDialog
+from .tdc_dialog import TdcCalibrationDialog
+from .tdc_calibration import TDC_HEIGHT, TDC_TABLE_BYTES, TDC_UPLOAD_KINDS, TDC_WIDTH
 from .bpr_dialog import BprCalibrationDialog
 from .firmware_dialog import FirmwareUpdateDialog
 from .firmware_update import DFU_ENTER_COMMAND
@@ -198,9 +200,11 @@ class SerialTerminalPage(QWidget):
         if nuc_params is None:
             nuc_params = defaults["terminal_nuc_calibration"]
         self.nuc_dialog = NucCalibrationDialog(
-            self._send_nuc_request, self._send_raw_ack, nuc_params, save_nuc_params, self,
+            self._send_calibration_request, self._send_raw_ack, nuc_params, save_nuc_params, self,
         )
         self.nuc_supported = False
+        self.tdc_supported = False
+        self.tdc_dialog = TdcCalibrationDialog(self._send_calibration_request, self._send_raw_status, self)
         self.uploader = FileUploadClient(self.send_command, self._file_transfer_changed)
         self.downloader = FileDownloadClient(self.send_command, self._file_transfer_changed,
                                              self.output_root_provider, self.result_saved.emit)
@@ -257,6 +261,8 @@ class SerialTerminalPage(QWidget):
         self.device.command.connect(self.send_command)
         self.device.nuc_calibration_requested.connect(self.nuc_dialog.open_calibration)
         self.nuc_dialog.state_changed.connect(self._sync_control_pending)
+        self.device.tdc_calibration_requested.connect(self.tdc_dialog.open_calibration)
+        self.tdc_dialog.state_changed.connect(self._sync_control_pending)
         self.device.bpr_calibration_requested.connect(self.open_bpr_calibration)
         self.bpr_dialog.state_changed.connect(self._sync_control_pending)
         self.device.firmware_update_requested.connect(self.open_firmware_update)
@@ -402,6 +408,9 @@ class SerialTerminalPage(QWidget):
         self.nuc_supported = False
         self.device.set_action_supported("NUC", False)
         self.nuc_dialog.disconnected()
+        self.tdc_supported = False
+        self.device.set_action_supported("TDC", False)
+        self.tdc_dialog.disconnected()
         self.bpr_dimensions = None
         self.device.set_action_supported("BPR", False)
         self.dfu_supported = False
@@ -490,6 +499,11 @@ class SerialTerminalPage(QWidget):
                         self._rejected_transfers.append(item.transfer_id)
                     else:
                         self.nuc_dialog.raw_failed(item.message, item.transfer_id)
+                elif self.tdc_dialog.request_id is not None and self.tdc_dialog.request_id == item.request_id:
+                    if item.payload_crc and item.kind in (RAW_DATA, RAW_END) and self.tdc_dialog.retry_raw(item.transfer_id):
+                        self._rejected_transfers.append(item.transfer_id)
+                    else:
+                        self.tdc_dialog.raw_failed(item.message, item.transfer_id)
                 elif self._retry_capture_crc(item):
                     pass
                 else:
@@ -511,8 +525,16 @@ class SerialTerminalPage(QWidget):
                             continue
                         self.nuc_dialog.receive_raw(item, self._link_session)
                         continue
+                    if self.tdc_dialog.request_id is not None and item.request_id == self.tdc_dialog.request_id:
+                        if self.tdc_dialog.receive_raw(item, self._link_session):
+                            self._rejected_transfers.append(item.transfer_id)
+                        continue
                     if item.kind == RAW_BEGIN:
                         metadata = item.json()
+                        if metadata.get("kind") == "tdc":
+                            self._rejected_transfers.append(item.transfer_id)
+                            self._send_raw_ack(item.transfer_id, False)
+                            continue
                         if metadata.get("kind") == "nuc":
                             self._send_raw_ack(item.transfer_id, False)
                             continue
@@ -629,6 +651,9 @@ class SerialTerminalPage(QWidget):
             if transfer.accept(command, value):
                 self._sync_control_pending()
                 return
+        if cmd.kind == "tdc_capture" and frame.request_id == self.tdc_dialog.request_id:
+            self.tdc_dialog.reply(frame.request_id, value)
+            return
         if cmd.kind.startswith("nuc_"):
             if self._disconnect_after_nuc:
                 if cmd.kind == "nuc_cancel":
@@ -677,6 +702,27 @@ class SerialTerminalPage(QWidget):
             elif cmd.kind in ("gamma_set", "shutter_set"):
                 self.send_command("GET system status", quiet=True)
             return
+        if cmd.kind == "tdc_diagnostic":
+            has_gfx = value.get("gfx") is True
+            method = "GFX" if has_gfx else "CPU math"
+            gfx_header = "  GFX RAW" if has_gfx else ""
+            lines = [
+                f"TDC {method} (synthetic), reference {value['reference_c']:g} C, "
+                f"Sensor {value['sensor_c']:g} C, Lens {value['lens_c']:g} C, input {value['raw_in_dn']} DN",
+                f"Pt   Sensor K   Lens K   Drift DN  Exp Drift   Corr  Exp Corr  Pred RAW{gfx_header}  Result",
+            ]
+            for point in value["points"]:
+                result = "PASS" if point["pass"] else "FAIL"
+                gfx_raw = f"  {point['gfx_raw_dn']:>7}" if has_gfx else ""
+                lines.append(
+                    f"{point['point']:>2}   {point['sensor_k']:>8g}  {point['lens_k']:>7g}  "
+                    f"{point['drift_dn']:>9g}  {point['expected_drift_dn']:>9g}  {point['correction_dn']:>5}  "
+                    f"{point['expected_dn']:>8}  {point['predicted_raw_dn']:>8}{gfx_raw}  {result}"
+                )
+            detail = "GFX RAW is the device readback." if has_gfx else "RAW is predicted."
+            lines.append(f"{value['passed']}/{value['total']} passed. K in DN/C; {detail}")
+            self.append_record("RX", "\n".join(lines))
+            return
         if cmd.kind == "hello":
             if value.get("protocol") != 1 or not value.get("raw_ack"):
                 raise ValueError("Unsupported device protocol")
@@ -690,7 +736,7 @@ class SerialTerminalPage(QWidget):
             self._snapshot_crc_retry = value.get("snapshot_crc_retry") is True
             self._bpr_crc_retry = value.get("bpr_crc_retry") is True
             self._nuc_crc_retry = value.get("nuc_crc_retry") is True
-            for transfer in (self.uploader, self.downloader, self.nuc_dialog.uploader):
+            for transfer in (self.uploader, self.downloader, self.nuc_dialog.uploader, self.tdc_dialog.uploader):
                 transfer.retry_enabled = value.get("calibration_file_retry") is True
             self.device.set_action_supported(FFC_RAW_COMMAND, value.get("ffc_raw_capture") is True)
             self.dfu_supported = value.get("firmware_dfu") is True
@@ -705,6 +751,15 @@ class SerialTerminalPage(QWidget):
             self.device.set_action_supported("NUC", self.nuc_supported)
             if self.nuc_supported:
                 self.nuc_dialog.connected(self.file_transfer.chunk)
+            self.tdc_supported = (
+                value.get("tdc_raw_calibration") is True
+                and TDC_UPLOAD_KINDS.issubset(self.file_transfer.targets)
+                and dimensions[:2] == (TDC_WIDTH, TDC_HEIGHT) and value.get("container_bits") == 16
+                and 1 <= self.file_transfer.chunk <= 256
+                and self.file_transfer.maximum >= TDC_TABLE_BYTES
+            )
+            self.tdc_dialog.chunk = self.file_transfer.chunk
+            self.device.set_action_supported("TDC", self.tdc_supported)
             self.bpr_dimensions = (
                 dimensions if value.get("bpr_capture") is True and "dpc" in self.file_transfer.targets
                 and dimensions[:2] == (640, 480) and type(dimensions[2]) is int and 1 <= dimensions[2] <= 16
@@ -1015,6 +1070,8 @@ class SerialTerminalPage(QWidget):
                     self.firmware_dialog.command_failed(
                         request, "The device did not acknowledge the DFU reboot. No firmware was sent.",
                     )
+                elif cmd.kind == "tdc_capture":
+                    self.tdc_dialog.reply(request, {"ok": False, "error": "TDC capture timed out."})
                 elif cmd.kind.startswith("nuc_"):
                     if cmd.kind == "nuc_cancel" and self._disconnect_after_nuc:
                         self.disconnect_port()
@@ -1050,7 +1107,7 @@ class SerialTerminalPage(QWidget):
 
     def _sync_control_pending(self):
         pending = self.active_file_transfer() is not None or any(decode_command(command).blocks_controls for command, _sent, _quiet in self._pending.values())
-        blocked = pending or self.nuc_dialog.active or bool(self.bpr_dialog.phase)
+        blocked = pending or self.nuc_dialog.active or self.tdc_dialog.active or bool(self.bpr_dialog.phase)
         self.firmware_dialog.available = (
             self._protocol_ready and self.dfu_supported and self.device.ready
             and not blocked and not self.device.capture_active
@@ -1061,12 +1118,17 @@ class SerialTerminalPage(QWidget):
         if self._ffc_raw_request is not None:
             self.device.stop.setEnabled(False)
         self.nuc_dialog.available = (self.nuc_supported and self.device.ready and not pending and not self.device.capture_active
-                                     and not self.firmware_dialog.active)
+                                     and not self.firmware_dialog.active and not self.tdc_dialog.active)
         self.nuc_dialog.refresh()
+        self.tdc_dialog.available = (
+            self.tdc_supported and self.device.ready and not pending and not self.device.capture_active
+            and not self.nuc_dialog.active and not self.bpr_dialog.phase and not self.firmware_dialog.active
+        )
+        self.tdc_dialog.refresh()
         self.bpr_dialog.available = (
             self._protocol_ready and self.bpr_dimensions is not None and self.device.ready
             and not pending and not self.device.capture_active and not self.nuc_dialog.active
-            and not self.firmware_dialog.active
+            and not self.firmware_dialog.active and not self.tdc_dialog.active
         )
         self.bpr_dialog.refresh()
         self.file_transfer.set_available(self._connected and self._protocol_ready,
@@ -1105,7 +1167,7 @@ class SerialTerminalPage(QWidget):
             return self._request_id
         return None
 
-    def _send_nuc_request(self, command, *, quiet=False):
+    def _send_calibration_request(self, command, *, quiet=False):
         if self.send_command(command, quiet=quiet):
             return self._request_id
         return None
@@ -1132,6 +1194,8 @@ class SerialTerminalPage(QWidget):
     def active_file_transfer(self):
         if self.nuc_dialog.transfer is not None:
             return self.nuc_dialog.transfer
+        if self.tdc_dialog.uploader.active:
+            return self.tdc_dialog.uploader
         if self.downloader.active:
             return self.downloader
         if self.uploader.active:

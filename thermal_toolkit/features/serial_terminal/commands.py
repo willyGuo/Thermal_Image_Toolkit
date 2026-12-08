@@ -49,7 +49,10 @@ CFG_PATHS = {
     "ffc": {"enable": "ffc_correction", "startup_enable": "ffc_startup_enable",
             "shading_enable": "ffc_shading_enable", "interval_sec": "shutter_interval_sec",
             "close_wait_ms": "shutter_close_wait_ms"},
-    "tdc": {"enable": "tdc_correction", "interval_sec": "tdc_interval_sec"},
+    "tdc": {"sensor_enable": "tdc_sensor_enable", "lens_enable": "tdc_lens_enable",
+            "interval_sec": "tdc_interval_sec",
+            "sensor_reference_temperature_c": "tdc_sensor_reference_temperature_c",
+            "lens_reference_temperature_c": "tdc_lens_reference_temperature_c"},
 }
 CFG_KEYS = {key: (module, parameter) for module, parameters in CFG_PATHS.items()
             for parameter, key in parameters.items()}
@@ -74,6 +77,8 @@ EXEC_OPERATIONS = (
     ("nuc CAPTURE", "nuc_capture", 1, 1),
     ("nuc FINISH", "nuc_finish", 1, 1),
     ("nuc CANCEL", "nuc_cancel", 0, 0),
+    ("tdc CAPTURE", "tdc_capture", 0, 0),
+    ("tdc RELOAD", "tdc_reload", 0, 0),
     ("ffc RUN RAW", "ffc_raw", 0, 0),
     ("ffc RUN", "ffc", 0, 0),
     ("ffc SHADING", "ffc", 0, 0),
@@ -92,6 +97,8 @@ class Command:
 
     @property
     def timeout(self):
+        if self.kind == "tdc_capture":
+            return 45
         if self.kind == "nuc_capture":
             return 20
         if self.kind.startswith("nuc_") or self.kind in ("ffc", "ffc_raw") or self.text.startswith("FILE END "):
@@ -101,7 +108,7 @@ class Command:
     @property
     def blocks_controls(self):
         return self.kind in {"cfg_set", "gamma_set", "shutter_set", "gsk_get", "gsk_set", "sensor_temperature",
-                             "lens_temperature", "ffc", "ffc_raw", "restart", "dfu", "file"} or self.kind.startswith("nuc_")
+                             "lens_temperature", "ffc", "ffc_raw", "restart", "dfu", "file", "tdc_capture", "tdc_reload"} or self.kind.startswith("nuc_")
 
 
 def setting_command(action, key, value=None):
@@ -131,7 +138,9 @@ def decode_command(text):
                 return Command(clean, "cfg_get" if action == "GET" else "cfg_set", module, parameter, key)
             if (module, parameter) in (("gamma", "enable"), ("shutter", "state")):
                 return Command(clean, f"{module}_{action.lower()}", module, parameter, module)
-            if action == "GET" and parameter == "status" and module in ("system", "liveview", "nuc", "ffc", "raw"):
+            if action == "GET" and (module, parameter) == ("tdc", "diagnostic"):
+                return Command(clean, "tdc_diagnostic", module, parameter)
+            if action == "GET" and parameter == "status" and module in ("system", "liveview", "nuc", "tdc", "ffc", "raw"):
                 return Command(clean, "status", module, parameter)
             if action == "GET" and module in ("sensor", "lens") and parameter == "temperature":
                 return Command(clean, f"{module}_temperature", module, parameter)

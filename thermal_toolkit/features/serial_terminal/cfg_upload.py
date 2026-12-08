@@ -5,8 +5,10 @@ import zlib
 
 from thermal_toolkit.features.bpr.calibration import DPC_TABLE_BYTES
 
+from .tdc_calibration import TDC_TABLE_BYTES, TDC_UPLOAD_KINDS, validate_tdc_table
+
 CFG_KINDS = {"app_cfg", "isp_cfg"}
-CALIBRATION_RETRY_KINDS = {"dpc", "nuc_kb"}
+CALIBRATION_RETRY_KINDS = {"dpc", "nuc_kb", *TDC_UPLOAD_KINDS}
 MAX_CFG_BYTES = 2 * 1024 * 1024
 NUC_TABLE_BYTES = 640 * 480 * 2
 FFC_SHADING_HEADER_BYTES = 32
@@ -62,6 +64,18 @@ def read_ffc_shading(path):
     return data
 
 
+def read_tdc_table(path, maximum=MAX_CFG_BYTES):
+    path = Path(path)
+    if path.suffix.lower() != ".bin" or not path.is_file():
+        raise ValueError("Select a TDC .bin file.")
+    if maximum < TDC_TABLE_BYTES:
+        raise ValueError("The device upload limit is smaller than a TDC table.")
+    with path.open("rb") as stream:
+        data = stream.read(TDC_TABLE_BYTES + 1)
+    validate_tdc_table(data)
+    return data
+
+
 def read_nuc_pair(paths):
     if len(paths) != 2 or not all(paths):
         raise ValueError("Select both K and B tables.")
@@ -113,6 +127,8 @@ class FileUploadClient:
                 payload = read_dpc(path)
             elif kind == "ffc_shading":
                 payload = read_ffc_shading(path)
+            elif kind in TDC_UPLOAD_KINDS:
+                payload = read_tdc_table(path, maximum)
             else:
                 payload = read_cfg(path, kind, maximum)
         except (OSError, ValueError) as exc:
@@ -196,7 +212,8 @@ class FileUploadClient:
                 self._abort() if self.cancelled else self._next()
             elif self.phase == "end":
                 completed = {"dpc": "dpc_upload", "nuc_kb": "nuc_kb_upload",
-                             "ffc_shading": "ffc_shading_upload"}.get(self.kind, "cfg_upload")
+                             "ffc_shading": "ffc_shading_upload",
+                             "tdc_sensor": "tdc_table_upload", "tdc_lens": "tdc_table_upload"}.get(self.kind, "cfg_upload")
                 if (value.get("completed") != completed
                     or value.get("upload_id") != self.upload_id or value.get("bytes") != len(self.data)
                     or value.get("crc32") != self.crc or value.get("path") != self.destination):
