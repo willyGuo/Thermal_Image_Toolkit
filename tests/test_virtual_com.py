@@ -1122,13 +1122,22 @@ class QtProtocolTests(unittest.TestCase):
         self.assertIn("write failed", device.gsk_status.text())
 
         device.gsk_write.click()
-        self.response(7, dict(ok=True, value="0x02AB"))
+        self.response(7, dict(ok=False, error="SENSOR_GSK_CFG_SAVE_FAILED"))
+        self.assertEqual(device.gsk_input.text(), "2ab")
+        self.assertIn("Previous GSK restored", device.gsk_status.text())
+
+        device.gsk_write.click()
+        self.response(8, dict(ok=True, value="0x02AB", apply="immediate", persistent=True))
         self.assertEqual(device.gsk_input.text(), "02AB")
-        self.assertTrue(device.gsk_status.isHidden())
+        self.assertIn("saved to CFG", device.gsk_status.text())
+
+        device.gsk_write.click()
+        self.response(9, dict(ok=True, value="0x02AB", apply="runtime_only", persistent=False))
+        self.assertIn("CFG save was not confirmed", device.gsk_status.text())
 
         device.gsk_read.click()
-        command, sent, quiet = p._pending[8]
-        p._pending[8] = (command, sent - 11, quiet)
+        command, sent, quiet = p._pending[10]
+        p._pending[10] = (command, sent - 11, quiet)
         p._check_timeouts()
         self.assertIn("timed out", device.gsk_status.text())
         self.assertTrue(device.gsk_read.isEnabled())

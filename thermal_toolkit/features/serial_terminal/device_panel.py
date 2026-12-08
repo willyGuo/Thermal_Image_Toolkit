@@ -242,10 +242,9 @@ class DevicePanel(QWidget):
         self.gsk_read = QPushButton("Read")
         self.gsk_write = QPushButton("Write")
         self.gsk_write.setObjectName("primaryButton")
-        self.gsk_write.setToolTip("Apply GSK immediately until the sensor is reinitialized.")
+        self.gsk_write.setToolTip("Apply GSK now and save it to CFG on supported firmware.")
         self.gsk_status = QLabel()
         self.gsk_status.setWordWrap(True)
-        self.gsk_status.setStyleSheet("color: #f0b5b5;")
         grid.addWidget(divider, 2, 0, 1, 4)
         grid.addWidget(gsk_label, 3, 0)
         grid.addWidget(self.gsk_input, 3, 1, Qt.AlignLeft)
@@ -394,19 +393,20 @@ class DevicePanel(QWidget):
         self.gsk_supported = supported
         for widget in self._gsk_row:
             self.sensors_section.set_body_widget_visible(widget, supported)
-        self.gsk_notice(self.gsk_status.text())
+        self.sensors_section.set_body_widget_visible(self.gsk_status, supported and bool(self.gsk_status.text()))
         self._update_gsk_controls()
 
-    def gsk_notice(self, text):
+    def gsk_notice(self, text, *, error=True):
+        self.gsk_status.setStyleSheet("color: #f0b5b5;" if error else "color: #c9e2f2;")
         self.gsk_status.setText(text)
         self.sensors_section.set_body_widget_visible(self.gsk_status, self.gsk_supported and bool(text))
 
-    def update_gsk(self, value):
+    def update_gsk(self, value, *, notice=""):
         if not isinstance(value, str) or not re.fullmatch(r"0[xX][0-3][0-9A-Fa-f]{3}", value):
             self.gsk_notice("Invalid GSK readback.")
             return
         self.gsk_input.setText(value[2:].upper())
-        self.gsk_notice("")
+        self.gsk_notice(notice, error=False)
 
     def _gsk_value(self):
         if self.gsk_input.hasAcceptableInput():
