@@ -431,8 +431,21 @@ class FirmwareHandoffTests(unittest.TestCase):
             finally:
                 restarted.close()
 
-    def test_handoff_flashes_only_after_ack_and_runtime_usb_disappears(self):
-        self.handshake(True)
+    def test_handoff_from_old_settings_flashes_only_after_ack_and_usb_disconnect(self):
+        device = self.page.device
+        self.response(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5,
+                              device="NT533", firmware="v4.1.5", firmware_dfu=True))
+        old_tdc = dict(key="tdc_correction", group="TDC", value="0", min=0, max=1, step=1, apply="frame")
+        self.response(2, dict(ok=True, settings=[old_tdc]))
+        self.assertIn("Unknown device setting", self.page.console.toPlainText())
+        self.assertFalse(device.firmware_update.isEnabled())
+        self.response(3, dict(ok=True, recording=False, capture_busy=True))
+        self.response(4, dict(ok=True, commands=[]))
+        self.assertFalse(device.firmware_update.isEnabled())
+        self.assertTrue(self.page.send_command("GET system status", quiet=True))
+        self.response(5, dict(ok=True, recording=False, capture_busy=False))
+        self.assertFalse(device.ready)
+        self.assertFalse(device.snapshot.isEnabled())
         self.open_update()
         with patch("thermal_toolkit.features.serial_terminal.firmware_dialog.scan_dfu",
                    side_effect=[{}, DEVICE, DEVICE]) as scan, patch(
@@ -441,7 +454,7 @@ class FirmwareHandoffTests(unittest.TestCase):
             self.dialog.start_button.click()
             self.assertFalse(self.dialog.mode_combo.isEnabled())
             command = DFU_ENTER_COMMAND
-            request = 5
+            request = 6
             self.pump_until(lambda: self.page.port.writes[-1] == f"@{request} {command}\r\n".encode())
             flash.assert_not_called()
             self.assertEqual(scan.call_count, 1)
@@ -456,6 +469,7 @@ class FirmwareHandoffTests(unittest.TestCase):
             self.assertEqual([image.key for image in flash.call_args.args[0].images], ["rootfs"])
             self.assertTrue(self.dialog.mode_combo.isEnabled())
             self.assertFalse(self.page._connected)
+            self.assertFalse(device.firmware_update.isEnabled())
             self.assertIn("Firmware written", self.dialog.status.text())
             self.assertTrue(self.dialog.result_banner.isVisible())
             self.assertEqual(self.dialog.result_banner.title.text(), "Firmware Update Successful")
@@ -584,6 +598,13 @@ class FirmwareHandoffTests(unittest.TestCase):
     def test_legacy_firmware_disables_the_update_button(self):
         self.handshake(False)
         self.assertFalse(self.page.device.action_buttons["FIRMWARE"].isEnabled())
+
+    def test_firmware_requiring_legacy_commands_disables_the_update_button(self):
+        self.response(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5,
+                              device="NT533", firmware="v4.0.6", firmware_dfu=True))
+        self.response(2, dict(ok=True, settings=[]))
+        self.response(3, dict(ok=False, error="UNKNOWN_SETTING"))
+        self.assertFalse(self.page.device.firmware_update.isEnabled())
 
 
 if __name__ == "__main__":

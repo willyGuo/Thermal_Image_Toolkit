@@ -2,8 +2,8 @@
 import math
 import re
 from PyQt5.QtCore import QRegularExpression, pyqtSignal
-from PyQt5.QtGui import QRegularExpressionValidator
-from PyQt5.QtWidgets import QMessageBox, QProgressBar
+from PyQt5.QtGui import QColor, QRegularExpressionValidator
+from PyQt5.QtWidgets import QMessageBox, QProgressBar, QStyledItemDelegate
 from thermal_toolkit.core.constants import UVC_FPS_OPTIONS
 from thermal_toolkit.core.qt import (
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
@@ -47,6 +47,12 @@ SETTING_LABELS = {
 }
 
 RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter"}
+GROUP_SECTIONS = (
+    ("Liveview & Display", ("Liveview", "Display", "Gamma")),
+    ("Contrast (AGC)", ("Weighted Mapping", "Percentile Linear")),
+    ("Denoise", ("Spatial Mean", "Temporal Basic", "Temporal Motion")),
+    ("Correction & Shutter", ("BPR", "TDC", "NUC", "FFC", "Shutter")),
+)
 
 
 def _setting_group(item):
@@ -58,6 +64,15 @@ def _setting_group(item):
 
 def _is_switch(item):
     return item["key"] != "output_mode" and (item["min"], item["max"], item["step"]) == (0, 1, 1)
+
+
+class _GroupSectionDelegate(QStyledItemDelegate):
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if index.data(Qt.UserRole) is None:
+            option.font.setBold(True)
+        else:
+            option.text = "\u2002" + option.text
 
 
 class DevicePanel(QWidget):
@@ -85,6 +100,7 @@ class DevicePanel(QWidget):
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setVerticalSpacing(6)
         self.group = FocusWheelComboBox()
+        self.group.setItemDelegate(_GroupSectionDelegate(self.group))
         self.key = FocusWheelComboBox()
         self.key.setMinimumContentsLength(12)
         self.key.setSizeAdjustPolicy(self.key.AdjustToMinimumContentsLengthWithIcon)
@@ -115,7 +131,9 @@ class DevicePanel(QWidget):
         layout = QVBoxLayout(maintenance)
         layout.setSpacing(8)
         layout.addWidget(self._action_button("Restart Liveview", "EXEC liveview RESTART", "primaryButton"))
-        layout.addWidget(self._action_button("Firmware Update", "FIRMWARE", "warningButton"))
+        self.firmware_update = self._action_button("Firmware Update", "FIRMWARE", "warningButton")
+        self.firmware_update.setEnabled(False)
+        layout.addWidget(self.firmware_update)
         capture = CollapsibleGroupBox("RAW Capture to PC")
         form = QFormLayout(capture)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
@@ -307,7 +325,8 @@ class DevicePanel(QWidget):
             control.setEnabled(self.ready and not blocked and bool(self.schema))
         self._update_apply_enabled()
         for command, button in self.action_buttons.items():
-            button.setEnabled(self.ready and not blocked and command not in self.unsupported_actions)
+            if button is not self.firmware_update:
+                button.setEnabled(self.ready and not blocked and command not in self.unsupported_actions)
         self._update_gsk_controls()
 
     def load_schema(self, descriptors):
@@ -324,19 +343,38 @@ class DevicePanel(QWidget):
         self._replace_schema(schema)
 
     def _replace_schema(self, schema):
-        old_group, old_key = self.group.currentText(), self.key.currentData()
+        old_group, old_key = self.group.currentData(), self.key.currentData()
         self.schema = schema
         self.group.blockSignals(True)
-        self.group.clear()
-        self.group.addItems(list(dict.fromkeys(_setting_group(item) for item in schema.values())))
-        index = self.group.findText(old_group)
-        self.group.setCurrentIndex(max(index, 0))
+        self._populate_groups()
+        index = self.group.findData(old_group) if old_group is not None else -1
+        if index < 0 and schema:
+            index = self.group.findData(_setting_group(next(iter(schema.values()))))
+        self.group.setCurrentIndex(index)
         self.group.blockSignals(False)
         self._group_changed()
         index = self.key.findData(old_key)
         if index >= 0:
             self.key.setCurrentIndex(index)
         self.set_capture_active(self.capture_active)
+
+    def _populate_groups(self):
+        groups = dict.fromkeys(_setting_group(item) for item in self.schema.values())
+        self.group.clear()
+        for title, names in GROUP_SECTIONS:
+            available = [name for name in names if name in groups]
+            if not available:
+                continue
+            self.group.addItem(title)
+            header = self.group.model().item(self.group.count() - 1)
+            header.setFlags(Qt.NoItemFlags)
+            header.setForeground(QColor("#86bce2"))
+            for name in available:
+                self.group.addItem(name, name)
+                del groups[name]
+        for name in groups:
+            self.group.addItem(name, name)
+        self.group.setMaxVisibleItems(max(1, self.group.count()))
 
     def update_gamma(self, enabled):
         if isinstance(enabled, bool):
@@ -403,7 +441,7 @@ class DevicePanel(QWidget):
     def _group_changed(self):
         self.key.blockSignals(True)
         self.key.clear()
-        group = self.group.currentText()
+        group = self.group.currentData()
         settings = (item for item in self.schema.values() if _setting_group(item) == group)
         for item in sorted(settings, key=lambda item: not _is_switch(item)):
             key = item["key"]

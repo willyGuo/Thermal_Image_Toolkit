@@ -12,11 +12,12 @@ import zlib
 import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt5.QtTest import QTest
 from thermal_toolkit.features.serial_terminal.protocol import (
     Frame, FrameParser, ProtocolFault, encode_frame, RESPONSE, EVENT, RAW_BEGIN, RAW_DATA, RAW_END,
 )
 from thermal_toolkit.features.serial_terminal.raw_receiver import RawReceiver
-from thermal_toolkit.core.qt import QApplication
+from thermal_toolkit.core.qt import QApplication, Qt
 from thermal_toolkit.features.serial_terminal import page as terminal
 from thermal_toolkit.features.serial_terminal.commands import decode_command, setting_command
 from test_serial_terminal import FakePort, PortInfo
@@ -359,6 +360,44 @@ class QtProtocolTests(unittest.TestCase):
         self.assertIn("CRC mismatch", p.device.capture_status.text())
         self.assertTrue(p.device.action_buttons["EXEC ffc RUN RAW"].isEnabled())
 
+    def test_device_settings_group_sections_keep_selectable_names_and_restore_selection(self):
+        self.handshake()
+        device = self.page.device
+        descriptors = runtime_settings() + [
+            dict(key=key, group=group, value=value, min=minimum, max=maximum, step=1, apply="frame")
+            for key, group, value, minimum, maximum in (
+                ("fps", "Liveview", "30", 1, 60),
+                ("pseudo_color_mode", "Display", "0", 0, 3),
+                ("agc_weighted_clip_limit", "Weighted", "2", 0, 100),
+                ("agc_histogram_p1_p99_enable", "AGC", "0", 0, 1),
+                ("raw_temporal_denoise_spatial_enable", "Denoise", "0", 0, 1),
+                ("raw_temporal_denoise_legacy_enable", "Denoise", "0", 0, 1),
+                ("raw_temporal_denoise_motion_protection_enable", "Denoise", "0", 0, 1),
+                ("bpr_correction", "BPR", "1", 0, 1),
+                ("tdc_sensor_enable", "TDC", "1", 0, 1),
+                ("nuc_correction", "NUC", "1", 0, 1),
+                ("ffc_correction", "FFC", "1", 0, 1),
+            )
+        ]
+        device.load_schema(descriptors)
+        combo = device.group
+        self.assertEqual([combo.itemText(i) for i in range(combo.count())], [
+            "Liveview & Display", "Liveview", "Display", "Gamma",
+            "Contrast (AGC)", "Weighted Mapping", "Percentile Linear",
+            "Denoise", "Spatial Mean", "Temporal Basic", "Temporal Motion",
+            "Correction & Shutter", "BPR", "TDC", "NUC", "FFC", "Shutter",
+        ])
+        for row in (0, 4, 7, 11):
+            self.assertFalse(combo.model().flags(combo.model().index(row, 0)) & Qt.ItemIsSelectable)
+            self.assertIsNone(combo.itemData(row))
+        combo.setCurrentText("Gamma")
+        QTest.keyClick(combo, Qt.Key_Down)
+        self.assertEqual(combo.currentText(), "Weighted Mapping")
+        self.assertEqual(device.key.currentData(), "agc_weighted_clip_limit")
+        device.load_schema(reversed(descriptors))
+        self.assertEqual(combo.currentText(), "Weighted Mapping")
+        self.assertEqual(device.key.currentData(), "agc_weighted_clip_limit")
+
     def test_device_settings_separate_each_denoise_mode(self):
         self.handshake()
         p = self.page
@@ -386,7 +425,7 @@ class QtProtocolTests(unittest.TestCase):
         self.response(5, {"ok": True, "settings": descriptors})
         self.assertEqual(
             [device.group.itemText(i) for i in range(device.group.count())],
-            ["Spatial Mean", "Temporal Basic", "Temporal Motion"],
+            ["Denoise", "Spatial Mean", "Temporal Basic", "Temporal Motion"],
         )
         self.assertNotIn(prefix + "enable", device.saved_cfg_settings())
         for group, suffixes in (

@@ -3,7 +3,7 @@
 import math
 
 import numpy as np
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLayout, QPushButton, QVBoxLayout
 
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
@@ -42,6 +42,11 @@ class TdcCalibrationDialog(QDialog):
         self.retry_metadata = None
         self.sample_error = ""
         self.upload_cancellable = False
+        self.temperature_request_id = None
+        self._temperature_channel = None
+        self._temperature_timer = QTimer(self)
+        self._temperature_timer.setInterval(1000)
+        self._temperature_timer.timeout.connect(self._poll_temperature)
 
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QLayout.SetFixedSize)
@@ -64,10 +69,13 @@ class TdcCalibrationDialog(QDialog):
         self.channel = FocusWheelComboBox()
         self.channel.setAccessibleName("Component")
         self.channel.addItems(TDC_TARGETS)
-        self.channel.currentTextChanged.connect(self._reset_points)
+        self.channel.currentTextChanged.connect(self._component_changed)
+        self.temperature_title = QLabel(f"{self.channel.currentText()} Temperature")
+        self.temperature_label = QLabel("—")
         self.low_label = QLabel("—")
         self.high_label = QLabel("—")
         form.addRow("Component", self.channel)
+        form.addRow(self.temperature_title, self.temperature_label)
         form.addRow("Low sample", self.low_label)
         form.addRow("High sample", self.high_label)
         layout.addWidget(self.parameters)
@@ -101,6 +109,44 @@ class TdcCalibrationDialog(QDialog):
         if self.available:
             self._reset_points()
             self.open()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._temperature_timer.start()
+        self._poll_temperature()
+
+    def hideEvent(self, event):
+        self._temperature_timer.stop()
+        self._temperature_channel = None
+        self.temperature_label.setText("—")
+        super().hideEvent(event)
+
+    def _component_changed(self, channel):
+        self._temperature_channel = None
+        self.temperature_title.setText(f"{channel} Temperature")
+        self.temperature_label.setText("—")
+        self._reset_points()
+        if self._temperature_timer.isActive():
+            self._temperature_timer.start()
+            self._poll_temperature()
+
+    def _poll_temperature(self):
+        if not self.isVisible() or not self.available or self.active or self.temperature_request_id is not None:
+            return
+        channel = self.channel.currentText()
+        self.temperature_request_id = self.send(f"GET {channel.lower()} temperature", quiet=True)
+        self._temperature_channel = channel if self.temperature_request_id is not None else None
+
+    def temperature_reply(self, request_id, value):
+        if request_id != self.temperature_request_id:
+            return False
+        self.temperature_request_id = None
+        if self._temperature_channel == self.channel.currentText() and self.isVisible():
+            temperature = value.get("value")
+            valid = value.get("ok") and type(temperature) in (int, float) and math.isfinite(temperature)
+            self.temperature_label.setText(f"{temperature:.4f} °C" if valid else "Unavailable")
+        self._temperature_channel = None
+        return True
 
     def refresh(self):
         ready = self.available and not self.active
@@ -267,6 +313,9 @@ class TdcCalibrationDialog(QDialog):
     def disconnected(self):
         self.available = False
         self.capture_component = False
+        self.temperature_request_id = None
+        self._temperature_channel = None
+        self.temperature_label.setText("—")
         self.uploader.disconnected()
         self._reset_points()
         self._finish_capture("Device disconnected.")

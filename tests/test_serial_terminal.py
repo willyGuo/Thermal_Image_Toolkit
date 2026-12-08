@@ -9,7 +9,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5.QtCore import QObject, Qt, pyqtSignal
 from PyQt5.QtSerialPort import QSerialPort
-from PyQt5.QtTest import QTest
+from PyQt5.QtTest import QSignalSpy, QTest
 from PyQt5.QtWidgets import QPushButton
 from thermal_toolkit.core.qt import QApplication
 from thermal_toolkit.features.serial_terminal import page as terminal
@@ -106,13 +106,14 @@ class SerialTerminalTests(unittest.TestCase):
         self.page.connect_btn.click()
         self.assertTrue(self.page.port.isOpen())
 
-    def connect_calibration(self, page):
+    def connect_calibration(self, page, **capabilities):
         page.connect_btn.click()
         hello = dict(ok=True, protocol=1, raw_ack=True, link_session=5, device="NT533",
                      bpr_capture=True, nuc_raw_calibration=True, width=640, height=480,
                      sensor_bits=12, container_bits=16, table_upload=True,
                      table_targets={"dpc": "/mnt/userdata/thermal_op/dpc_table.bin",
                                     "nuc_kb": "/mnt/userdata/thermal_op"})
+        hello.update(capabilities)
         for request, data in (
             (1, hello), (2, dict(ok=True, settings=[])), (3, dict(ok=True, liveview=True)), (4, dict(ok=True, commands=[])),
         ):
@@ -155,6 +156,62 @@ class SerialTerminalTests(unittest.TestCase):
         for command in ("EXEC ffc RUN", "EXEC ffc SHADING", terminal.FFC_RAW_COMMAND):
             self.assertEqual(buttons[command].objectName(), self.page.device.snapshot.objectName())
         self.assertEqual(self.page.tdc_dialog.objectName(), self.page.nuc_dialog.objectName())
+
+    def test_tdc_temperature_poll_tracks_selected_component_and_capture(self):
+        p = self.page
+        self.connect_calibration(p, tdc_raw_calibration=True, tdc_capture_component=True,
+                                 sensor_temperature=True, lens_temperature=True,
+                                 table_targets={"tdc_sensor": "/tmp/tdc_sensor.bin", "tdc_lens": "/tmp/tdc_lens.bin"})
+        dialog = p.tdc_dialog
+        console = p.console.toPlainText()
+
+        def reply(request, **value):
+            p.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(value).encode()))
+
+        p.device.action_buttons["TDC"].click()
+        self.assertEqual(dialog.temperature_title.text(), "Sensor Temperature")
+        self.assertEqual(p.port.writes[-1], b"@5 GET sensor temperature\r\n")
+        self.assertTrue(dialog.capture_button.isEnabled())
+        reply(5, ok=True, value=30.125)
+        self.assertEqual(dialog.temperature_label.text(), "30.1250 °C")
+        self.assertEqual(p.device.sensor_temperature.text(), "Not read")
+        timer = dialog._temperature_timer
+        self.assertEqual(timer.interval(), 1000)
+        self.assertTrue(QSignalSpy(timer.timeout).wait(2000))
+        self.assertEqual(p.port.writes[-1], b"@6 GET sensor temperature\r\n")
+        timer.timeout.emit()
+        self.assertEqual(len(p.port.writes), 6)
+
+        dialog.channel.setCurrentText("Lens")
+        self.assertEqual(dialog.temperature_title.text(), "Lens Temperature")
+        reply(6, ok=True, value=31.5)
+        self.assertEqual(dialog.temperature_label.text(), "—")
+        timer.timeout.emit()
+        self.assertEqual(p.port.writes[-1], b"@7 GET lens temperature\r\n")
+        reply(7, ok=True, value=35.75)
+        self.assertEqual(dialog.temperature_label.text(), "35.7500 °C")
+
+        timer.timeout.emit()
+        command, sent, quiet = p._pending[8]
+        p._pending[8] = (command, sent - 11, quiet)
+        p._check_timeouts()
+        self.assertEqual(dialog.temperature_label.text(), "Unavailable")
+        timer.timeout.emit()
+        self.assertEqual(p.port.writes[-1], b"@9 GET lens temperature\r\n")
+        dialog.capture_button.click()
+        self.assertEqual(p.port.writes[-1], b"@10 EXEC tdc CAPTURE LENS\r\n")
+        reply(9, ok=True, value=36)
+        timer.timeout.emit()
+        self.assertEqual(len(p.port.writes), 10)
+        reply(10, ok=False, error="Test capture ended.")
+        timer.timeout.emit()
+        self.assertEqual(p.port.writes[-1], b"@11 GET lens temperature\r\n")
+
+        dialog.close()
+        self.assertFalse(timer.isActive())
+        reply(11, ok=True, value=36.5)
+        self.assertEqual(dialog.temperature_label.text(), "—")
+        self.assertEqual(p.console.toPlainText(), console)
 
     def test_tdc_math_diagnostic_renders_the_device_table(self):
         p = self.page

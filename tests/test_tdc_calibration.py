@@ -46,6 +46,8 @@ class TdcCalibrationTests(unittest.TestCase):
         dialog.chunk = 256
         dialog.channel.setCurrentText("Lens")
         dialog.open_calibration()
+        self.assertEqual(sent, ["GET lens temperature"])
+        dialog.temperature_reply(dialog.temperature_request_id, {"ok": True, "value": 20})
         capture = dialog.capture_button
         self.assertEqual(dialog.objectName(), "calibrationDialog")
         self.assertEqual(dialog.parameters.objectName(), "calibrationParameters")
@@ -68,6 +70,8 @@ class TdcCalibrationTests(unittest.TestCase):
         with patch.object(dialog.uploader, "start_payload") as upload:
             capture.click()
             self.assertFalse(capture.isEnabled())
+            dialog._temperature_timer.timeout.emit()
+            self.assertEqual(sent[-1], "EXEC tdc CAPTURE LENS")
             for dn in (1000, 1001, 1001, 1000):
                 sample(dn, 20)
             self.assertIn("Lens 20.0000", dialog.low_label.text())
@@ -89,8 +93,8 @@ class TdcCalibrationTests(unittest.TestCase):
         self.assertFalse(dialog.result_banner.isHidden())
         self.assertIn("Loaded into Liveview", dialog.result_banner.detail.text())
         dialog.close()
-        self.assertEqual(sent, ["EXEC tdc CAPTURE LENS"] * 8)
-        self.assertEqual(ack, [(101 + i, "OK") for i in range(8)])
+        self.assertEqual(sent, ["GET lens temperature"] + ["EXEC tdc CAPTURE LENS"] * 8)
+        self.assertEqual(ack, [(102 + i, "OK") for i in range(8)])
 
 
 if __name__ == "__main__":

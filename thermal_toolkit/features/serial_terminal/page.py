@@ -107,6 +107,7 @@ class SerialTerminalPage(QWidget):
         self._request_id = 0
         self._pending = {}
         self._protocol_ready = False
+        self._system_status_received = False
         self._link_session = None
         self._firmware_version = None
         self._last_capture_rx = 0
@@ -384,6 +385,7 @@ class SerialTerminalPage(QWidget):
         was_connected = self._connected
         self._connected = False
         self._protocol_ready = False
+        self._system_status_received = False
         self._link_session = None
         self._firmware_version = None
         self._recording = False
@@ -479,6 +481,9 @@ class SerialTerminalPage(QWidget):
                 self.append_received(self._decoder.decode(item))
                 continue
             if isinstance(item, ProtocolFault):
+                if item.kind == RESPONSE and self.tdc_dialog.temperature_reply(item.request_id, {}):
+                    self._pending.pop(item.request_id, None)
+                    continue
                 if (item.kind in (RAW_BEGIN, RAW_DATA, RAW_END)
                     and item.transfer_id in self._rejected_transfers):
                     continue
@@ -607,7 +612,7 @@ class SerialTerminalPage(QWidget):
             return False
         sent = time.monotonic()
         self._pending[self._request_id] = (command, sent, quiet)
-        if cmd.kind in ("sensor_temperature", "lens_temperature"):
+        if command in TEMPERATURE_COMMANDS and not quiet:
             self.device.temperature_notice("Reading...", cmd.module)
         elif cmd.kind in ("gsk_get", "gsk_set"):
             self.device.gsk_notice("")
@@ -640,6 +645,8 @@ class SerialTerminalPage(QWidget):
             return
         command, _sent, quiet = pending
         cmd = decode_command(command)
+        if self.tdc_dialog.temperature_reply(frame.request_id, value):
+            return
         if cmd.kind == "dfu":
             self.firmware_dialog.acknowledged(frame.request_id, value)
             self.append_record("RX" if value.get("ok") else "ERROR", f"{command} {json.dumps(value)}")
@@ -732,6 +739,7 @@ class SerialTerminalPage(QWidget):
             version = value.get("firmware")
             self._firmware_version = version if isinstance(version, str) and version else None
             self._protocol_ready = True
+            self._system_status_received = False
             self._record_crc_retry = value.get("record_crc_retry") is True
             self._snapshot_crc_retry = value.get("snapshot_crc_retry") is True
             self._bpr_crc_retry = value.get("bpr_crc_retry") is True
@@ -808,6 +816,8 @@ class SerialTerminalPage(QWidget):
         elif cmd.kind == "shutter_get":
             self.device.update_shutter(value.get("value"))
         elif cmd.kind == "status" and cmd.module in ("system", "raw"):
+            if cmd.module == "system" and self._protocol_ready:
+                self._system_status_received = True
             self.device.update_gamma(value.get("gamma"))
             self.device.update_shutter(value.get("shutter"))
             if "nuc_phase" in value:
@@ -1055,6 +1065,8 @@ class SerialTerminalPage(QWidget):
             limit = cmd.timeout
             if now - sent > limit:
                 self._pending.pop(request, None)
+                if self.tdc_dialog.temperature_reply(request, {}):
+                    continue
                 if command == SENSOR_COMMAND_LIST and quiet:
                     continue
                 transfer = self.active_file_transfer()
@@ -1107,12 +1119,19 @@ class SerialTerminalPage(QWidget):
             self.send_command("GET system status", quiet=True)
 
     def _sync_control_pending(self):
-        pending = self.active_file_transfer() is not None or any(decode_command(command).blocks_controls for command, _sent, _quiet in self._pending.values())
+        # Quiet temperature requests are the TDC readout and must leave Capture enabled.
+        pending = self.active_file_transfer() is not None or any(
+            decode_command(command).blocks_controls
+            for command, _sent, quiet in self._pending.values()
+            if not (quiet and command in TEMPERATURE_COMMANDS)
+        )
         blocked = pending or self.nuc_dialog.active or self.tdc_dialog.active or bool(self.bpr_dialog.phase)
+        # DFU can recover firmware whose settings schema this Toolkit cannot load.
         self.firmware_dialog.available = (
-            self._protocol_ready and self.dfu_supported and self.device.ready
+            self._protocol_ready and self.dfu_supported and self._system_status_received
             and not blocked and not self.device.capture_active
         )
+        self.device.firmware_update.setEnabled(self.firmware_dialog.available and not self.firmware_dialog.active)
         self.firmware_dialog.refresh()
         blocked = blocked or self.firmware_dialog.active
         self.device.set_control_pending(blocked)
@@ -1141,7 +1160,7 @@ class SerialTerminalPage(QWidget):
             self.firmware_dialog.open_update(self.port_combo.currentData())
 
     def _request_firmware_dfu(self):
-        if self._protocol_ready and self.dfu_supported and self.send_command(DFU_ENTER_COMMAND):
+        if self.firmware_dialog.available and self.send_command(DFU_ENTER_COMMAND):
             return self._request_id
         return None
 
@@ -1169,6 +1188,8 @@ class SerialTerminalPage(QWidget):
         return None
 
     def _send_calibration_request(self, command, *, quiet=False):
+        if command in TEMPERATURE_COMMANDS and command in self.device.unsupported_actions:
+            return None
         if self.send_command(command, quiet=quiet):
             return self._request_id
         return None
