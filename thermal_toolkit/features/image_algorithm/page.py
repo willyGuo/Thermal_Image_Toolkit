@@ -9,7 +9,11 @@ from thermal_toolkit.algorithms.balanced_background import BALANCED_BACKGROUND_T
 from thermal_toolkit.algorithms.histogram import build_weighted_histogram
 from thermal_toolkit.algorithms.mapping import raw_to_display_u8
 from thermal_toolkit.algorithms.raw_shift import raw_right_shift
-from thermal_toolkit.algorithms.parameters import DEFAULT_TONE_MAPPING_PARAMETERS, TONE_MAPPING_OPTIONS
+from thermal_toolkit.algorithms.parameters import (
+    DEFAULT_TONE_MAPPING_PARAMETERS,
+    TONE_MAPPING_OPTIONS,
+    WEIGHTED_GAIN_LIMIT_MAX,
+)
 from thermal_toolkit.algorithms.weighted_grid import weighted_tiles
 from thermal_toolkit.algorithms.pipeline import apply_algorithm_pipeline, pipeline_execution_json, pipeline_record_image
 from thermal_toolkit.algorithms.tone_mapping import apply_tone_mapping, tone_mapping_parameters
@@ -153,7 +157,7 @@ class ImageAlgorithmPageMixin:
         )
         self.tone_histogram_weighted_grid = FocusWheelSpinBox()
         self.tone_histogram_weighted_gain_limit = FocusWheelDoubleSpinBox()
-        self.tone_histogram_weighted_gain_limit.setRange(0.0, 4.0)
+        self.tone_histogram_weighted_gain_limit.setRange(0.0, WEIGHTED_GAIN_LIMIT_MAX)
         self.tone_histogram_weighted_gain_limit.setDecimals(1)
         self.tone_histogram_weighted_gain_limit.setSingleStep(0.1)
         self.tone_histogram_weighted_gain_limit.setSpecialValueText("0.0 (Off)")

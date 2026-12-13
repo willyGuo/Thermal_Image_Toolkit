@@ -3,6 +3,7 @@
 from thermal_toolkit.algorithms.fieldscale import FIELDSCALE_RAW14_MAX
 from thermal_toolkit.algorithms.balanced_background import BALANCED_BACKGROUND_TOOLTIP
 from thermal_toolkit.algorithms.parameters import (
+    WEIGHTED_GAIN_LIMIT_MAX,
     AlgorithmStage, DEFAULT_TONE_MAPPING_PARAMETERS,
     IMAGE_ALGORITHM_DESCRIPTIONS,
     PIPELINE_ALGORITHM_OPTIONS,
@@ -190,7 +191,7 @@ class AlgorithmPipelineEditor(QWidget):
             "then normalize to 0..255 before Gain Limit. Enter any finite value >= 1; no fixed upper limit. 1 preserves the original mapping."
         )
         self.stage_histogram_weighted_gain_limit = FocusWheelDoubleSpinBox()
-        self.stage_histogram_weighted_gain_limit.setRange(0.0, 4.0)
+        self.stage_histogram_weighted_gain_limit.setRange(0.0, WEIGHTED_GAIN_LIMIT_MAX)
         self.stage_histogram_weighted_gain_limit.setDecimals(1)
         self.stage_histogram_weighted_gain_limit.setSingleStep(0.1)
         self.stage_histogram_weighted_gain_limit.setSpecialValueText("0.0 (Off)")

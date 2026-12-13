@@ -107,6 +107,7 @@ class DualUvcPageMixin:
             button.clicked.connect(callback)
             setattr(self, f'dual_uvc_{attr}_btn', button)
             layout.addWidget(button, row, col, 1, span)
+        layout.addWidget(self.create_uvc_preview_on_top_checkbox(), 4, 0, 1, 2)
         f.insertRow(2, controls)
         self.stack.addWidget(p)
         self.dual_uvc_count.currentIndexChanged.connect(self.dual_uvc_count_changed)
@@ -215,8 +216,9 @@ class DualUvcPageMixin:
         for key, info, name in zip(keys, infos, self.dual_uvc_image_names()):
             buffer = self.dual_uvc_get('buffer', key)
             buffer.clear()
-            for field, value in (('frame', None), ('buffer_sequence', 0), ('frame_time', 0.0), ('actual_fps', 0.0), ('output_fps', 0.0), ('frame_count', 0), ('fps_started', time.perf_counter())):
+            for field, value in (('frame', None), ('buffer_sequence', 0), ('frame_time', 0.0), ('actual_fps', 0.0), ('output_fps', 0.0)):
                 self.dual_uvc_set(field, key, value)
+            self.dual_uvc_get('fps_counter', key).reset()
             worker = UvcCaptureThread(info['index'], self.width, self.height, int(DEFAULT_UVC_FPS), UVC_RECONNECT_SECONDS, self, frame_consumer=buffer.submit, capture_mode=DEFAULT_UVC_CAPTURE_MODE, camera_device_id=info['device_id'], camera_name=info['name'])
             worker.camera_opened.connect(self.handle_dual_uvc_camera_opened)
             worker.status_changed.connect(self.handle_dual_uvc_status)
@@ -228,7 +230,7 @@ class DualUvcPageMixin:
         for preview in (self.preview_original, self.preview_result, self.dual_uvc_preview_c, self.dual_uvc_preview_d):
             preview.set_array(None)
         self.update_dual_uvc_button_states()
-        self.dual_uvc_display_timer.start()
+        self.dual_uvc_notifications.start()
         self.log.append(f'Starting UVC comparison: {len(keys)} cameras')
         for key in keys:
             self.dual_uvc_get('worker', key).start()
@@ -236,7 +238,7 @@ class DualUvcPageMixin:
     def stop_dual_uvc_cameras(self, _checked=False, log_message=True, wait_ms=2000):
         self.dual_uvc_restart_when_stopped = False
         self.close_uvc_video_window('Dual UVC Compare')
-        self.dual_uvc_display_timer.stop()
+        self.dual_uvc_notifications.stop()
         recording_stopped = self.stop_dual_uvc_recording(reason='UVC cameras stopped', log_message=log_message)
         workers = self.dual_uvc_workers()
         for worker in workers:
@@ -288,7 +290,9 @@ class DualUvcPageMixin:
     def consume_dual_uvc_latest_frames(self):
         updated = False
         for key in self.dual_uvc_active_keys():
-            frame, sequence, timestamp = self.dual_uvc_get('buffer', key).take_latest(self.dual_uvc_get('buffer_sequence', key))
+            frame, sequence, timestamp = self.dual_uvc_get('buffer', key).take_latest(
+                self.dual_uvc_get('buffer_sequence', key), copy=False
+            )
             if frame is not None and self.dual_uvc_get('worker', key) is not None:
                 self.dual_uvc_set('buffer_sequence', key, sequence)
                 self.handle_dual_uvc_frame(key, frame, timestamp, submit_recording=False)
@@ -301,19 +305,13 @@ class DualUvcPageMixin:
         if key not in self.dual_uvc_active_keys():
             return
         gray = uvc_to_gray(frame)
-        display = gray.copy() if gray.dtype == np.uint8 else raw_to_display_u8(gray, self.raw_max)
+        display = gray if gray.dtype == np.uint8 else raw_to_display_u8(gray, self.raw_max)
         if self.app_settings['camera_mirror'].get(f'camera_{key}', False):
-            display = np.ascontiguousarray(display[:, ::-1])
+            display = cv2.flip(display, 1)
         now = time.perf_counter() if frame_time is None else float(frame_time)
         self.dual_uvc_set('frame', key, display)
         self.dual_uvc_set('frame_time', key, now)
-        count = self.dual_uvc_get('frame_count', key) + 1
-        elapsed = now - self.dual_uvc_get('fps_started', key)
-        if elapsed >= 0.5:
-            self.dual_uvc_set('output_fps', key, count / elapsed)
-            self.dual_uvc_set('fps_started', key, now)
-            count = 0
-        self.dual_uvc_set('frame_count', key, count)
+        self.dual_uvc_set('output_fps', key, self.dual_uvc_get('fps_counter', key).frame(now))
         self.dual_uvc_get('status', key).setText(f'Camera {key.upper()} {display.shape[1]}x{display.shape[0]} | Output FPS {self.dual_uvc_get("output_fps", key):.1f}')
         if self.current_function_index() == len(self.FUNCTIONS) - 3:
             preview = {'a': self.preview_original, 'b': self.preview_result, 'c': self.dual_uvc_preview_c, 'd': self.dual_uvc_preview_d}[key]
@@ -342,7 +340,7 @@ class DualUvcPageMixin:
         self.update_dual_uvc_button_states()
         if all(worker is None for worker in self.dual_uvc_workers()):
             self.close_uvc_video_window('Dual UVC Compare')
-            self.dual_uvc_display_timer.stop()
+            self.dual_uvc_notifications.stop()
             if self.dual_uvc_restart_when_stopped:
                 self.dual_uvc_restart_when_stopped = False
                 QTimer.singleShot(0, self.start_dual_uvc_cameras)

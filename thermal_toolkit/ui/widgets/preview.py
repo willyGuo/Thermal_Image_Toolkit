@@ -4,6 +4,7 @@ import numpy as np
 from thermal_toolkit.core.opencv import cv2
 from thermal_toolkit.core.qt import (
     QColor,
+    QEvent,
     QFont,
     QImage,
     QLabel,
@@ -44,7 +45,9 @@ class PreviewLabel(QLabel):
             self.image_changed.emit()
             return
         if array.ndim == 2:
-            img8 = np.ascontiguousarray(np.clip(array, 0, 255).astype(np.uint8))
+            if array.dtype != np.uint8:
+                array = np.clip(array, 0, 255).astype(np.uint8)
+            img8 = np.ascontiguousarray(array)
             qimg = QImage(img8.data, img8.shape[1], img8.shape[0], img8.strides[0], QImage.Format_Grayscale8).copy()
         else:
             rgb = np.ascontiguousarray(array[:, :, :3])
@@ -173,6 +176,7 @@ class UvcVideoWindow(QWidget):
     """Resizable image-only window for UVC views and recording layouts."""
 
     closed = pyqtSignal()
+    restored = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Window)
@@ -187,38 +191,55 @@ class UvcVideoWindow(QWidget):
         layout.setSpacing(0)
         self.image_label = QLabel()
         self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.setStyleSheet("background:#000000; border:none;")
+        self.image_label.setStyleSheet("background:#000000; color:#e0e3e8; border:none;")
         layout.addWidget(self.image_label)
 
-    def set_bgr_frame(self, frame):
-        array = np.asarray(frame)
-        if array.ndim != 3 or array.shape[2] < 3:
+    def set_always_on_top(self, enabled):
+        if bool(self.windowFlags() & Qt.WindowStaysOnTopHint) == enabled:
             return
-        bgr = np.ascontiguousarray(array[:, :, :3].astype(np.uint8))
-        bgr_format = getattr(QImage, "Format_BGR888", None)
-        if bgr_format is not None:
-            image = QImage(
-                bgr.data,
-                bgr.shape[1],
-                bgr.shape[0],
-                bgr.strides[0],
-                bgr_format,
-            ).copy()
+
+        visible = self.isVisible()
+        state = self.windowState()
+        geometry = self.normalGeometry()
+        # Qt hides the widget on a flag change. Restore the normal geometry
+        # before reapplying the state so a maximized window can shrink again.
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, enabled)
+        self.setWindowState(Qt.WindowNoState)
+        if geometry.isValid():
+            self.setGeometry(geometry)
+        self.setWindowState(state)
+        if visible:
+            self.show()
+
+    def set_frame(self, frame):
+        array = np.asarray(frame)
+        if array.ndim == 2:
+            pixels = np.ascontiguousarray(array, dtype=np.uint8)
+            pixel_format = QImage.Format_Grayscale8
+        elif array.ndim == 3 and array.shape[2] >= 3:
+            pixels = np.ascontiguousarray(array[:, :, :3], dtype=np.uint8)
+            pixel_format = getattr(QImage, "Format_BGR888", None)
+            if pixel_format is None:
+                pixels = cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)
+                pixel_format = QImage.Format_RGB888
         else:
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            image = QImage(
-                rgb.data,
-                rgb.shape[1],
-                rgb.shape[0],
-                rgb.strides[0],
-                QImage.Format_RGB888,
-            ).copy()
-        self._pixmap = QPixmap.fromImage(image)
+            return
+        image = QImage(
+            pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0], pixel_format
+        ).copy()
+        self.set_pixmap(QPixmap.fromImage(image))
+
+    def set_pixmap(self, pixmap):
+        self._pixmap = pixmap
         self._rescale()
 
     def clear_frame(self):
         self._pixmap = None
         self.image_label.clear()
+
+    def show_status_message(self, message):
+        self.clear_frame()
+        self.image_label.setText(message)
 
     def _rescale(self):
         if self._pixmap is not None and not self._pixmap.isNull():
@@ -233,6 +254,12 @@ class UvcVideoWindow(QWidget):
     def resizeEvent(self, event):
         self._rescale()
         super().resizeEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (event.type() == QEvent.WindowStateChange
+                and event.oldState() & Qt.WindowMinimized and not self.isMinimized()):
+            self.restored.emit()
 
     def closeEvent(self, event):
         super().closeEvent(event)

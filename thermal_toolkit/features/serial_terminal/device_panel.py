@@ -2,8 +2,8 @@
 import math
 import re
 from PyQt5.QtCore import QRegularExpression, pyqtSignal
-from PyQt5.QtGui import QColor, QRegularExpressionValidator
-from PyQt5.QtWidgets import QMessageBox, QProgressBar, QStyledItemDelegate
+from PyQt5.QtGui import QRegularExpressionValidator
+from PyQt5.QtWidgets import QMessageBox, QProgressBar
 from thermal_toolkit.core.constants import UVC_FPS_OPTIONS
 from thermal_toolkit.core.qt import (
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
@@ -12,7 +12,7 @@ from thermal_toolkit.core.qt import (
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 from .commands import (
-    CFG_KEYS, GROUP_LABELS, GSK_READ_COMMAND, GSK_WRITE_COMMAND,
+    CFG_KEYS, GROUP_LABELS, GSK_READ_COMMAND, GSK_WRITE_COMMAND, RAW_STAGE_LABELS,
     LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, setting_command,
 )
 
@@ -26,9 +26,8 @@ SETTING_LABELS = {
     "agc_weighted_gain_limit": "Gain Limit High",
     "agc_weighted_gain_limit_low": "Gain Limit Low",
     "agc_weighted_gain_limit_high_span_dn": "Gain Limit High Span (DN)",
-    "agc_weighted_band_weight": "CDF Band Weight",
-    "agc_weighted_band_low_percentile": "CDF Band Low Percentile",
-    "agc_weighted_band_high_percentile": "CDF Band High Percentile",
+    "agc_weighted_lut_apply_mode": "LUT Apply Mode",
+    "agc_histogram_p1_p99_lut_apply_mode": "LUT Apply Mode",
     "fps": "FPS",
     "gamma": "Gamma",
     "shutter": "Position",
@@ -37,20 +36,12 @@ SETTING_LABELS = {
     "tdc_lens_enable": "Lens TDC",
     "tdc_sensor_reference_temperature_c": "Sensor Reference Temperature (°C)",
     "tdc_lens_reference_temperature_c": "Lens Reference Temperature (°C)",
-    "raw_temporal_denoise_legacy_enable": "Enable",
-    "raw_temporal_denoise_spatial_enable": "Enable",
-    "raw_temporal_denoise_spatial_kernel_size": "Mean Filter Size",
-    "raw_temporal_denoise_motion_protection_enable": "Enable",
-    "raw_temporal_denoise_threshold_dn": "Difference Threshold (DN)",
-    "raw_temporal_denoise_legacy_history_limit_dn": "History Correction Limit (DN)",
-    "raw_temporal_denoise_motion_history_limit_dn": "History Correction Limit (DN)",
 }
 
 RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter"}
 GROUP_SECTIONS = (
     ("Liveview & Display", ("Liveview", "Display", "Gamma")),
     ("Contrast (AGC)", ("Weighted Mapping", "Percentile Linear")),
-    ("Denoise", ("Spatial Mean", "Temporal Basic", "Temporal Motion")),
     ("Correction & Shutter", ("BPR", "TDC", "NUC", "FFC", "Shutter")),
 )
 
@@ -64,15 +55,6 @@ def _setting_group(item):
 
 def _is_switch(item):
     return (item["min"], item["max"], item["step"]) == (0, 1, 1)
-
-
-class _GroupSectionDelegate(QStyledItemDelegate):
-    def initStyleOption(self, option, index):
-        super().initStyleOption(option, index)
-        if index.data(Qt.UserRole) is None:
-            option.font.setBold(True)
-        else:
-            option.text = "\u2002" + option.text
 
 
 class DevicePanel(QWidget):
@@ -100,7 +82,7 @@ class DevicePanel(QWidget):
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setVerticalSpacing(6)
         self.group = FocusWheelComboBox()
-        self.group.setItemDelegate(_GroupSectionDelegate(self.group))
+        self.group.setObjectName("deviceSettingsGroup")
         self.key = FocusWheelComboBox()
         self.key.setMinimumContentsLength(12)
         self.key.setSizeAdjustPolicy(self.key.AdjustToMinimumContentsLengthWithIcon)
@@ -142,11 +124,10 @@ class DevicePanel(QWidget):
         self.snapshot_stage.addItem("All available stages", "all")
         self.record_stage = FocusWheelComboBox()
         self.record_stage.setAccessibleName("Recording Stage")
-        for label, stage in (("Original RAW", "original"), ("Corrected RAW (before denoise)", "corrected"),
-                             ("Post Denoise RAW", "dns"), ("AGC Output RAW", "agc")):
+        for stage, label in RAW_STAGE_LABELS.items():
             self.snapshot_stage.addItem(label, stage)
             self.record_stage.addItem(label, stage)
-        self.record_stage.setCurrentIndex(1)
+        self.record_stage.setCurrentIndex(self.record_stage.findData("corrected"))
         for combo in (self.snapshot_stage, self.record_stage):
             combo.setMinimumContentsLength(12)
             combo.setSizeAdjustPolicy(combo.AdjustToMinimumContentsLengthWithIcon)
@@ -333,14 +314,22 @@ class DevicePanel(QWidget):
         for item in descriptors:
             if not isinstance(item, dict) or not isinstance(item.get("key"), str):
                 raise ValueError("Invalid device settings schema")
-            if item["key"] == "output_mode":  # Retired setting still listed by older firmware.
+            key = item["key"]
+            if key in (
+                "output_mode",
+                "agc_weighted_band_weight",
+                "agc_weighted_band_low_percentile",
+                "agc_weighted_band_high_percentile",
+                "agc_weighted_lut_update_interval_frames",
+                "agc_histogram_p1_p99_lut_update_interval_frames",
+            ):  # Older firmware can still list retired settings.
                 continue
-            if item["key"] not in CFG_KEYS and item["key"] not in RUNTIME_GROUPS:
+            if key not in CFG_KEYS and key not in RUNTIME_GROUPS:
                 raise ValueError("Unknown device setting")
             for field in ("value", "min", "max", "step", "group", "apply"):
                 if field not in item:
                     raise ValueError("Incomplete device settings schema")
-            schema[item["key"]] = item
+            schema[key] = item
         self._replace_schema(schema)
 
     def _replace_schema(self, schema):
@@ -369,7 +358,6 @@ class DevicePanel(QWidget):
             self.group.addItem(title)
             header = self.group.model().item(self.group.count() - 1)
             header.setFlags(Qt.NoItemFlags)
-            header.setForeground(QColor("#86bce2"))
             for name in available:
                 self.group.addItem(name, name)
                 del groups[name]
@@ -447,7 +435,7 @@ class DevicePanel(QWidget):
         settings = (item for item in self.schema.values() if _setting_group(item) == group)
         for item in sorted(settings, key=lambda item: not _is_switch(item)):
             key = item["key"]
-            label = key.removeprefix("raw_temporal_denoise_").removeprefix("agc_histogram_p1_p99_").removeprefix("agc_weighted_").replace("_", " ").title()
+            label = key.removeprefix("agc_histogram_p1_p99_").removeprefix("agc_weighted_").replace("_", " ").title()
             self.key.addItem(SETTING_LABELS.get(key, label), key)
         self.key.blockSignals(False)
         self._key_changed()
@@ -466,8 +454,8 @@ class DevicePanel(QWidget):
                        if item["min"] <= fps <= item["max"]]
         elif key == "pseudo_color_mode":
             options = [(name, str(n)) for n, name in enumerate(("Grayscale", "Reverse", "Rainbow", "Hot Iron"))]
-        elif key == "raw_temporal_denoise_spatial_kernel_size":
-            options = [(f"{n} x {n}", str(n)) for n in (3, 5, 9)]
+        elif key in ("agc_weighted_lut_apply_mode", "agc_histogram_p1_p99_lut_apply_mode"):
+            options = [("CPU LUT", "0"), ("ISP Tone Curve", "1")]
         elif key == "shutter":
             options = [("Open", "open"), ("Closed", "closed")]
             if item["value"] == "unknown":
@@ -488,7 +476,6 @@ class DevicePanel(QWidget):
             self.value.setDecimals(1 if item["step"] < 1 else 0)
             self.value.setRange(float(item["min"]), float(item["max"]))
             self.value.setSingleStep(float(item["step"]))
-            self.value.setSpecialValueText("1.0 (Off)" if key == "agc_weighted_band_weight" else "")
             self.value.setValue(float(item["value"]))
         hints = {"frame": "Saved to CFG; applied at the next frame.",
                  "immediate": "Saved to CFG; applied immediately.",

@@ -2,7 +2,8 @@
 
 try:
     from PyQt5.QtCore import (
-        QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+        QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, QUrl,
+        pyqtSignal,
     )
     from PyQt5.QtGui import (
         QColor, QDesktopServices, QFont, QImage, QPainter, QPainterPath,

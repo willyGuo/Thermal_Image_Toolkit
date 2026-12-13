@@ -5,7 +5,7 @@ import numpy as np
 import time
 from thermal_toolkit.algorithms.mapping import raw_to_display_u8, uvc_to_gray
 from thermal_toolkit.analysis.statistics import gray_image_analysis
-from thermal_toolkit.core.constants import DEFAULT_UVC_CAPTURE_MODE, UVC_FPS_OPTIONS, UVC_RECONNECT_SECONDS, UVC_VIEWER_ANALYSIS_INTERVAL_SECONDS
+from thermal_toolkit.core.constants import DEFAULT_UVC_CAPTURE_MODE, UVC_RECONNECT_SECONDS, UVC_VIEWER_ANALYSIS_INTERVAL_SECONDS
 from thermal_toolkit.core.opencv import cv2
 from thermal_toolkit.core.qt import QGridLayout, QLabel, QMessageBox, QPushButton, QSizePolicy, QTimer, QVBoxLayout, QWidget, Qt
 from thermal_toolkit.io.export import save_png, save_rgb_png
@@ -26,10 +26,6 @@ class SingleUvcPageMixin:
         self.viewer_uvc_note.setMaximumHeight(72)
         self.viewer_uvc_note.setStyleSheet('color:#c8d0d9; background:#292d33; border-left:3px solid #79afd3; border-radius:5px; padding:8px;')
         self.viewer_uvc_camera_combo = FocusWheelComboBox()
-        self.viewer_uvc_fps_combo = FocusWheelComboBox()
-        for fps in UVC_FPS_OPTIONS:
-            self.viewer_uvc_fps_combo.addItem(str(fps), fps)
-        self.viewer_uvc_fps_combo.setToolTip('Select the frame rate configured on the camera before starting preview.')
         self.viewer_uvc_start_btn = QPushButton('Start Camera')
         self.viewer_uvc_start_btn.setObjectName('startButton')
         self.viewer_uvc_start_btn.clicked.connect(self.start_uvc_viewer)
@@ -52,6 +48,7 @@ class SingleUvcPageMixin:
         self.viewer_uvc_refresh_btn = QPushButton('Refresh Cameras')
         self.viewer_uvc_refresh_btn.clicked.connect(self.refresh_camera_devices)
         self.viewer_uvc_show_fps_check = QualityScoreCheckBox('Show FPS')
+        self.viewer_uvc_show_fps_check.setChecked(True)
         self.viewer_uvc_show_fps_check.setToolTip('Show measured preview FPS in the image, captures and recordings. Gray statistics use the image without text.')
         self.viewer_uvc_show_fps_check.toggled.connect(self.on_uvc_viewer_show_fps_changed)
         viewer_controls = QWidget()
@@ -64,12 +61,16 @@ class SingleUvcPageMixin:
         viewer_controls_layout.addWidget(self.viewer_uvc_record_stop_btn, 2, 1)
         viewer_controls_layout.addWidget(self.viewer_uvc_refresh_btn, 3, 0, 1, 2)
         viewer_controls_layout.addWidget(self.viewer_uvc_show_fps_check, 4, 0, 1, 2)
+        viewer_controls_layout.addWidget(self.create_uvc_preview_on_top_checkbox(), 5, 0, 1, 2)
         self.viewer_uvc_status = QLabel('Camera stopped')
         self.viewer_uvc_status.setWordWrap(True)
+        self.viewer_uvc_status.setToolTip(
+            'RX counts decoded frames delivered by capture. Preview counts consumed frames. '
+            'GUI skipped counts frames replaced in the preview mailbox, not camera or USB drops. '
+            'The actual rolling-window duration is shown; startup uses the available interval.')
         self.viewer_uvc_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         f.addRow(self.viewer_uvc_note)
         f.addRow('CAMERA_INDEX', self.viewer_uvc_camera_combo)
-        f.addRow('Requested FPS', self.viewer_uvc_fps_combo)
         f.addRow(viewer_controls)
         f.addRow('Status', self.viewer_uvc_status)
         self.viewer_uvc_stats_group = CollapsibleGroupBox('Live Gray Statistics (8-bit)')
@@ -135,9 +136,20 @@ class SingleUvcPageMixin:
             })
         if self.viewer_uvc_frame is None:
             return
-        if self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
-            self.preview_result.set_array(self.uvc_viewer_display_frame())
-        self.update_uvc_video_window('Single UVC Statistic')
+        inline_visible = self.uvc_viewer_main_preview_visible()
+        presented = self.uvc_viewer_display_frame() if inline_visible else None
+        self.update_uvc_viewer_previews(presented, inline_visible)
+
+    def update_uvc_viewer_previews(self, presented, inline_visible):
+        pixmap = None
+        if inline_visible:
+            self.preview_result.set_array(presented)
+            pixmap = self.preview_result._pixmap
+        self.update_uvc_video_window('Single UVC Statistic', presented=presented, pixmap=pixmap)
+
+    def uvc_viewer_main_preview_visible(self):
+        return (self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic')
+                and self.preview_result.isVisible() and not self.isMinimized())
 
     def clear_uvc_viewer_analysis(self, reset_timeline=True):
         self.viewer_uvc_stats = None
@@ -150,7 +162,7 @@ class SingleUvcPageMixin:
         if hasattr(self, 'viewer_uvc_histogram_preview'):
             self.viewer_uvc_histogram_preview.set_array(None)
 
-    def update_uvc_viewer_analysis(self, image, frame_time=None):
+    def update_uvc_viewer_analysis(self, image, frame_time=None, *, force_histogram=False):
         stats, histogram = gray_image_analysis(image)
         self.viewer_uvc_stats = stats
         self.viewer_uvc_histogram = histogram
@@ -168,19 +180,28 @@ class SingleUvcPageMixin:
         values['full_clip'].setText(f"{stats['full_count']:,} ({stats['full_percent']:.3f}%)")
         values['limited_low'].setText(f"{stats['limited_low_count']:,} ({stats['limited_low_percent']:.3f}%)")
         values['limited_high'].setText(f"{stats['limited_high_count']:,} ({stats['limited_high_percent']:.3f}%)")
-        self.refresh_uvc_histogram_cdf()
+        self.refresh_uvc_histogram_cdf(force=force_histogram)
 
-    def refresh_uvc_histogram_cdf(self):
+    def refresh_uvc_histogram_cdf(self, force=False):
         show_cdf = self.app_settings['timeline'].get('raw_histogram_show_cdf', False)
         self.viewer_uvc_histogram_group.setTitle('Live Gray Histogram' + (' + CDF' if show_cdf else ''))
         if self.viewer_uvc_histogram_window is not None:
             self.viewer_uvc_histogram_window.setWindowTitle(self.uvc_histogram_window_title())
         if self.viewer_uvc_stats is None or self.viewer_uvc_histogram is None:
             return
+        inline_visible = (self.viewer_uvc_histogram_preview.isVisible()
+                          and not self.isMinimized())
+        window = self.viewer_uvc_histogram_window
+        popout_visible = (window is not None and window.isVisible()
+                          and not window.isMinimized())
+        if not (force or inline_visible or popout_visible):
+            return
         self.viewer_uvc_histogram_rgb = render_gray_histogram_rgb(
             self.viewer_uvc_histogram, self.viewer_uvc_stats, show_cdf=show_cdf)
-        self.viewer_uvc_histogram_preview.set_array(self.viewer_uvc_histogram_rgb)
-        self.update_uvc_histogram_window()
+        if inline_visible:
+            self.viewer_uvc_histogram_preview.set_array(self.viewer_uvc_histogram_rgb)
+        if popout_visible:
+            self.update_uvc_histogram_window()
 
     def uvc_histogram_window_title(self):
         show_cdf = self.app_settings['timeline'].get('raw_histogram_show_cdf', False)
@@ -189,6 +210,9 @@ class SingleUvcPageMixin:
     def open_uvc_histogram_window(self):
         if self.current_function_index() != self.FUNCTIONS.index('Single UVC Statistic'):
             return
+        if self.viewer_uvc_reconnect_device_id is not None:
+            return
+        self.refresh_uvc_histogram_cdf(force=True)
         if self.viewer_uvc_histogram_rgb is None:
             QMessageBox.information(self, 'No Histogram', 'Start Single UVC Statistic and wait for gray statistics first.')
             return
@@ -196,17 +220,19 @@ class SingleUvcPageMixin:
             self.viewer_uvc_histogram_window = self.create_uvc_preview_window(
                 'Single UVC Statistic'
             )
+            self.viewer_uvc_histogram_window.restored.connect(self.refresh_uvc_histogram_cdf)
         self.viewer_uvc_histogram_window.setWindowTitle(self.uvc_histogram_window_title())
-        self.viewer_uvc_histogram_window.set_bgr_frame(cv2.cvtColor(self.viewer_uvc_histogram_rgb, cv2.COLOR_RGB2BGR))
+        self.viewer_uvc_histogram_window.set_frame(cv2.cvtColor(self.viewer_uvc_histogram_rgb, cv2.COLOR_RGB2BGR))
         self.viewer_uvc_histogram_window.show()
         self.viewer_uvc_histogram_window.raise_()
         self.viewer_uvc_histogram_window.activateWindow()
 
     def update_uvc_histogram_window(self):
         window = self.viewer_uvc_histogram_window
-        if window is None or not window.isVisible() or self.viewer_uvc_histogram_rgb is None:
+        if (window is None or not window.isVisible() or self.viewer_uvc_histogram_rgb is None
+                or self.viewer_uvc_reconnect_device_id is not None):
             return
-        window.set_bgr_frame(cv2.cvtColor(self.viewer_uvc_histogram_rgb, cv2.COLOR_RGB2BGR))
+        window.set_frame(cv2.cvtColor(self.viewer_uvc_histogram_rgb, cv2.COLOR_RGB2BGR))
 
     def close_uvc_histogram_window(self):
         if self.viewer_uvc_histogram_window is None:
@@ -219,7 +245,15 @@ class SingleUvcPageMixin:
         resolution = None
         if self.viewer_uvc_frame is not None:
             resolution = {'width': int(self.viewer_uvc_frame.shape[1]), 'height': int(self.viewer_uvc_frame.shape[0])}
-        return {'capture_mode': DEFAULT_UVC_CAPTURE_MODE, 'selected_capture_mode': getattr(self.viewer_uvc_worker, 'selected_capture_mode', None), 'camera_index': camera_info['index'], 'camera_name': camera_info['name'], 'camera_device_id': camera_info['device_id'], 'requested_fps': self.viewer_uvc_fps_combo.currentData(), 'reported_camera_fps': round(self.viewer_uvc_actual_fps, 3), 'resolution': resolution}
+        return {
+            'capture_mode': DEFAULT_UVC_CAPTURE_MODE,
+            'selected_capture_mode': getattr(self.viewer_uvc_worker, 'selected_capture_mode', None),
+            'camera_index': camera_info['index'],
+            'camera_name': camera_info['name'],
+            'camera_device_id': camera_info['device_id'],
+            'reported_camera_fps': round(self.viewer_uvc_actual_fps, 3),
+            'resolution': resolution,
+        }
 
     @staticmethod
     def write_uvc_viewer_analysis_summary(summary, stats):
@@ -237,12 +271,12 @@ class SingleUvcPageMixin:
 
     def update_uvc_viewer_button_states(self):
         running = self.viewer_uvc_worker is not None
-        ready = running and self.viewer_uvc_frame is not None
+        reconnecting = self.viewer_uvc_reconnect_device_id is not None
+        ready = running and not reconnecting and self.viewer_uvc_frame is not None
         recording = self.viewer_uvc_recording_worker is not None
-        self.viewer_uvc_camera_combo.setEnabled(not recording)
-        self.viewer_uvc_fps_combo.setEnabled(not running and not recording)
-        self.viewer_uvc_start_btn.setEnabled(not running)
-        self.viewer_uvc_stop_btn.setEnabled(running)
+        self.viewer_uvc_camera_combo.setEnabled(not recording and not reconnecting)
+        self.viewer_uvc_start_btn.setEnabled(not running and not reconnecting)
+        self.viewer_uvc_stop_btn.setEnabled(running or reconnecting)
         self.viewer_uvc_capture_btn.setEnabled(ready)
         self.viewer_uvc_record_start_btn.setEnabled(ready and (not recording))
         self.viewer_uvc_record_stop_btn.setEnabled(recording)
@@ -253,7 +287,7 @@ class SingleUvcPageMixin:
         if self.viewer_uvc_worker is None or self.viewer_uvc_frame is None:
             QMessageBox.information(self, 'No UVC Frame', 'Start Single UVC Statistic and wait for an image first.')
             return
-        self.update_uvc_viewer_analysis(self.viewer_uvc_frame)
+        self.update_uvc_viewer_analysis(self.viewer_uvc_frame, force_histogram=True)
         out = self.make_output('uvc_viewer_capture')
         image_path = out / 'uvc_viewer.png'
         histogram_path = out / 'gray_histogram.png'
@@ -295,8 +329,20 @@ class SingleUvcPageMixin:
         if camera_index is None:
             QMessageBox.warning(self, 'Camera Disconnected', 'Select a connected camera before starting Single UVC Statistic.')
             return
-        requested_fps = self.viewer_uvc_fps_combo.currentData()
-        worker = UvcCaptureThread(camera_index, self.width, self.height, requested_fps, UVC_RECONNECT_SECONDS, self, frame_consumer=self.viewer_uvc_buffer.submit, capture_mode=DEFAULT_UVC_CAPTURE_MODE, camera_device_id=camera_info['device_id'], camera_name=camera_info['name'])
+        self.open_uvc_viewer(camera_info)
+
+    def open_uvc_viewer(self, camera_info):
+        camera_index = camera_info['index']
+        worker = UvcCaptureThread(
+            camera_index, self.width, self.height,
+            fps=None,
+            reconnect_seconds=UVC_RECONNECT_SECONDS,
+            parent=self,
+            frame_consumer=self.viewer_uvc_buffer.submit,
+            capture_mode=DEFAULT_UVC_CAPTURE_MODE,
+            camera_device_id=camera_info['device_id'],
+            camera_name=camera_info['name'],
+        )
         worker.camera_opened.connect(self.handle_uvc_viewer_camera_opened)
         worker.status_changed.connect(self.handle_uvc_viewer_status)
         worker.stream_interrupted.connect(self.handle_uvc_viewer_stream_interrupted)
@@ -307,23 +353,25 @@ class SingleUvcPageMixin:
         self.clear_uvc_viewer_analysis()
         self.viewer_uvc_actual_fps = 0.0
         self.viewer_uvc_output_fps = 0.0
-        self.viewer_uvc_frame_count = 0
-        self.viewer_uvc_fps_started = time.perf_counter()
+        self.viewer_uvc_fps_counter.reset()
+        self.viewer_uvc_flow_counter.reset()
         self.viewer_uvc_buffer.clear()
         self.viewer_uvc_buffer_sequence = 0
-        self.preview_result.set_array(None)
-        self.current_result = None
+        if self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
+            self.preview_result.set_array(None)
+            self.current_result = None
         self.update_uvc_viewer_button_states()
         self.viewer_uvc_status.setText(f"Opening {camera_info['name']} (Camera {camera_index}, {DEFAULT_UVC_CAPTURE_MODE})...")
-        self.viewer_uvc_display_timer.start()
-        self.log.append(f"Starting Single UVC Statistic: {camera_info['name']} (Camera {camera_index}, {requested_fps} FPS, {DEFAULT_UVC_CAPTURE_MODE})")
+        self.viewer_uvc_notifications.start()
+        self.log.append(f"Starting Single UVC Statistic: {camera_info['name']} (Camera {camera_index}, {DEFAULT_UVC_CAPTURE_MODE})")
         worker.start()
 
     def stop_uvc_viewer(self, _checked=False, log_message=True, wait_ms=2000):
         self.viewer_uvc_restart_when_stopped = False
+        self.viewer_uvc_reconnect_device_id = None
         self.close_uvc_video_window('Single UVC Statistic')
         self.close_uvc_histogram_window()
-        self.viewer_uvc_display_timer.stop()
+        self.viewer_uvc_notifications.stop()
         if not self.stop_uvc_viewer_recording(reason='Single UVC Statistic camera stopped', log_message=log_message, wait_ms=wait_ms):
             return False
         worker = self.viewer_uvc_worker
@@ -346,7 +394,7 @@ class SingleUvcPageMixin:
         return True
 
     def switch_uvc_viewer_setting(self, _combo_index=None):
-        if self.viewer_uvc_worker is not None:
+        if self.viewer_uvc_worker is not None and self.viewer_uvc_reconnect_device_id is None:
             self.start_uvc_viewer()
 
     def handle_uvc_viewer_camera_opened(self, camera_index, actual_width, actual_height, actual_fps):
@@ -354,65 +402,114 @@ class SingleUvcPageMixin:
             return
         self.viewer_uvc_actual_fps = float(actual_fps)
         camera_name = getattr(self.viewer_uvc_worker, 'camera_name', f'Camera {camera_index}')
-        requested_fps = self.viewer_uvc_fps_combo.currentData()
         self.viewer_uvc_status.setText(
             f'{camera_name} (Camera {camera_index}) opened: {actual_width}x{actual_height}, '
-            f'requested {requested_fps} FPS, reported {actual_fps:.1f} FPS; waiting for frame...')
+            f'reported {actual_fps:.1f} FPS; waiting for frame...')
 
     def handle_uvc_viewer_status(self, message):
         if self.sender() is self.viewer_uvc_worker:
             self.viewer_uvc_status.setText(message)
 
     def handle_uvc_viewer_stream_interrupted(self, message):
-        if self._closing or self.sender() is not self.viewer_uvc_worker:
+        worker = self.sender()
+        if self._closing or worker is None or worker is not self.viewer_uvc_worker:
             return
-        self.log.append(f'Single UVC Statistic automatically stopped: {message}')
-        if self.stop_uvc_viewer(log_message=False):
-            self.viewer_uvc_status.setText('Camera stopped — stream interrupted')
+        device_id = worker.camera_device_id
+        if not device_id or device_id.startswith('camera-index:') or not self.has_uvc_viewer_popout():
+            self.log.append(f'Single UVC Statistic automatically stopped: {message}')
+            if self.stop_uvc_viewer(log_message=False):
+                self.viewer_uvc_status.setText('Camera stopped — stream interrupted')
+            return
+
+        self.viewer_uvc_reconnect_device_id = device_id
+        self.viewer_uvc_notifications.stop()
+        status = f'Waiting to reconnect to {worker.camera_name}...'
+        self.viewer_uvc_status.setText(status)
+        for window in (self.uvc_video_windows.get('Single UVC Statistic'), self.viewer_uvc_histogram_window):
+            if window is not None and window.isVisible():
+                window.show_status_message(status)
+        if self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
+            self.preview_result.set_array(None)
+            self.current_result = None
+        self.update_uvc_viewer_button_states()
+        self.log.append(f'{message} {status}')
+
+    def has_uvc_viewer_popout(self):
+        video = self.uvc_video_windows.get('Single UVC Statistic')
+        histogram = self.viewer_uvc_histogram_window
+        return any(window is not None and window.isVisible() for window in (video, histogram))
+
+    def reconnect_uvc_viewer(self):
+        device_id = self.viewer_uvc_reconnect_device_id
+        if (self._closing or device_id is None or self.viewer_uvc_worker is not None
+                or self.viewer_uvc_recording_worker is not None or not self.has_uvc_viewer_popout()):
+            return
+        for camera_info in self.camera_devices:
+            if camera_info['device_id'] == device_id:
+                self.open_uvc_viewer(camera_info)
+                return
 
     def consume_uvc_viewer_latest_frame(self):
-        frame, sequence, frame_time = self.viewer_uvc_buffer.take_latest(self.viewer_uvc_buffer_sequence)
+        frame, sequence, frame_time = self.viewer_uvc_buffer.take_latest(
+            self.viewer_uvc_buffer_sequence, copy=False
+        )
         if frame is None:
             return
+        if self.viewer_uvc_reconnect_device_id is not None:
+            if not self.has_uvc_viewer_popout():
+                self.stop_uvc_viewer(log_message=False)
+                return
+            self.viewer_uvc_reconnect_device_id = None
+            self.viewer_uvc_fps_counter.reset()
+            self.viewer_uvc_flow_counter.reset()
+            self.log.append('Single UVC Statistic reconnected')
         self.viewer_uvc_buffer_sequence = sequence
         gray = uvc_to_gray(frame)
-        display = gray.copy() if gray.dtype == np.uint8 else raw_to_display_u8(gray, self.raw_max)
+        display = gray if gray.dtype == np.uint8 else raw_to_display_u8(gray, self.raw_max)
         if self.app_settings['camera_mirror']['camera_a']:
-            display = np.ascontiguousarray(display[:, ::-1])
+            display = cv2.flip(display, 1)
         self.viewer_uvc_frame = display
         if self.viewer_uvc_last_analysis_time <= 0.0 or frame_time - self.viewer_uvc_last_analysis_time >= UVC_VIEWER_ANALYSIS_INTERVAL_SECONDS:
             self.update_uvc_viewer_analysis(display, frame_time)
-        self.viewer_uvc_frame_count += 1
-        elapsed = frame_time - self.viewer_uvc_fps_started
-        if elapsed >= 0.5:
-            self.viewer_uvc_output_fps = self.viewer_uvc_frame_count / elapsed
-            self.viewer_uvc_frame_count = 0
-            self.viewer_uvc_fps_started = frame_time
-        presented = self.uvc_viewer_display_frame()
+        self.viewer_uvc_output_fps = self.viewer_uvc_fps_counter.frame(frame_time)
+        self.viewer_uvc_flow_counter.frame(sequence, frame_time)
         if self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
             self.current_result = display
-            self.preview_result.set_array(presented)
-        self.update_uvc_video_window('Single UVC Statistic')
+        inline_visible = self.uvc_viewer_main_preview_visible()
         recording_worker = self.viewer_uvc_recording_worker
-        if recording_worker is not None and recording_worker.isRunning():
+        recording = recording_worker is not None and recording_worker.isRunning()
+        presented = self.uvc_viewer_display_frame() if inline_visible or recording else None
+        self.update_uvc_viewer_previews(presented, inline_visible)
+        if recording:
             recording_worker.submit(presented, frame_time)
         self.update_uvc_viewer_button_states()
         camera_info = self.selected_camera_info(self.viewer_uvc_camera_combo)
-        self.viewer_uvc_status.setText(f"{camera_info['name']} (Camera {camera_info['index']}) {display.shape[1]}x{display.shape[0]} | Output FPS {self.viewer_uvc_output_fps:.1f}")
+        flow = self.viewer_uvc_flow_counter
+        received_fps = f'{flow.received_fps:.1f}' if flow.window_seconds > 0 else '--'
+        skipped = (f'{flow.gui_skipped_frames} / {flow.window_seconds:.2f}s '
+                   f'({flow.gui_skipped_fps:.1f}/s)') if flow.window_seconds > 0 else '--'
+        self.viewer_uvc_status.setText(
+            f"{camera_info['name']} (Camera {camera_info['index']}) {display.shape[1]}x{display.shape[0]}"
+            f" | RX {received_fps} FPS | Preview {self.viewer_uvc_output_fps:.1f} FPS | GUI skipped {skipped}")
 
     def handle_uvc_viewer_worker_finished(self):
         if self.sender() is not self.viewer_uvc_worker:
             return
         restart = self.viewer_uvc_restart_when_stopped
+        reconnecting = self.viewer_uvc_reconnect_device_id is not None
         self.viewer_uvc_restart_when_stopped = False
-        self.close_uvc_video_window('Single UVC Statistic')
-        self.close_uvc_histogram_window()
-        self.stop_uvc_viewer_recording(reason='Single UVC Statistic capture thread finished', wait_ms=0)
+        if not reconnecting:
+            self.close_uvc_video_window('Single UVC Statistic')
+            self.close_uvc_histogram_window()
+        reason = 'Single UVC Statistic stream interrupted' if reconnecting else 'Single UVC Statistic capture thread finished'
+        self.stop_uvc_viewer_recording(reason=reason, wait_ms=0)
         self.viewer_uvc_worker = None
-        self.viewer_uvc_display_timer.stop()
+        self.viewer_uvc_notifications.stop()
         self.viewer_uvc_actual_fps = 0.0
         self.viewer_uvc_output_fps = 0.0
         self.update_uvc_viewer_button_states()
+        if reconnecting:
+            return
         self.viewer_uvc_status.setText('Camera stopped')
         if restart and self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
             QTimer.singleShot(0, self.start_uvc_viewer)

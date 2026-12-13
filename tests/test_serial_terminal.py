@@ -13,7 +13,28 @@ from PyQt5.QtTest import QSignalSpy, QTest
 from PyQt5.QtWidgets import QPushButton
 from thermal_toolkit.core.qt import QApplication
 from thermal_toolkit.features.serial_terminal import page as terminal
+from thermal_toolkit.features.serial_terminal.performance import LiveviewPerformance
 from thermal_toolkit.features.serial_terminal.protocol import RESPONSE, encode_frame
+
+
+def performance_sample(step):
+    return dict(
+        ok=True, module="liveview", parameter="performance", liveview=True,
+        started_us=4294967301, elapsed_ms=500 + 2000 * step, captured=2**53 + 1 + 120 * step,
+        submitted=28 + 119 * step, processed=27 + 118 * step,
+        jpeg_completed=26 + 117 * step, usb_done=25 + 110 * step,
+        queue_full=10 + 2 * step, usb_errors=5 + step, jpeg_bytes=4294967301,
+        timing_us={
+            "raw": dict(count=28 + 119 * step, total=10000 + 4130 * 119 * step),
+            "correction": dict(count=28 + 119 * step, total=10000 + 2010 * 119 * step),
+            "agc": dict(count=28 + 119 * step, total=10000 + 1530 * 119 * step),
+            "isp_wait": dict(count=4, total=5000),
+            "isp": dict(count=27 + 118 * step, total=6000 + 2540 * 118 * step),
+            "jpeg": dict(count=26 + 117 * step, total=32000 + 1750 * 117 * step),
+            "usb": dict(count=25 + 110 * step, total=50000 + 3000 * 110 * step),
+            "calibration": dict(count=3 + step),
+        },
+    )
 
 
 class PortInfo:
@@ -119,7 +140,7 @@ class SerialTerminalTests(unittest.TestCase):
         ):
             page.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
 
-    def test_weighted_band_weight_write_and_readback(self):
+    def test_weighted_clip_limit_write_and_readback_with_legacy_schema(self):
         p = self.page
         self.connect()
 
@@ -127,24 +148,30 @@ class SerialTerminalTests(unittest.TestCase):
             p.port.feed(encode_frame(RESPONSE, request, 0, 0, json.dumps(data).encode()))
 
         reply(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5, device="NT533"))
-        weight = dict(key="agc_weighted_band_weight", value="1.0", min=1, max=4, step=0.1,
-                      group="Weighted", apply="frame")
-        reply(2, dict(ok=True, settings=[weight]))
+        clip = dict(key="agc_weighted_clip_limit", value="2.0", min=0, max=100, step=0.1,
+                    group="Weighted", apply="frame")
+        retired = [
+            dict(clip, key="agc_weighted_band_weight", value="1.5", min=1, max=4),
+            dict(clip, key="agc_weighted_band_low_percentile", value="90", max=99, step=1),
+            dict(clip, key="agc_weighted_band_high_percentile", value="99", min=1, step=1),
+        ]
+        reply(2, dict(ok=True, settings=[clip, *retired]))
         reply(3, dict(ok=True, liveview=True))
         reply(4, dict(ok=True, commands=[]))
         self.assertEqual(p.device.group.currentText(), "Weighted Mapping")
-        self.assertEqual(p.device.key.currentText(), "CDF Band Weight")
-        self.assertEqual(p.device.value.specialValueText(), "1.0 (Off)")
-        p.device.value.setValue(1.5)
+        self.assertEqual(p.device.key.count(), 1)
+        self.assertEqual(p.device.key.currentData(), clip["key"])
+        self.assertEqual(set(p.device.schema), {clip["key"]})
+        p.device.value.setValue(2.5)
         p.device.apply.click()
-        self.assertEqual(p.port.writes[-1], b"@5 SET weighted_mapping band_weight 1.5\r\n")
-        reply(5, dict(ok=True, key=weight["key"], value="1.5", apply="frame"))
+        self.assertEqual(p.port.writes[-1], b"@5 SET weighted_mapping clip_limit 2.5\r\n")
+        reply(5, dict(ok=True, key=clip["key"], value="2.5", apply="frame"))
         self.assertEqual(p.port.writes[-1], b"@6 LIST system settings\r\n")
-        reply(6, dict(ok=True, settings=[dict(weight, value="1.5")]))
+        reply(6, dict(ok=True, settings=[dict(clip, value="2.5"), *retired]))
         p.device.read.click()
-        self.assertEqual(p.port.writes[-1], b"@7 GET weighted_mapping band_weight\r\n")
-        reply(7, dict(ok=True, key=weight["key"], value="1.5", apply="frame"))
-        self.assertEqual(p.device.value.value(), 1.5)
+        self.assertEqual(p.port.writes[-1], b"@7 GET weighted_mapping clip_limit\r\n")
+        reply(7, dict(ok=True, key=clip["key"], value="2.5", apply="frame"))
+        self.assertEqual(p.device.value.value(), 2.5)
 
     def test_calibration_button_order_and_distinct_styles(self):
         buttons = self.page.device.action_buttons
@@ -212,6 +239,115 @@ class SerialTerminalTests(unittest.TestCase):
         reply(11, ok=True, value=36.5)
         self.assertEqual(dialog.temperature_label.text(), "—")
         self.assertEqual(p.console.toPlainText(), console)
+
+    def test_liveview_performance_prints_counters_without_changing_device_settings(self):
+        p = self.page
+        self.connect_calibration(p)
+        settings = p.device.saved_cfg_settings()
+        p.message_edit.setText("GET liveview performance")
+        p.send_message()
+        self.assertEqual(p.port.writes[-1], b"@5 GET liveview performance\r\n")
+        reply = performance_sample(0)
+        p.port.feed(encode_frame(RESPONSE, 5, 0, 0, json.dumps(reply).encode()))
+        self.assertIn(json.dumps(reply), p.console.toPlainText())
+        self.assertNotIn("PERF  ", p.console.toPlainText())
+        QTest.keyClick(p.message_edit, Qt.Key_Up)
+        QTest.keyClick(p.message_edit, Qt.Key_Return)
+        self.assertEqual(p.port.writes[-1], b"@6 GET liveview performance\r\n")
+        reply = performance_sample(1)
+        p.port.feed(encode_frame(RESPONSE, 6, 0, 0, json.dumps(reply).encode()))
+        console = p.console.toPlainText()
+        self.assertIn(json.dumps(reply), console)
+        self.assertIn("PERF  2.000 s | FPS VCAP 60.00 / RAW 59.50 / ISP 59.00 / JPEG 58.50 / USB 55.00"
+                      " | Queue full 2 / USB errors 1 / Calibrations 1"
+                      " | Avg ms RAW 4.13 / Correction 2.01 / AGC 1.53 / ISP wait -- / ISP 2.54 / JPEG 1.75 / USB 3.00", console)
+        self.assertEqual(p.device.saved_cfg_settings(), settings)
+        self.assertEqual(len(p.port.writes), 6)
+
+    def test_performance_rejects_invalid_or_unrelated_samples(self):
+        counter = LiveviewPerformance()
+        for invalid in ({"started_us": 0}, {"liveview": False}, {"ok": False}, {"module": "raw"},
+                        {"parameter": "status"}, {"elapsed_ms": 500}, {"elapsed_ms": 100},
+                        {"captured": False}, {"submitted": -1}, {"processed": 1.1},
+                        {"queue_full": 0}, {"usb_errors": 0}, {"jpeg_completed": 1}, {"usb_done": 3},
+                        {"started_us": "4294967301"}, {"elapsed_ms": 2**64}):
+            with self.subTest(invalid=invalid):
+                counter.reset()
+                self.assertIsNone(counter.update(performance_sample(0)))
+                self.assertIsNone(counter.update({**performance_sample(1), **invalid}))
+                self.assertIsNone(counter.update(performance_sample(2)))
+        incomplete = performance_sample(3)
+        del incomplete["usb_done"]
+        self.assertIsNone(counter.update(incomplete))
+        self.assertIsNone(counter.update(performance_sample(4)))
+        self.assertIsNone(counter.update(dict(performance_sample(5), started_us=5000)))
+        summary = counter.update(dict(performance_sample(6), started_us=5000, timing_us=None))
+        self.assertIn("FPS VCAP 60.00", summary)
+        self.assertIn("Calibrations -- | Avg ms RAW -- / Correction -- / AGC -- / ISP wait -- / ISP -- / JPEG -- / USB --", summary)
+
+    def test_performance_never_spans_connection_errors_or_stop(self):
+        p = self.page
+        self.connect_calibration(p)
+
+        def send(value, command="GET liveview performance", *, corrupt=False):
+            self.assertTrue(p.send_command(command))
+            data = value if isinstance(value, bytes) else json.dumps(value).encode()
+            packet = bytearray(encode_frame(RESPONSE, p._request_id, 0, 0, data))
+            if corrupt:
+                packet[-1] ^= 1
+            p.port.feed(bytes(packet))
+
+        send(performance_sample(0))
+        send(dict(ok=False, error="PERFORMANCE_RESPONSE_FAILED"))
+        self.assertIn("PERFORMANCE_RESPONSE_FAILED", p.console.toPlainText())
+        send(performance_sample(1))
+        send(dict(ok=True, liveview=False), "GET liveview status")
+        send(performance_sample(2))
+        send(b"{bad json")
+        send(performance_sample(3))
+        send(performance_sample(4), corrupt=True)
+        send(performance_sample(5))
+        self.assertTrue(p.send_command("GET liveview performance"))
+        cmd, sent, quiet = p._pending[p._request_id]
+        p._pending[p._request_id] = (cmd, sent - 11, quiet)
+        p._check_timeouts()
+        send(performance_sample(6))
+        p.disconnect_port()
+        self.connect()
+        hello = dict(ok=True, protocol=1, raw_ack=True, link_session=7, device="NT533")
+        p.port.feed(encode_frame(RESPONSE, p._request_id, 0, 0, json.dumps(hello).encode()))
+        send(performance_sample(7))
+        self.assertNotIn("PERF  ", p.console.toPlainText())
+        send(performance_sample(8))
+        self.assertEqual(p.console.toPlainText().count("PERF  "), 1)
+
+    def test_tone_curve_readback_renders_all_knots_and_inactive_state(self):
+        p = self.page
+        self.connect_calibration(p)
+        self.assertTrue(p.send_command("GET liveview tone_curve"))
+        self.assertEqual(p.port.writes[-1], b"@5 GET liveview tone_curve\r\n")
+        reply = dict(ok=True, pipeline_id=2, enabled=True, mode=1, auto_select=0,
+                     agc="weighted_mapping", revision=4294967301, manual_lut_active=True,
+                     input_scale=16, normalization_offset_dn=2380, normalization_gain=32, input_yv_blend=[0] * 9,
+                     manual_left=[[i * 32, i * 32] for i in range(65)],
+                     manual_right=[[2048 + i * 128, min(4095, 2048 + i * 128)] for i in range(17)])
+        p.port.feed(encode_frame(RESPONSE, 5, 0, 0, json.dumps(reply).encode()))
+        console = p.console.toPlainText()
+        self.assertIn("Tone Curve ISP API readback", console)
+        self.assertIn("revision=4294967301, manual LUT active=yes", console)
+        self.assertIn("RAWALL packing scale: x16", console)
+        self.assertIn("Input normalization: u12=clamp((RAW12-2380)*32,0,4095)", console)
+        self.assertEqual(sum(line.startswith("Left ") for line in console.splitlines()), 65)
+        self.assertEqual(sum(line.startswith("Right ") for line in console.splitlines()), 17)
+        self.assertRegex(console, r"Right +16 +4096 +4095")
+        p.console.clear()
+        self.assertTrue(p.send_command("GET liveview tone_curve"))
+        reply.update(enabled=False, manual_lut_active=False, input_scale=None)
+        p.port.feed(encode_frame(RESPONSE, 6, 0, 0, json.dumps(reply).encode()))
+        console = p.console.toPlainText()
+        self.assertIn("manual LUT active=no", console)
+        self.assertNotIn("RAWALL packing scale:", console)
+        self.assertNotIn("Input normalization:", console)
 
     def test_tdc_math_diagnostic_renders_the_device_table(self):
         p = self.page

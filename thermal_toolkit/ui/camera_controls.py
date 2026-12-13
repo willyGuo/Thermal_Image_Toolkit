@@ -1,7 +1,8 @@
 """ui / camera_controls."""
 
 from thermal_toolkit.core.constants import CAMERA_DEVICE_ID_ROLE, CAMERA_FRIENDLY_NAME_ROLE, DEFAULT_CAMERA_INDEX
-from thermal_toolkit.uvc.devices import enumerate_camera_devices
+from thermal_toolkit.core.qt import Qt
+from thermal_toolkit.uvc.devices import CameraEnumerationThread, enumerate_camera_devices
 
 
 class CameraControlsMixin:
@@ -72,7 +73,44 @@ class CameraControlsMixin:
         }
 
     def refresh_camera_devices(self, _checked=False, log_changes=True):
-        devices = enumerate_camera_devices()
+        if self._closing or self._camera_refresh_worker is not None:
+            return
+        self.apply_camera_devices(enumerate_camera_devices(), log_changes)
+
+    def refresh_camera_devices_async(self):
+        """Coalesce periodic scans: there is at most one enumeration in flight."""
+        if self._closing or self._camera_refresh_worker is not None:
+            return
+        worker = CameraEnumerationThread(enumerate_camera_devices, self)
+        worker.finished.connect(self.handle_camera_refresh_finished, Qt.QueuedConnection)
+        worker.finished.connect(worker.deleteLater)
+        self._camera_refresh_worker = worker
+        worker.start()
+
+    def handle_camera_refresh_finished(self):
+        worker = self.sender()
+        if worker is not self._camera_refresh_worker:
+            return
+        self._camera_refresh_worker = None
+        if self._closing:
+            return
+        if worker.error_message is not None:
+            self.log.append(f"Camera refresh failed: {worker.error_message}")
+            return
+        self.apply_camera_devices(worker.devices)
+
+    def stop_camera_device_refresh(self, wait_ms=0):
+        worker = self._camera_refresh_worker
+        if worker is None:
+            return True
+        # Qt's device enumeration cannot be interrupted. Keep the owning window
+        # alive until this scan returns; never terminate QThread.
+        if not worker.wait(wait_ms):
+            return False
+        self._camera_refresh_worker = None
+        return True
+
+    def apply_camera_devices(self, devices, log_changes=True):
         signature = tuple(
             (
                 int(device["index"]),
@@ -82,6 +120,7 @@ class CameraControlsMixin:
             for device in devices
         )
         if signature == self._camera_device_signature:
+            self.reconnect_uvc_viewer()
             return
 
         old_devices = {
@@ -109,7 +148,8 @@ class CameraControlsMixin:
             self.viewer_uvc_camera_combo,
             devices,
             DEFAULT_CAMERA_INDEX,
-            *selections[0],
+            self.viewer_uvc_reconnect_device_id or selections[0][0],
+            selections[0][1],
         )
         self.populate_camera_combo(
             self.uvc_camera_combo,
@@ -157,3 +197,5 @@ class CameraControlsMixin:
                 self.log.append("Camera connected: " + ", ".join(added))
             if removed:
                 self.log.append("Camera disconnected: " + ", ".join(removed))
+
+        self.reconnect_uvc_viewer()

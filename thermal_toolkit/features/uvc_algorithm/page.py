@@ -57,6 +57,7 @@ class UvcAlgorithmPageMixin:
         controls_layout.addWidget(self.uvc_record_start_btn, 2, 0)
         controls_layout.addWidget(self.uvc_record_stop_btn, 2, 1)
         controls_layout.addWidget(self.uvc_refresh_btn, 3, 0, 1, 2)
+        controls_layout.addWidget(self.create_uvc_preview_on_top_checkbox(), 4, 0, 1, 2)
         self.uvc_status = QLabel('Camera stopped')
         self.uvc_status.setWordWrap(True)
         self.uvc_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -194,10 +195,9 @@ class UvcAlgorithmPageMixin:
         self.uvc_pipeline_records = []
         self.uvc_pipeline_total_ms = 0.0
         self.uvc_last_processing_error = None
-        self.uvc_frame_count = 0
+        self.uvc_fps_counter.reset()
         self.uvc_fps_display = 0.0
         now = time.perf_counter()
-        self.uvc_last_time = now
         self.uvc_last_frame_time = now
         self.uvc_waiting_for_frame = False
         self.uvc_reconnect_requested = False
@@ -389,12 +389,7 @@ class UvcAlgorithmPageMixin:
         else:
             self.uvc_record_start_btn.setEnabled(False)
             self.uvc_record_stop_btn.setEnabled(False)
-        self.uvc_frame_count += 1
-        elapsed = now - self.uvc_last_time
-        if elapsed >= 0.5:
-            self.uvc_fps_display = self.uvc_frame_count / elapsed
-            self.uvc_frame_count = 0
-            self.uvc_last_time = now
+        self.uvc_fps_display = self.uvc_fps_counter.frame(now)
         requested_fps = DEFAULT_UVC_FPS
         budget_ms = 1000.0 / requested_fps
         budget_text = 'OVER BUDGET' if self.uvc_pipeline_total_ms > budget_ms else 'within budget'

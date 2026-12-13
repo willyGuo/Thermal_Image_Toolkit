@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from PyQt5.QtCore import QObject, pyqtSignal
 from thermal_toolkit.core.paths import unique_result_dir
+from .commands import RAW_STAGES
 from .protocol import RAW_BEGIN, RAW_DATA, RAW_END
 
 
@@ -161,7 +162,7 @@ class RawReceiver:
         transfer = RawTransfer(frame, metadata, self.MAX_FILE_BYTES)
         kind = metadata.get("kind")
         stage = metadata.get("stage")
-        normal_raw = kind in ("snapshot", "recording") and stage in ("original", "corrected", "dns", "agc")
+        normal_raw = kind in ("snapshot", "recording") and stage in RAW_STAGES
         ffc_raw = kind == "snapshot" and stage in ("ffc_original", "ffc_input")
         if not (normal_raw or ffc_raw):
             raise ValueError("Invalid RAW session metadata")

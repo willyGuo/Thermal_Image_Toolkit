@@ -117,7 +117,8 @@ class WeightedEnhancementTests(unittest.TestCase):
                             self.assertEqual(widget.maximum(), tone_widget.maximum())
                         self.assertEqual(widget.minimum(), tone_widget.minimum())
                         self.assertEqual(widget.singleStep(), tone_widget.singleStep())
-                editor.stage_histogram_weighted_gain_limit.setValue(0)
+                editor.stage_histogram_weighted_gain_limit.setValue(8.5)
+                self.assertEqual(editor.configuration()[0]['parameters']['histogram_weighted_gain_limit'], 8.5)
                 editor.stage_histogram_weighted_bright_weight.setValue(1)
                 editor.reset_selected_step()
                 self.assertEqual(editor.configuration()[0]['parameters'], expected)
@@ -131,6 +132,8 @@ class WeightedEnhancementTests(unittest.TestCase):
                 self.assertFalse(editor.stage_histogram_weighted_clip.isEnabled())
                 self.assertTrue(editor.stage_histogram_weighted_redistribute.isEnabled())
                 weighted_aci.configure_weighted_aci({'enabled': False})
+            window.tone_histogram_weighted_gain_limit.setValue(8.5)
+            self.assertEqual(window.current_tone_mapping_parameters()['histogram_weighted_gain_limit'], 8.5)
         finally:
             window.close()
             app.processEvents()

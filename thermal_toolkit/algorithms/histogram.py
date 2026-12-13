@@ -2,6 +2,7 @@
 
 import numpy as np
 from thermal_toolkit.algorithms.fieldscale import FIELDSCALE_RAW14_MAX
+from thermal_toolkit.algorithms.parameters import WEIGHTED_GAIN_LIMIT_MAX
 from thermal_toolkit.algorithms.weighted_aci import weighted_aci_clip
 
 
@@ -74,7 +75,7 @@ def histogram_weighted_mapping_native_u8(
     Intervals whose midpoint is >= that DN threshold receive bright_weight;
     the modified interval weights are then normalized to the full output range.
     Gain Limit runs after Bright Weight and automatic linear/weighted blending.
-    Optional gain_limit (0.0..4.0 Gray/DN in tenths; 0 disables) caps adjacent steps of
+    Optional gain_limit (Gray/DN in tenths; 0 disables) caps adjacent steps of
     the rounded LUT, preserving the original lower-median DN's output brightness.
     The limited LUT is clipped to 0..255 without rescaling. Outside the mapping
     range it holds the endpoint values. Empty inputs keep their zero output;
@@ -112,10 +113,11 @@ def histogram_weighted_mapping_native_u8(
                         if high > low else np.full(int(input_max) + 1, 128.0))
         linear_info.update(linear_min_dn=int(low), linear_max_dn=int(high), linear_gain_gray_per_dn=gain)
     gain_limit = float(gain_limit)
-    if (not np.isfinite(gain_limit) or not 0.0 <= gain_limit <= 4.0
-            or not np.isclose(gain_limit * 10, round(gain_limit * 10), rtol=0, atol=1e-9)):
-        raise ValueError("Histogram-weighted Gain Limit must be 0.0 (Off) to 4.0 Gray/DN in steps of 0.1.")
+    if not 0.0 <= gain_limit <= WEIGHTED_GAIN_LIMIT_MAX:
+        raise ValueError(f"Weighted Gain Limit must be between 0 and {WEIGHTED_GAIN_LIMIT_MAX:.1f} Gray/DN.")
     gain_units = int(round(gain_limit * 10))
+    if abs(gain_limit - gain_units / 10.0) > 1e-10:
+        raise ValueError("Weighted Gain Limit must be specified in steps of 0.1 Gray/DN.")
     gain_limit = gain_units / 10.0
     gain_info = {
         **linear_info,

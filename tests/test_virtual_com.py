@@ -19,7 +19,7 @@ from thermal_toolkit.features.serial_terminal.protocol import (
 from thermal_toolkit.features.serial_terminal.raw_receiver import RawReceiver
 from thermal_toolkit.core.qt import QApplication, Qt
 from thermal_toolkit.features.serial_terminal import page as terminal
-from thermal_toolkit.features.serial_terminal.commands import decode_command, setting_command
+from thermal_toolkit.features.serial_terminal.commands import decode_command
 from test_serial_terminal import FakePort, PortInfo
 
 
@@ -139,6 +139,18 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(len(list((self.root / "virtual_com").iterdir())), 1)
         self.assertEqual(len(list(directory.glob("*.raw"))), 2)
 
+    def test_retired_capture_stage_is_rejected_before_creating_files(self):
+        for transfer, kind in enumerate(("snapshot", "recording"), start=7):
+            with self.subTest(kind=kind):
+                _, frames = raw_frames(transfer=transfer)
+                metadata = dict(frames[0].json(), kind=kind, stage="dns")
+                begin = Frame(RAW_BEGIN, frames[0].request_id, transfer, 0, js(metadata))
+                with self.assertRaisesRegex(ValueError, "Invalid RAW session metadata"):
+                    self.feed([begin])
+                self.assertEqual(self.acks[-1], (transfer, False))
+                self.assertIsNone(self.receiver.current)
+                self.assertFalse(self.root.exists())
+
     def test_sequence_crc_size_filename_errors_and_disconnect_remove_partial(self):
         _, frames = raw_frames()
         self.feed(frames[:1])
@@ -247,8 +259,8 @@ class QtProtocolTests(unittest.TestCase):
             hello.update(nuc_raw_calibration=True, width=640, height=480, container_bits=16, table_upload=True)
             hello.setdefault("table_targets", {})["nuc_kb"] = "/mnt/userdata/thermal_op"
         self.response(1, hello)
-        schema = [{"key": "agc_weighted_clip_limit", "group": "Weighted", "value": "2.0", "min": 0, "max": 100, "step": 0.1, "apply": "frame"},
-                  {"key": "raw_temporal_denoise_spatial_kernel_size", "group": "Denoise", "value": "3", "min": 3, "max": 9, "step": 1, "apply": "frame"}]
+        schema = [{"key": "agc_weighted_clip_limit", "group": "Weighted", "value": "2.0",
+                   "min": 0, "max": 100, "step": 0.1, "apply": "frame"}]
         schema += runtime_settings()
         self.response(2, {"ok": True, "settings": schema})
         self.response(3, {"ok": True, "liveview": True, "recording": False, "capture_busy": False,
@@ -370,9 +382,6 @@ class QtProtocolTests(unittest.TestCase):
                 ("pseudo_color_mode", "Display", "0", 0, 3),
                 ("agc_weighted_clip_limit", "Weighted", "2", 0, 100),
                 ("agc_histogram_p1_p99_enable", "AGC", "0", 0, 1),
-                ("raw_temporal_denoise_spatial_enable", "Denoise", "0", 0, 1),
-                ("raw_temporal_denoise_legacy_enable", "Denoise", "0", 0, 1),
-                ("raw_temporal_denoise_motion_protection_enable", "Denoise", "0", 0, 1),
                 ("bpr_correction", "BPR", "1", 0, 1),
                 ("tdc_sensor_enable", "TDC", "1", 0, 1),
                 ("nuc_correction", "NUC", "1", 0, 1),
@@ -384,10 +393,9 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual([combo.itemText(i) for i in range(combo.count())], [
             "Liveview & Display", "Liveview", "Display", "Gamma",
             "Contrast (AGC)", "Weighted Mapping", "Percentile Linear",
-            "Denoise", "Spatial Mean", "Temporal Basic", "Temporal Motion",
             "Correction & Shutter", "BPR", "TDC", "NUC", "FFC", "Shutter",
         ])
-        for row in (0, 4, 7, 11):
+        for row in (0, 4, 7):
             self.assertFalse(combo.model().flags(combo.model().index(row, 0)) & Qt.ItemIsSelectable)
             self.assertIsNone(combo.itemData(row))
         combo.setCurrentText("Gamma")
@@ -397,83 +405,6 @@ class QtProtocolTests(unittest.TestCase):
         device.load_schema(reversed(descriptors))
         self.assertEqual(combo.currentText(), "Weighted Mapping")
         self.assertEqual(device.key.currentData(), "agc_weighted_clip_limit")
-
-    def test_device_settings_separate_each_denoise_mode(self):
-        self.handshake()
-        p = self.page
-        device = p.device
-        prefix = "raw_temporal_denoise_"
-        descriptors = [
-            {"key": prefix + suffix, "group": "Denoise", "value": str(value),
-             "min": minimum, "max": maximum, "step": 1, "apply": "frame"}
-            for suffix, value, minimum, maximum in (
-                ("spatial_enable", 0, 0, 1),
-                ("spatial_kernel_size", 3, 3, 9),
-                ("legacy_enable", 0, 0, 1),
-                ("threshold_dn", 12, 1, 16383),
-                ("history_shift", 2, 1, 3),
-                ("legacy_history_limit_dn", 0, 0, 16383),
-                ("motion_protection_enable", 0, 0, 1),
-                ("motion_history_permille", 875, 0, 990),
-                ("motion_strong_threshold_dn", 8, 2, 16383),
-                ("motion_hysteresis_dn", 1, 0, 16383),
-                ("motion_hold_frames", 3, 0, 255),
-                ("motion_history_limit_dn", 1, 0, 16383),
-            )
-        ]
-        device.refresh.click()
-        self.response(5, {"ok": True, "settings": descriptors})
-        self.assertEqual(
-            [device.group.itemText(i) for i in range(device.group.count())],
-            ["Denoise", "Spatial Mean", "Temporal Basic", "Temporal Motion"],
-        )
-        self.assertNotIn(prefix + "enable", device.saved_cfg_settings())
-        for group, suffixes in (
-            ("Temporal Basic", ["legacy_enable", "threshold_dn", "history_shift", "legacy_history_limit_dn"]),
-            ("Temporal Motion", ["motion_protection_enable", "motion_history_permille",
-                                   "motion_strong_threshold_dn", "motion_hysteresis_dn",
-                                   "motion_hold_frames", "motion_history_limit_dn"]),
-            ("Spatial Mean", ["spatial_enable", "spatial_kernel_size"]),
-        ):
-            device.group.setCurrentText(group)
-            self.assertEqual(
-                [device.key.itemData(i) for i in range(device.key.count())],
-                [prefix + suffix for suffix in suffixes],
-            )
-        device.key.setCurrentIndex(device.key.findData(prefix + "spatial_kernel_size"))
-        device.choice.setCurrentIndex(device.choice.findData("5"))
-        device.apply.click()
-        self.assertEqual(p.port.writes[-1], b"@6 SET spatial_mean kernel_size 5\r\n")
-        kernel = next(item for item in descriptors if item["key"] == prefix + "spatial_kernel_size")
-        kernel["value"] = "5"
-        self.response(6, {"ok": True, "key": kernel["key"], "value": "5", "apply": "frame"})
-        self.response(7, {"ok": True, "settings": descriptors})
-        self.assertEqual(device.group.currentText(), "Spatial Mean")
-        self.assertEqual(device.key.currentText(), "Mean Filter Size")
-        self.assertEqual(device.choice.currentText(), "5 x 5")
-
-        toggles = (
-            ("Spatial Mean", "spatial_enable", "1"),
-            ("Temporal Basic", "legacy_enable", "1"),
-            ("Temporal Motion", "motion_protection_enable", "1"),
-            ("Temporal Basic", "legacy_enable", "0"),
-        )
-        expected = {prefix + suffix: "0" for _, suffix, _ in toggles}
-        for request_id, (group, suffix, value) in zip(range(8, 16, 2), toggles):
-            key = prefix + suffix
-            device.group.setCurrentText(group)
-            device.key.setCurrentIndex(device.key.findData(key))
-            self.assertEqual([device.choice.itemText(i) for i in range(device.choice.count())],
-                             ["Off", "On"])
-            device.choice.setCurrentIndex(device.choice.findData(value))
-            device.apply.click()
-            self.assertEqual(p.port.writes[-1], f"@{request_id} {setting_command('SET', key, value)}\r\n".encode())
-            next(item for item in descriptors if item["key"] == key)["value"] = value
-            self.response(request_id, {"ok": True, "key": key, "value": value, "apply": "frame"})
-            self.response(request_id + 1, {"ok": True, "settings": descriptors})
-            expected[key] = value
-            saved = device.saved_cfg_settings()
-            self.assertEqual({key: saved[key] for key in expected}, expected)
 
     def test_device_settings_list_switches_before_other_settings(self):
         self.handshake()
@@ -633,8 +564,9 @@ class QtProtocolTests(unittest.TestCase):
         self.response(5, {"ok": True, "settings": settings})
         device.group.setCurrentText("BPR")
         self.assertEqual(list(device.saved_cfg_settings()), ["bpr_correction", "bpr_threshold"])
-        for key in ("sensor_fps", "runtime_bpr_enable", "runtime_bpr_threshold", "raw_temporal_denoise_enable",
-                    "unknown_parameter"):
+        for key in ("sensor_fps", "runtime_bpr_enable", "runtime_bpr_threshold", "unknown_parameter",
+                    "raw_temporal_denoise_spatial_enable", "raw_temporal_denoise_legacy_enable",
+                    "raw_temporal_denoise_motion_protection_enable"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Unknown device setting"):
                 device.load_schema([*settings, {**settings[0], "key": key}])
             self.assertEqual(list(device.schema), ["bpr_correction", "bpr_threshold"])
@@ -650,6 +582,46 @@ class QtProtocolTests(unittest.TestCase):
         device.update_gamma(True)
         device.update_shutter("open")
         self.assertEqual(list(device.schema), ["agc_weighted_clip_limit"])
+
+    def test_weighted_mapping_lut_apply_mode_uses_named_choices(self):
+        self.handshake()
+        device = self.page.device
+        key = "agc_weighted_lut_apply_mode"
+        setting = dict(key=key, group="Weighted", value="1", min=0, max=1, step=1, apply="frame")
+        retired = dict(setting, key="agc_weighted_lut_update_interval_frames", value="4", min=1, max=120)
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": [setting, retired]})
+        self.assertEqual(device.group.currentText(), "Weighted Mapping")
+        self.assertEqual(device.key.count(), 1)
+        self.assertEqual(device.key.currentText(), "LUT Apply Mode")
+        self.assertEqual(device.choice.currentText(), "ISP Tone Curve")
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        self.assertEqual(device.choice.currentText(), "CPU LUT")
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping lut_apply_mode 0\r\n")
+        self.response(6, dict(ok=True, key=key, value="0", apply="frame", persistent=True))
+        self.response(7, {"ok": True, "settings": [dict(setting, value="0")]})
+        self.assertEqual(device.choice.currentText(), "CPU LUT")
+
+    def test_percentile_linear_lut_apply_mode_uses_named_choices(self):
+        self.handshake()
+        device = self.page.device
+        mode = dict(key="agc_histogram_p1_p99_lut_apply_mode", group="Histogram",
+                    value="0", min=0, max=1, step=1, apply="frame")
+        retired = dict(mode, key="agc_histogram_p1_p99_lut_update_interval_frames", value="4", min=1, max=120)
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": [mode, retired]})
+        self.assertEqual(device.group.currentText(), "Percentile Linear")
+        self.assertEqual(device.key.count(), 1)
+        self.assertEqual(device.key.currentText(), "LUT Apply Mode")
+        self.assertEqual(device.choice.currentText(), "CPU LUT")
+        device.choice.setCurrentIndex(device.choice.findData("1"))
+        self.assertEqual(device.choice.currentText(), "ISP Tone Curve")
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET percentile_linear lut_apply_mode 1\r\n")
+        self.response(6, dict(ok=True, key=mode["key"], value="1", apply="frame", persistent=True))
+        self.response(7, {"ok": True, "settings": [dict(mode, value="1")]})
+        self.assertEqual(device.choice.currentText(), "ISP Tone Curve")
 
     def test_tdc_reference_temperature_settings_send_independent_values(self):
         self.handshake()
@@ -812,15 +784,20 @@ class QtProtocolTests(unittest.TestCase):
         resent = [Frame(f.kind, f.request_id, 8, f.sequence, f.payload) for f in corrected]
         p.port.feed(b"".join(map(self._wire, resent)))
         self.pump_until(lambda: b"@0 ACK 8 OK\r\n" in p.port.writes)
+
+        _, agc = raw_frames(transfer=9, name="snapshot_0001_agc_raw16_2x2.raw")
+        agc[0] = Frame(RAW_BEGIN, 5, 9, 0, js(dict(agc[0].json(), stage="agc")))
+        p.port.feed(b"".join(map(self._wire, agc)))
+        self.pump_until(lambda: b"@0 ACK 9 OK\r\n" in p.port.writes)
         p.port.feed(encode_frame(EVENT, 5, 0, 0, js(dict(
             event="snapshot_complete", link_session=5, session_id=1, ok=True))))
 
         manifest = next(Path(self.tmp.name).rglob("manifest.json"))
         self.pump_until(lambda: json.loads(manifest.read_text())["state"] == "complete")
         self.assertEqual({f.name: f.read_bytes() for f in manifest.parent.glob("*.raw")},
-                         {original[0].json()["filename"]: data, corrected[0].json()["filename"]: data})
+                         {frames[0].json()["filename"]: data for frames in (original, corrected, agc)})
         rows = [json.loads(line) for line in manifest.with_name("frames.jsonl").read_text().splitlines()]
-        self.assertEqual([row["stage"] for row in rows], ["original", "corrected"])
+        self.assertEqual([row["stage"] for row in rows], ["original", "corrected", "agc"])
         self.assertFalse(any(b"EXEC raw STOP" in write for write in p.port.writes))
 
     def test_snapshot_second_crc_failure_stops_without_second_retry(self):
@@ -1630,7 +1607,19 @@ class QtProtocolTests(unittest.TestCase):
         self.assertTrue(device.read_status.isEnabled())
         self.assertFalse(p.file_transfer.blocked)
 
-    def test_recording_reports_disabled_selected_stage(self):
+    def test_snapshot_and_recording_offer_only_supported_raw_stages(self):
+        self.handshake()
+        device = self.page.device
+        stages = [("Original RAW", "original"), ("Corrected RAW", "corrected"), ("AGC Output RAW", "agc")]
+        for combo, expected in (
+            (device.snapshot_stage, [("All available stages", "all"), *stages]),
+            (device.record_stage, stages),
+        ):
+            self.assertEqual([(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())], expected)
+        self.assertEqual(device.snapshot_stage.currentData(), "all")
+        self.assertEqual(device.record_stage.currentData(), "corrected")
+
+    def test_recording_reports_disabled_agc(self):
         self.handshake()
         p = self.page
         p.device.record_stage.setCurrentIndex(p.device.record_stage.findData("agc"))
@@ -1640,11 +1629,6 @@ class QtProtocolTests(unittest.TestCase):
         self.assertFalse(p.device.capture_active)
         self.assertTrue(p.device.start.isEnabled())
         self.assertIn("Enable Percentile Linear or Weighted Mapping", p.device.capture_status.text())
-        p.device.record_stage.setCurrentIndex(p.device.record_stage.findData("dns"))
-        p.device.start.click()
-        self.response(6, {"ok": False, "error": "RAW_DENOISE_DISABLED"})
-        self.assertIn("Enable Spatial Mean, Temporal Basic, or Temporal Motion",
-                      p.device.capture_status.text())
 
     def test_full_640x480_raw_in_one_receive_burst(self):
         self.handshake()

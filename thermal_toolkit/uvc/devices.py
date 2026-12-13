@@ -1,7 +1,23 @@
 """uvc / devices."""
 
 from thermal_toolkit.core.constants import CAMERA_INDEX_OPTIONS
-from thermal_toolkit.core.qt import QCameraInfo
+from thermal_toolkit.core.qt import QCameraInfo, QThread
+
+
+class CameraEnumerationThread(QThread):
+    """Run one device scan without touching GUI objects."""
+
+    def __init__(self, enumerate_devices, parent=None):
+        super().__init__(parent)
+        self._enumerate_devices = enumerate_devices
+        self.devices = None
+        self.error_message = None
+
+    def run(self):
+        try:
+            self.devices = self._enumerate_devices()
+        except Exception as exc:
+            self.error_message = str(exc)
 
 
 def camera_device_id_text(device_name):

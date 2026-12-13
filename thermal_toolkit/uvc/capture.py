@@ -126,7 +126,7 @@ class UvcCaptureThread(QThread):
                 capture.release()
                 capture = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
             if capture.isOpened():
-                if self.fps > DEFAULT_UVC_FPS:
+                if self.fps is not None and self.fps > DEFAULT_UVC_FPS:
                     reported_fps = capture.get(cv2.CAP_PROP_FPS)
                     if reported_fps > 0 and abs(reported_fps - self.fps) >= 0.5:
                         capture.set(cv2.CAP_PROP_FPS, self.fps)
@@ -147,7 +147,8 @@ class UvcCaptureThread(QThread):
             )
             capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-            capture.set(cv2.CAP_PROP_FPS, self.fps)
+            if self.fps is not None:
+                capture.set(cv2.CAP_PROP_FPS, self.fps)
         return capture
 
     @staticmethod

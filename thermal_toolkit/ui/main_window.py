@@ -55,7 +55,7 @@ from thermal_toolkit.features.uvc_algorithm.page import UvcAlgorithmPageMixin
 from thermal_toolkit.features.uvc_algorithm.recording import UvcAlgorithmRecordingMixin
 from thermal_toolkit.ui.camera_controls import CameraControlsMixin
 from thermal_toolkit.ui.image_analysis import ImageAnalysisMixin
-from thermal_toolkit.ui.preview_windows import PreviewWindowsMixin
+from thermal_toolkit.ui.preview_windows import PreviewFrameNotifier, PreviewWindowsMixin
 from thermal_toolkit.ui.quality_controls import QualityControlsMixin
 from thermal_toolkit.ui.settings import SettingsMixin
 from thermal_toolkit.ui.theme import ThemeMixin
@@ -63,6 +63,7 @@ from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, PathRow
 from thermal_toolkit.ui.widgets.preview import PreviewLabel, SwipeCompareWidget
 from thermal_toolkit.ui.widgets.title_bar import ToolkitTitleBar
 from thermal_toolkit.uvc.buffer import LatestFrameBuffer
+from thermal_toolkit.uvc.fps import PreviewFpsCounter, UvcPreviewFlowCounter
 
 
 class ThermalRawToolkit(
@@ -247,6 +248,8 @@ class ThermalRawToolkit(
         self.current_result = None
         self.last_output_dir = None
         self.uvc_video_windows = {}
+        self._uvc_preview_on_top = True
+        self._uvc_preview_on_top_checks = []
         self.viewer_uvc_histogram_window = None
         self.raw_viewer_histogram_window = None
         self.raw_viewer_stats = None
@@ -257,30 +260,30 @@ class ThermalRawToolkit(
         self.raw_quality_result_b = None
         self.camera_devices = []
         self._camera_device_signature = None
+        self._camera_refresh_worker = None
         self.viewer_uvc_worker = None
         self.viewer_uvc_frame = None
         self.viewer_uvc_actual_fps = 0.0
         self.viewer_uvc_output_fps = 0.0
-        self.viewer_uvc_frame_count = 0
-        self.viewer_uvc_fps_started = 0.0
+        self.viewer_uvc_fps_counter = PreviewFpsCounter()
+        self.viewer_uvc_flow_counter = UvcPreviewFlowCounter()
         self.viewer_uvc_last_analysis_time = 0.0
         self.viewer_uvc_stats = None
         self.viewer_uvc_histogram = None
         self.viewer_uvc_histogram_rgb = None
         self.viewer_uvc_restart_when_stopped = False
+        self.viewer_uvc_reconnect_device_id = None
         self.viewer_uvc_recording_worker = None
         self.viewer_uvc_recording_output_dir = None
         self.viewer_uvc_recording_manifest = None
         self.viewer_uvc_recording_start_histogram = None
         self.viewer_uvc_recording_stop_reason = None
         self.viewer_uvc_recording_started_perf = 0.0
-        self.viewer_uvc_buffer = LatestFrameBuffer()
-        self.viewer_uvc_buffer_sequence = 0
-        self.viewer_uvc_display_timer = QTimer(self)
-        self.viewer_uvc_display_timer.setInterval(10)
-        self.viewer_uvc_display_timer.timeout.connect(
-            self.consume_uvc_viewer_latest_frame
+        self.viewer_uvc_notifications = PreviewFrameNotifier(
+            self.consume_uvc_viewer_latest_frame, self
         )
+        self.viewer_uvc_buffer = LatestFrameBuffer(self.viewer_uvc_notifications.notify)
+        self.viewer_uvc_buffer_sequence = 0
         self.raw_algorithm_source = None
         self.raw_pipeline_input = None
         self.raw_pipeline_input_max = 255
@@ -288,24 +291,22 @@ class ThermalRawToolkit(
         self.raw_pipeline_records = []
         self.raw_algorithm_quality_original = None
         self.raw_algorithm_quality_final = None
+        self.dual_uvc_notifications = PreviewFrameNotifier(
+            self.consume_dual_uvc_latest_frames, self
+        )
         for key in self.CAMERA_KEYS:
             for field, value in (('worker', None), ('frame', None), ('frame_time', 0.0),
                                  ('actual_fps', 0.0), ('output_fps', 0.0),
-                                 ('frame_count', 0), ('fps_started', 0.0),
                                  ('buffer_sequence', 0)):
                 self.dual_uvc_set(field, key, value)
-            self.dual_uvc_set('buffer', key, LatestFrameBuffer())
+            self.dual_uvc_set('buffer', key, LatestFrameBuffer(self.dual_uvc_notifications.notify))
+            self.dual_uvc_set('fps_counter', key, PreviewFpsCounter())
         self.dual_uvc_recording_worker = None
         self.dual_uvc_recording_output_dir = None
         self.dual_uvc_recording_manifest = None
         self.dual_uvc_recording_stop_reason = None
         self.dual_uvc_recording_started_perf = 0.0
         self.dual_uvc_restart_when_stopped = False
-        self.dual_uvc_display_timer = QTimer(self)
-        self.dual_uvc_display_timer.setInterval(10)
-        self.dual_uvc_display_timer.timeout.connect(
-            self.consume_dual_uvc_latest_frames
-        )
         self.uvc_worker = None
         self.uvc_processing_worker = None
         self.uvc_recording_worker = None
@@ -323,9 +324,8 @@ class ThermalRawToolkit(
         self.uvc_pipeline_total_ms = 0.0
         self.uvc_processing_revision = 0
         self.uvc_last_processing_error = None
-        self.uvc_frame_count = 0
+        self.uvc_fps_counter = PreviewFpsCounter()
         self.uvc_fps_display = 0.0
-        self.uvc_last_time = 0.0
         self.uvc_last_frame_time = 0.0
         self.uvc_waiting_for_frame = False
         self.uvc_reconnect_requested = False
@@ -344,7 +344,7 @@ class ThermalRawToolkit(
         self.refresh_camera_devices(log_changes=False)
         self.camera_refresh_timer = QTimer(self)
         self.camera_refresh_timer.setInterval(CAMERA_REFRESH_INTERVAL_MS)
-        self.camera_refresh_timer.timeout.connect(self.refresh_camera_devices)
+        self.camera_refresh_timer.timeout.connect(self.refresh_camera_devices_async)
         self.camera_refresh_timer.start()
 
     def _build_ui(self):
@@ -644,10 +644,7 @@ class ThermalRawToolkit(
             )
         )
         if index == viewer_uvc_page_index:
-            self.run_btn.setEnabled(
-                self.viewer_uvc_worker is not None
-                and self.viewer_uvc_frame is not None
-            )
+            self.update_uvc_viewer_button_states()
         elif function_name == "Single Image Statistics":
             self.run_btn.setEnabled(getattr(self, "_single_image_save_ready", False))
         elif function_name == "Dual Image Compare":
@@ -753,6 +750,9 @@ class ThermalRawToolkit(
             event.ignore()
             return
         self._closing = True
+        self.viewer_uvc_notifications.stop()
+        self.dual_uvc_notifications.stop()
+        self.camera_refresh_timer.stop()
         self.setEnabled(False)
         self.drift_preview_timer.stop()
         if self._drift_worker is not None:
@@ -768,10 +768,8 @@ class ThermalRawToolkit(
             self.close_uvc_video_window(function_name)
         self.close_uvc_histogram_window()
         self.close_raw_histogram_window()
-        self.camera_refresh_timer.stop()
+        camera_refresh_stopped = self.stop_camera_device_refresh(wait_ms=0)
         self.uvc_watchdog_timer.stop()
-        self.viewer_uvc_display_timer.stop()
-        self.dual_uvc_display_timer.stop()
         viewer_stopped = self.stop_uvc_viewer(log_message=False, wait_ms=0)
         dual_recording_stopped = self.stop_dual_uvc_recording(
             reason="Application closing", log_message=False, wait_ms=0
@@ -800,7 +798,8 @@ class ThermalRawToolkit(
         elif not processing_stopped:
             self.uvc_status.setText("Stopping UVC processing before exit...")
         if not (viewer_stopped and dual_recording_stopped and recording_stopped
-                and dual_capture_stopped and self.uvc_worker is None and processing_stopped):
+                and dual_capture_stopped and self.uvc_worker is None and processing_stopped
+                and camera_refresh_stopped):
             self._close_retry_timer.start(500)
             event.ignore()
             return

@@ -4,14 +4,14 @@ import re
 import unittest
 
 from thermal_toolkit.features.serial_terminal.commands import (
-    CFG_KEYS, CFG_PATHS, EXEC_OPERATIONS, decode_command, setting_command,
+    CFG_KEYS, CFG_PATHS, EXEC_OPERATIONS, MODULES, decode_command, setting_command,
 )
 
 
 class CommandVocabularyTests(unittest.TestCase):
     def test_cfg_parameters_use_only_module_paths(self):
-        self.assertEqual(len(CFG_KEYS), 45)
-        self.assertEqual(sum(map(len, CFG_PATHS.values())), 45)
+        self.assertEqual(len(CFG_KEYS), 30)
+        self.assertEqual(sum(map(len, CFG_PATHS.values())), 30)
         for key, (module, parameter) in CFG_KEYS.items():
             for action in ("GET", "SET"):
                 value = "1" if action == "SET" else None
@@ -45,7 +45,32 @@ class CommandVocabularyTests(unittest.TestCase):
                      "NUC START", "NUC CAPTURE LOW", "NUC FINISH HIGH", "NUC CANCEL", "SNAPSHOT all",
                      "RECORD START original 12 BPR", "RECORD STOP", "FFC RUN", "FFC RUN RAW", "FFC SHADING",
                      "LIVEVIEW RESTART", "FIRMWARE ENTER_DFU", "HELLO extra",
-                     "GET liveview output_mode", "SET liveview output_mode 1"):
+                     "GET liveview output_mode", "SET liveview output_mode 1",
+                     "GET weighted_mapping fast_optimize_enable",
+                     "SET weighted_mapping fast_optimize_strength_percent 100"):
+            with self.subTest(text=text):
+                self.assertEqual(decode_command(text).kind, "other")
+
+    def test_retired_device_modules_are_rejected(self):
+        for module in ("spatial_mean", "temporal_basic", "temporal_motion"):
+            for text in (f"GET {module} enable", f"SET {module} enable 1",
+                         f"LIST {module} settings", f"LIST {module} commands"):
+                with self.subTest(text=text):
+                    self.assertEqual(decode_command(text).kind, "other")
+        self.assertEqual(decode_command("LIST system modules").kind, "list_info")
+        for module in MODULES:
+            self.assertEqual(decode_command(f"LIST {module} settings").kind, "list_settings")
+            self.assertEqual(decode_command(f"LIST {module} commands").kind, "list_info")
+
+    def test_raw_capture_stages_match_device(self):
+        for stage in ("original", "corrected", "agc"):
+            self.assertEqual(decode_command(f"EXEC raw SNAPSHOT {stage}").kind, "snapshot")
+            self.assertEqual(decode_command(f"EXEC raw RECORD {stage} 12").kind, "record")
+        self.assertEqual(decode_command("EXEC raw SNAPSHOT").kind, "snapshot")
+        self.assertEqual(decode_command("EXEC raw SNAPSHOT all").kind, "snapshot")
+        self.assertEqual(decode_command("EXEC raw RECORD original 12 BPR").kind, "record")
+        for text in ("EXEC raw SNAPSHOT dns", "EXEC raw RECORD dns 12", "EXEC raw RECORD all 12",
+                     "EXEC raw SNAPSHOT unknown", "EXEC raw RECORD unknown 12"):
             with self.subTest(text=text):
                 self.assertEqual(decode_command(text).kind, "other")
 
@@ -63,13 +88,27 @@ class CommandVocabularyTests(unittest.TestCase):
         self.assertEqual(decode_command("FILE BEGIN nuc_kb 1228800 1").kind, "file")
         self.assertEqual(decode_command("  EXEC   nuc  START ").text, "EXEC nuc START")
 
+    def test_liveview_diagnostics_are_read_only(self):
+        for parameter in ("tone_curve", "performance"):
+            with self.subTest(parameter=parameter):
+                command = decode_command(f"GET liveview {parameter}")
+                self.assertEqual(command.kind, parameter)
+                self.assertEqual(command.module, "liveview")
+                self.assertFalse(command.blocks_controls)
+                for text in (f"GET liveview {parameter} extra", f"SET liveview {parameter} 1",
+                             f"GET system {parameter}"):
+                    self.assertEqual(decode_command(text).kind, "other")
+
     def test_toolkit_and_firmware_cfg_registries_match_when_checkout_is_available(self):
         workspace = Path(__file__).resolve().parents[1]
         source = (workspace.parents[1] / "03_Novatek/04_Develop/03_VM/ShareFolder/Novatek_533/Novatek_533_POC"
                   / "Pipeline/command/application_command.c")
         if not source.is_file():
             self.skipTest("Matching NT533 checkout is not available.")
-        block = source.read_text(encoding="utf-8").split("vcom_app_settings[] = {", 1)[1].split("};", 1)[0]
+        firmware = source.read_text(encoding="utf-8")
+        modules = firmware.split("vcom_app_modules[] = {", 1)[1].split("};", 1)[0]
+        self.assertEqual(set(re.findall(r'"([^"]+)"', modules)), MODULES)
+        block = firmware.split("vcom_app_settings[] = {", 1)[1].split("};", 1)[0]
         rows = re.findall(r'\{"([^"{}]+)", "([^"{}]+)", "([^"{}]+)"\}', block)
         self.assertEqual({key: (module, parameter) for module, parameter, key in rows}, CFG_KEYS)
 

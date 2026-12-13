@@ -3,18 +3,21 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from threading import Event
+from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 import numpy as np
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PyQt5.QtTest import QSignalSpy, QTest
-from thermal_toolkit.core.qt import QApplication, QThread, pyqtSignal
+from thermal_toolkit.core.qt import QApplication, QCheckBox, QThread, QTimer, Qt, pyqtSignal
 from thermal_toolkit.core.opencv import cv2
+from thermal_toolkit.analysis.statistics import gray_image_analysis
 from thermal_toolkit.ui.main_window import ThermalRawToolkit
+from thermal_toolkit.uvc.buffer import LatestFrameBuffer
 from thermal_toolkit.uvc.processing import UvcProcessingThread
 from thermal_toolkit.uvc.recording import UvcRecordingThread, UvcViewerRecordingThread
+from thermal_toolkit.uvc.fps import PreviewFpsCounter
 
 
 class FakeCapture(QThread):
@@ -23,9 +26,10 @@ class FakeCapture(QThread):
     status_changed = pyqtSignal(str)
     stream_interrupted = pyqtSignal(str)
 
-    def __init__(self, index, width, height, fps, reconnect, parent, **kwargs):
+    def __init__(self, index, width, height, fps, reconnect_seconds, parent, **kwargs):
         super().__init__(parent)
         self.index = index
+        self.fps = fps
         self.consumer = kwargs['frame_consumer']
         self.camera_name = kwargs['camera_name']
         self.camera_device_id = kwargs['camera_device_id']
@@ -48,12 +52,40 @@ class FakeCapture(QThread):
     def isRunning(self):
         return self.running
 
+    def interrupt_stream(self):
+        self.running = False
+        self.stream_interrupted.emit('USB camera disconnected')
+        self.finished.emit()
+
     def update_camera_device(self, index, name=None):
         self.updated = (index, name)
 
     @staticmethod
     def _capture_mode_name(mode):
         return mode
+
+
+class LatestFrameBufferTests(unittest.TestCase):
+    def test_shared_frame_survives_producer_reuse_and_replacement(self):
+        mailbox = LatestFrameBuffer()
+        source = np.full((60, 80, 3), 31, np.uint8)
+        mailbox.submit(source)
+        first, sequence, _ = mailbox.take_latest(0, copy=False)
+        same, _, _ = mailbox.take_latest(0, copy=False)
+        self.assertIs(first, same)
+        self.assertFalse(first.flags.writeable)
+        self.assertFalse(np.shares_memory(first, source))
+        self.assertIsNone(mailbox.take_latest(sequence, copy=False)[0])
+
+        source.fill(141)
+        mailbox.submit(source)
+        latest, new_sequence, _ = mailbox.take_latest(sequence, copy=False)
+        self.assertEqual(new_sequence, sequence + 1)
+        self.assertTrue(np.all(latest == 141))
+        self.assertTrue(np.all(first == 31))
+        public_copy, _, _ = mailbox.take_latest(sequence)
+        public_copy.fill(0)
+        self.assertTrue(np.all(latest == 141))
 
 
 class MultiUvcTests(unittest.TestCase):
@@ -108,6 +140,325 @@ class MultiUvcTests(unittest.TestCase):
             self.assertTrue(popout.isVisible())
             self.assertFalse(popout.isMinimized())
 
+    def wait_for_camera_refresh(self):
+        for _ in range(200):
+            if self.window._camera_refresh_worker is None:
+                return
+            QTest.qWait(10)
+        self.fail('Background camera enumeration did not finish')
+
+    def test_periodic_camera_scan_is_nonblocking_coalesced_and_applied_on_gui(self):
+        w = self.window
+        self.start_frames(2)
+        capture = w.dual_uvc_workers()[0]
+        entered, release = Event(), Event()
+        new_devices = [dict(device, index=4 if device['device_id'] == capture.camera_device_id else device['index'])
+                       for device in self.devices]
+        scan_threads, apply_threads = [], []
+        original_apply = w.apply_camera_devices
+
+        def scan():
+            scan_threads.append(QThread.currentThread())
+            entered.set()
+            release.wait(3)
+            return new_devices
+
+        def apply(devices, log_changes=True):
+            apply_threads.append(QThread.currentThread())
+            original_apply(devices, log_changes)
+
+        with patch('thermal_toolkit.ui.camera_controls.enumerate_camera_devices', side_effect=scan) as enumerate_mock, \
+                patch.object(w, 'apply_camera_devices', side_effect=apply):
+            try:
+                w.refresh_camera_devices_async()
+                self.assertTrue(entered.wait(1))
+                worker = w._camera_refresh_worker
+                for _ in range(5):
+                    w.refresh_camera_devices_async()
+                w.refresh_camera_devices()  # Share the active scan, including manual refresh.
+                self.assertIs(w._camera_refresh_worker, worker)
+                gui_events = []
+                QTimer.singleShot(0, lambda: gui_events.append(True))
+                QTest.qWait(10)
+                self.assertEqual(gui_events, [True])
+                self.assertEqual(enumerate_mock.call_count, 1)
+                self.assertEqual(w.camera_devices, self.devices)
+            finally:
+                release.set()
+                self.wait_for_camera_refresh()
+        self.assertEqual(len(scan_threads), 1)
+        self.assertNotEqual(scan_threads[0], self.app.thread())
+        self.assertEqual(apply_threads, [self.app.thread()])
+        self.assertEqual(capture.updated, (4, capture.camera_name))
+        self.assertEqual(w.dual_uvc_get('camera', 'a').currentData(), 4)
+
+    def test_camera_scan_failure_retains_devices_and_next_scan_recovers(self):
+        w = self.window
+        with patch('thermal_toolkit.ui.camera_controls.enumerate_camera_devices', side_effect=RuntimeError('scan failed')):
+            w.refresh_camera_devices_async()
+            self.wait_for_camera_refresh()
+        self.assertEqual(w.camera_devices, self.devices)
+        self.assertIn('Camera refresh failed: scan failed', w.log.toPlainText())
+        replacement = [dict(index=0, name='Replacement', device_id='replacement')]
+        with patch('thermal_toolkit.ui.camera_controls.enumerate_camera_devices', return_value=replacement):
+            w.refresh_camera_devices_async()
+            self.wait_for_camera_refresh()
+        self.assertEqual(w.camera_devices, replacement)
+
+    def test_close_keeps_window_alive_for_pending_camera_scan_without_applying_result(self):
+        w = self.window
+        w.show()
+        entered, release = Event(), Event()
+
+        def scan():
+            entered.set()
+            release.wait(3)
+            return []
+
+        with patch('thermal_toolkit.ui.camera_controls.enumerate_camera_devices', side_effect=scan), \
+                patch.object(w, 'apply_camera_devices', wraps=w.apply_camera_devices) as apply:
+            try:
+                w.refresh_camera_devices_async()
+                self.assertTrue(entered.wait(1))
+                w.close()
+                self.assertTrue(w._closing)
+                self.assertTrue(w.isVisible())
+                self.assertFalse(w.camera_refresh_timer.isActive())
+                self.assertIsNotNone(w._camera_refresh_worker)
+                w.refresh_camera_devices_async()
+            finally:
+                release.set()
+                self.wait_for_camera_refresh()
+            apply.assert_not_called()
+        self.assertEqual(w.camera_devices, self.devices)
+        w.close()
+        self.assertFalse(w.isVisible())
+
+    def test_single_uvc_wakes_gui_once_per_burst_and_drops_pending_wake_after_stop(self):
+        w = self.window
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        gui_threads = []
+
+        def consume():
+            gui_threads.append(QThread.currentThread())
+            w.consume_uvc_viewer_latest_frame()
+
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture), \
+                patch.object(w.viewer_uvc_notifications, '_consume', side_effect=consume) as wake:
+            w.start_uvc_viewer()
+            worker = w.viewer_uvc_worker
+
+            def send_burst():
+                for value in (31, 79, 141):
+                    worker.consumer(np.full((60, 80), value, np.uint8))
+
+            producer = Thread(target=send_burst)
+            producer.start()
+            producer.join(2.0)
+            self.assertFalse(producer.is_alive())
+            self.assertIsNone(w.viewer_uvc_frame)
+            self.app.processEvents()
+            wake.assert_called_once_with()
+            self.assertEqual(gui_threads, [w.thread()])
+            self.assertEqual(w.viewer_uvc_buffer_sequence, 3)
+            self.assertTrue(np.all(w.viewer_uvc_frame == 141))
+
+            worker.consumer(np.full((60, 80), 91, np.uint8))
+            self.assertTrue(w.stop_uvc_viewer(log_message=False))
+            self.app.processEvents()
+            wake.assert_called_once_with()
+            self.assertTrue(np.all(w.viewer_uvc_frame == 141))
+
+            w.start_uvc_viewer()
+            w.viewer_uvc_worker.consumer(np.full((60, 80), 179, np.uint8))
+            self.app.processEvents()
+            self.assertEqual(wake.call_count, 2)
+            self.assertEqual(w.viewer_uvc_buffer_sequence, 1)
+            self.assertTrue(np.all(w.viewer_uvc_frame == 179))
+
+    def test_dual_uvc_combines_pending_wakes_across_cameras(self):
+        w = self.window
+        w.dual_uvc_count.setCurrentIndex(2)
+        w.start_dual_uvc_cameras()
+        values = (31, 79, 141, 179)
+        with patch.object(w.dual_uvc_notifications, '_consume',
+                          wraps=w.consume_dual_uvc_latest_frames) as wake:
+            for key, value in zip(w.CAMERA_KEYS, values):
+                worker = w.dual_uvc_get('worker', key)
+                worker.consumer(np.full((60, 80), 0, np.uint8))
+                worker.consumer(np.full((60, 80), value, np.uint8))
+            self.app.processEvents()
+            wake.assert_called_once_with()
+        self.assertEqual(
+            [w.dual_uvc_get('buffer_sequence', key) for key in w.CAMERA_KEYS], [2] * 4
+        )
+        self.assertEqual([int(frame[0, 0]) for frame in w.dual_uvc_frames()], list(values))
+
+    def test_minimized_single_uvc_skips_main_render_but_keeps_latest_and_detached_video(self):
+        w = self.window
+        w.show()
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+        worker = w.viewer_uvc_worker
+        worker.consumer(np.full((60, 80), 31, np.uint8))
+        w.consume_uvc_viewer_latest_frame()
+        w.open_uvc_video_window()
+        popout = w.uvc_video_windows['Single UVC Statistic']
+        self.minimize_main_with_popouts(popout)
+        w.viewer_uvc_last_analysis_time = 0.0
+        with patch.object(w.preview_result, 'set_array', wraps=w.preview_result.set_array) as main_render, \
+                patch('thermal_toolkit.features.single_uvc.page.render_gray_histogram_rgb') as histogram_render:
+            worker.consumer(np.full((60, 80), 141, np.uint8))
+            w.consume_uvc_viewer_latest_frame()
+            main_render.assert_not_called()
+            histogram_render.assert_not_called()
+        self.assertTrue(np.all(w.current_result == 141))
+        self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 141)
+        w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+        other_result = object()
+        w.current_result = other_result
+        worker.consumer(np.full((60, 80), 179, np.uint8))
+        w.consume_uvc_viewer_latest_frame()
+        self.assertIs(w.current_result, other_result)
+        self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 179)
+
+    def test_minimized_detached_uvc_resumes_with_latest_frame_while_recording(self):
+        w = self.window
+        function = 'Single UVC Statistic'
+        w.show()
+        w.change_page(w.FUNCTIONS.index(function))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        w.viewer_uvc_show_fps_check.setChecked(False)
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+        camera = w.viewer_uvc_worker
+        camera.consumer(np.full((60, 80), 31, np.uint8))
+        self.app.processEvents()
+        w.open_uvc_video_window()
+        popout = w.uvc_video_windows[function]
+        w.start_uvc_viewer_recording()
+        recorder = w.viewer_uvc_recording_worker
+        w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+        popout.showMinimized()
+        self.app.processEvents()
+        self.assertTrue(popout.isMinimized())
+
+        with patch.object(popout, 'set_frame', wraps=popout.set_frame) as render, \
+                patch.object(recorder, 'submit', wraps=recorder.submit) as record:
+            camera.consumer(np.full((60, 80), 141, np.uint8))
+            self.app.processEvents()
+            render.assert_not_called()
+            record.assert_called_once()
+            self.assertEqual(int(record.call_args.args[0][0, 0]), 141)
+            self.assertIs(w.viewer_uvc_worker, camera)
+            self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 31)
+
+            popout.showNormal()
+            self.app.processEvents()
+            render.assert_called_once()
+            self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 141)
+        self.assertTrue(w.stop_uvc_viewer_recording())
+
+    def test_collapsed_histogram_skips_render_until_detached_histogram_opens(self):
+        w = self.window
+        w.show()
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        w.viewer_uvc_histogram_group.set_expanded(False)
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+        from thermal_toolkit.reports.histogram import render_gray_histogram_rgb
+        with patch('thermal_toolkit.features.single_uvc.page.render_gray_histogram_rgb', wraps=render_gray_histogram_rgb) as render:
+            w.viewer_uvc_worker.consumer(np.full((60, 80), 31, np.uint8))
+            w.consume_uvc_viewer_latest_frame()
+            render.assert_not_called()
+            self.assertIsNone(w.viewer_uvc_histogram_rgb)
+            self.assertEqual(w.viewer_uvc_stats['mean'], 31)
+            w.open_uvc_histogram_window()
+            self.assertEqual(render.call_count, 1)
+            histogram = w.viewer_uvc_histogram_window
+            old_image = histogram._pixmap.cacheKey()
+            w.viewer_uvc_last_analysis_time = 0.0
+            w.viewer_uvc_worker.consumer(np.full((60, 80), 141, np.uint8))
+            w.consume_uvc_viewer_latest_frame()
+            self.assertEqual(render.call_count, 2)
+            self.assertNotEqual(histogram._pixmap.cacheKey(), old_image)
+            self.assertIsNone(w.viewer_uvc_histogram_preview._pixmap)
+
+    def test_hidden_histogram_exports_current_capture_and_recording_analyses(self):
+        w = self.window
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+        worker = w.viewer_uvc_worker
+        worker.consumer(np.full((60, 80), 31, np.uint8))
+        w.consume_uvc_viewer_latest_frame()
+        self.assertIsNone(w.viewer_uvc_histogram_rgb)
+        w.capture_uvc_viewer()
+        out = Path(self.temp.name)
+        capture = json.loads((out / 'capture.json').read_text(encoding='utf-8'))
+        self.assertEqual(capture['gray_analysis']['mean'], 31)
+        self.assertTrue((out / 'gray_histogram.png').is_file())
+        worker.consumer(np.full((60, 80), 91, np.uint8))
+        w.consume_uvc_viewer_latest_frame()
+        w.start_uvc_viewer_recording()
+        self.assertEqual(w.viewer_uvc_stats['mean'], 91)
+        worker.consumer(np.full((60, 80), 151, np.uint8))
+        w.consume_uvc_viewer_latest_frame()
+        self.assertTrue(w.stop_uvc_viewer_recording())
+        manifest = json.loads((out / 'recording.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['gray_analysis_at_start']['mean'], 91)
+        self.assertEqual(manifest['gray_analysis_at_stop']['mean'], 151)
+        self.assertTrue((out / manifest['histogram_at_start_output']).is_file())
+        self.assertTrue((out / manifest['histogram_at_stop_output']).is_file())
+        self.assertEqual(np.argmax(w.viewer_uvc_histogram), 151)
+
+    def test_single_uvc_status_counts_mailbox_gaps_and_resets_on_reconnect_and_restart(self):
+        w = self.window
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        expected_preview = PreviewFpsCounter()
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+            worker = w.viewer_uvc_worker
+            for sequence in range(1, 122):
+                timestamp = 1000.0 + (sequence - 1) / 60
+                with patch('thermal_toolkit.uvc.buffer.time.perf_counter', return_value=timestamp):
+                    worker.consumer(np.full((60, 80), 31, np.uint8))
+                if sequence % 6:
+                    w.consume_uvc_viewer_latest_frame()
+                    expected_preview.frame(timestamp)
+            flow = w.viewer_uvc_flow_counter
+            self.assertAlmostEqual(flow.received_fps, 60.0)
+            self.assertEqual(flow.gui_skipped_frames, 20)
+            self.assertEqual(w.viewer_uvc_output_fps, expected_preview.value)
+            self.assertIn('RX 60.0 FPS', w.viewer_uvc_status.text())
+            self.assertIn('GUI skipped 20 / 2.00s (10.0/s)', w.viewer_uvc_status.text())
+            self.assertIn(f'Preview {expected_preview.value:.1f} FPS', w.viewer_uvc_status.text())
+            self.assertIn('not camera or USB drops', w.viewer_uvc_status.toolTip())
+
+            w.open_uvc_video_window()
+            w.viewer_uvc_reconnect_device_id = worker.camera_device_id
+            with patch('thermal_toolkit.uvc.buffer.time.perf_counter', return_value=1002.1):
+                worker.consumer(np.full((60, 80), 141, np.uint8))
+            w.consume_uvc_viewer_latest_frame()
+            self.assertIsNone(w.viewer_uvc_reconnect_device_id)
+            self.assertEqual(flow.window_seconds, 0.0)
+            self.assertEqual(flow.gui_skipped_frames, 0)
+            self.assertIn('RX -- FPS', w.viewer_uvc_status.text())
+            with patch('thermal_toolkit.uvc.buffer.time.perf_counter', return_value=1002.6):
+                worker.consumer(np.full((60, 80), 151, np.uint8))
+            w.consume_uvc_viewer_latest_frame()
+            self.assertGreater(flow.window_seconds, 0.0)
+            self.assertTrue(w.stop_uvc_viewer(log_message=False))
+            w.start_uvc_viewer()
+            self.assertEqual(flow.window_seconds, 0.0)
+            self.assertEqual(flow.gui_skipped_frames, 0)
+
     def test_two_three_four_capture_preserves_all_source_pixels(self):
         w = self.window
         for count in (2, 3, 4):
@@ -129,6 +480,35 @@ class MultiUvcTests(unittest.TestCase):
                 self.assertEqual(w.dual_uvc_preview_container_c.isHidden(), count < 3)
                 self.assertEqual(w.dual_uvc_preview_container_d.isHidden(), count < 4)
                 w.stop_dual_uvc_cameras()
+
+    def test_cached_multi_uvc_titles_keep_pixels_and_refresh_on_name_change(self):
+        compose = UvcRecordingThread.compose_multi_frame
+        cache = UvcRecordingThread._multi_label_strip
+        cache.cache_clear()
+        self.addCleanup(cache.cache_clear)
+        frames = (np.full((51, 133), 31, np.uint8), np.full((63, 151), 141, np.uint8))
+        labels = ('Camera A \u5de6', 'Camera B \u53f3')
+        changed = ('Renamed \u5de6', labels[1])
+        width = frames[1].shape[1]
+        backgrounds = np.zeros((36, 2 * width, 3), np.uint8)
+        expected = UvcRecordingThread._draw_labels(
+            backgrounds, ((0, 0, width, labels[0]), (width, 0, width, labels[1]))
+        )
+        expected_renamed = UvcRecordingThread._draw_labels(
+            backgrounds, ((0, 0, width, changed[0]), (width, 0, width, changed[1]))
+        )
+        with patch.object(UvcRecordingThread, '_draw_labels',
+                          wraps=UvcRecordingThread._draw_labels) as draw:
+            first = compose(frames, labels)
+            np.testing.assert_array_equal(first[:36], expected)
+            self.assertEqual(draw.call_count, 2)
+            first[:36] = 0
+            repeated = compose(frames, labels)
+            np.testing.assert_array_equal(repeated[:36], expected)
+            self.assertEqual(draw.call_count, 2)
+            renamed = compose(frames, changed)
+            np.testing.assert_array_equal(renamed[:36], expected_renamed)
+            self.assertEqual(draw.call_count, 3)
 
     def test_duplicate_camera_rejected_and_duplicate_names_do_not_overwrite(self):
         w = self.window
@@ -197,10 +577,80 @@ class MultiUvcTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(all(worker is None for worker in w.dual_uvc_workers()))
 
+    def test_uvc_preview_on_top_applies_to_open_and_new_windows(self):
+        w = self.window
+        w.show()
+        single_function = 'Single UVC Statistic'
+        dual_function = 'Dual UVC Compare'
+        checks = {}
+        for function in (single_function, dual_function, 'UVC Algorithm Compare'):
+            page = w.stack.widget(w.FUNCTIONS.index(function))
+            checks[function] = next(box for box in page.findChildren(QCheckBox)
+                                    if box.text() == 'Keep Preview on Top')
+        single_check = checks[single_function]
+        single_layout = single_check.parentWidget().layout()
+        fps_row, _, _, _ = single_layout.getItemPosition(single_layout.indexOf(w.viewer_uvc_show_fps_check))
+        top_row, _, _, _ = single_layout.getItemPosition(single_layout.indexOf(single_check))
+        self.assertEqual(top_row, fps_row + 1)
+
+        self.start_frames(2)
+        w.open_uvc_video_window()
+        dual = w.uvc_video_windows[dual_function]
+        dual_check = checks[dual_function]
+        closed = QSignalSpy(dual.closed)
+        top = Qt.WindowStaysOnTopHint
+        self.assertTrue(dual_check.isVisible())
+        self.assertTrue(all(checkbox.isChecked() for checkbox in checks.values()))
+        self.assertTrue(dual.windowFlags() & top)
+
+        self.app.processEvents()
+        geometry = dual.geometry()
+        dual.showMaximized()
+        dual_check.click()
+        self.assertTrue(all(not checkbox.isChecked() for checkbox in checks.values()))
+        self.assertTrue(dual.isMaximized())
+        self.assertFalse(dual.windowFlags() & top)
+        dual.showNormal()
+        self.app.processEvents()
+        self.assertEqual(dual.geometry(), geometry)
+        self.assertTrue(w.function_actions[w.current_function_index()].isChecked())
+        dual_check.click()
+        self.assertTrue(dual.windowFlags() & top)
+
+        w.change_page(w.FUNCTIONS.index(single_function))
+        self.assertTrue(single_check.isVisible())
+        w.app_settings['camera_mirror']['camera_a'] = False
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+        worker = w.viewer_uvc_worker
+        worker.consumer(np.full((60, 80), 31, np.uint8))
+        w.consume_uvc_viewer_latest_frame()
+        w.open_uvc_video_window()
+        w.open_uvc_histogram_window()
+        single = w.uvc_video_windows[single_function]
+        histogram = w.viewer_uvc_histogram_window
+        self.minimize_main_with_popouts(dual, single, histogram)
+        self.assertTrue(single.windowFlags() & top)
+        self.assertTrue(histogram.windowFlags() & top)
+
+        histogram.hide()
+        single.showMinimized()
+        w.showNormal()
+        single_check.click()
+        self.app.processEvents()
+        self.assertTrue(all(not checkbox.isChecked() for checkbox in checks.values()))
+        self.assertFalse(histogram.isVisible())
+        self.assertTrue(single.isMinimized())
+        self.assertTrue(dual.isVisible())
+        self.assertTrue(all(not window.windowFlags() & top for window in (dual, single, histogram)))
+        self.assertEqual(len(closed), 0)
+        self.assertIs(w.viewer_uvc_worker, worker)
+
     def test_single_uvc_histogram_keeps_stream_after_video_popout_closes(self):
         w = self.window
         w.show()
         w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        self.assertTrue(w.viewer_uvc_show_fps_check.isChecked())
         w.app_settings['camera_mirror']['camera_a'] = False
         with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
             w.start_uvc_viewer()
@@ -211,13 +661,18 @@ class MultiUvcTests(unittest.TestCase):
         w.open_uvc_histogram_window()
         popout = w.uvc_video_windows['Single UVC Statistic']
         histogram = w.viewer_uvc_histogram_window
+        worker.consumer(np.full((60, 80), 132, np.uint8))
+        with patch.object(w, 'uvc_viewer_display_frame', wraps=w.uvc_viewer_display_frame) as render:
+            w.consume_uvc_viewer_latest_frame()
+            render.assert_called_once_with()
+        self.assertEqual(w.preview_result._pixmap.cacheKey(), popout._pixmap.cacheKey())
         w.change_page(w.FUNCTIONS.index('Serial Terminal'))
         self.minimize_main_with_popouts(popout, histogram)
         old_histogram = histogram._pixmap.cacheKey()
         w.viewer_uvc_last_analysis_time = 0.0
         worker.consumer(np.full((60, 80), 141, np.uint8))
         w.consume_uvc_viewer_latest_frame()
-        self.assertEqual(popout._pixmap.toImage().pixelColor(0, 0).red(), 141)
+        self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 141)
         self.assertNotEqual(histogram._pixmap.cacheKey(), old_histogram)
         popout.close()
         self.app.processEvents()
@@ -226,6 +681,144 @@ class MultiUvcTests(unittest.TestCase):
         w.viewer_uvc_histogram_window.close()
         self.app.processEvents()
         self.assertIsNone(w.viewer_uvc_worker)
+
+    def test_gray_statistics_match_numpy_pixel_statistics(self):
+        rng = np.random.default_rng(533)
+        samples = (
+            np.array([[37]], dtype=np.uint8),
+            np.full((3, 4), 255, dtype=np.uint8),
+            np.array([[0, 20, 40, 255]], dtype=np.uint8),
+            rng.integers(0, 256, (53, 62), dtype=np.uint8)[:, ::-2],
+            np.array([[-15.2, 10.5, 127.2, 255.9, 1000.0]]),
+        )
+        for sample in samples:
+            with self.subTest(shape=sample.shape, dtype=sample.dtype):
+                stats, histogram = gray_image_analysis(sample)
+                gray = np.clip(sample, 0, 255).astype(np.uint8).ravel()
+                np.testing.assert_array_equal(histogram, np.bincount(gray, minlength=256))
+                np.testing.assert_allclose(
+                    [stats[key] for key in ('p1', 'p5', 'median', 'p95', 'p99')],
+                    np.percentile(gray, [1, 5, 50, 95, 99]),
+                )
+                np.testing.assert_allclose(
+                    [stats[key] for key in ('min', 'max', 'mean', 'std')],
+                    [gray.min(), gray.max(), gray.mean(), gray.std()],
+                )
+
+    def test_single_uvc_recording_selects_fps_without_manual_setting(self):
+        w = self.window
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+        self.assertIsNone(w.viewer_uvc_worker.fps)
+        w.viewer_uvc_worker.consumer(np.full((60, 80), 31, np.uint8))
+        w.consume_uvc_viewer_latest_frame()
+
+        for reported, measured, expected in ((60.0, 39.5, 60.0), (0.0, 39.5, 39.5), (0.0, 0.0, 30.0)):
+            with self.subTest(reported=reported, measured=measured):
+                out = Path(self.temp.name) / str(expected)
+                out.mkdir()
+                w.make_output = lambda _mode: out
+                w.viewer_uvc_actual_fps = reported
+                w.viewer_uvc_output_fps = measured
+                w.start_uvc_viewer_recording()
+                self.assertTrue(w.stop_uvc_viewer_recording())
+                manifest = json.loads((out / 'recording.json').read_text(encoding='utf-8'))
+                self.assertEqual(manifest['recording_fps'], expected)
+                self.assertEqual(manifest['reported_camera_fps'], reported)
+                self.assertNotIn('requested_fps', manifest)
+                self.assertTrue((out / manifest['received_fps_output']).is_file())
+                video = cv2.VideoCapture(str(out / manifest['recording_output']))
+                try:
+                    self.assertAlmostEqual(video.get(cv2.CAP_PROP_FPS), expected, places=2)
+                finally:
+                    video.release()
+
+    def test_single_uvc_reconnects_detached_windows_to_same_camera(self):
+        w = self.window
+        w.show()
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+            original = w.viewer_uvc_worker
+            original.consumer(np.full((60, 80), 31, np.uint8))
+            w.consume_uvc_viewer_latest_frame()
+            w.open_uvc_video_window()
+            w.open_uvc_histogram_window()
+            popout = w.uvc_video_windows['Single UVC Statistic']
+            histogram = w.viewer_uvc_histogram_window
+            w.start_uvc_viewer_recording()
+            recording = w.viewer_uvc_recording_worker
+            w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+            other_page_result = object()
+            w.current_result = other_page_result
+
+            self.devices[original.index] = dict(index=original.index, name=original.camera_name, device_id='other-id')
+            w.refresh_camera_devices()
+            self.assertEqual(original.updated, (None, None))
+            original.consumer(np.full((60, 80), 91, np.uint8))
+            original.interrupt_stream()
+            self.assertTrue(recording.wait(3000))
+            self.app.processEvents()
+            self.assertIsNone(w.viewer_uvc_recording_worker)
+            manifest = json.loads((Path(self.temp.name) / 'recording.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['stop_reason'], 'Single UVC Statistic stream interrupted')
+            self.assertTrue((Path(self.temp.name) / manifest['recording_output']).is_file())
+            for window in (popout, histogram):
+                self.assertTrue(window.isVisible())
+                self.assertIn('Waiting to reconnect', window.image_label.text())
+                self.assertIsNone(window._pixmap)
+            self.assertTrue(w.viewer_uvc_stop_btn.isEnabled())
+            self.assertFalse(w.viewer_uvc_capture_btn.isEnabled())
+
+            w.refresh_camera_devices()
+            self.assertIsNone(w.viewer_uvc_worker)
+            new_index = len(self.devices)
+            self.devices.append(dict(index=new_index, name=original.camera_name, device_id=original.camera_device_id))
+            w.refresh_camera_devices_async()
+            self.wait_for_camera_refresh()
+            reconnected = w.viewer_uvc_worker
+            self.assertIsNot(reconnected, original)
+            self.assertEqual(reconnected.index, new_index)
+            self.assertEqual(w.viewer_uvc_camera_combo.currentData(), new_index)
+            reconnected.consumer(np.full((60, 80), 141, np.uint8))
+            self.app.processEvents()
+            self.assertIsNone(w.viewer_uvc_reconnect_device_id)
+            self.assertIs(w.current_result, other_page_result)
+            self.assertIs(w.uvc_video_windows['Single UVC Statistic'], popout)
+            self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 141)
+            self.assertIsNotNone(histogram._pixmap)
+            self.assertIsNone(w.viewer_uvc_recording_worker)
+
+    def test_single_uvc_can_cancel_pending_reconnect(self):
+        w = self.window
+        w.show()
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            for cancel in ('close', 'stop'):
+                with self.subTest(cancel=cancel):
+                    w.start_uvc_viewer()
+                    original = w.viewer_uvc_worker
+                    original.consumer(np.full((60, 80), 31, np.uint8))
+                    w.consume_uvc_viewer_latest_frame()
+                    w.open_uvc_video_window()
+                    popout = w.uvc_video_windows['Single UVC Statistic']
+                    original.interrupt_stream()
+                    self.assertEqual(w.viewer_uvc_reconnect_device_id, original.camera_device_id)
+                    if cancel == 'close':
+                        popout.close()
+                        self.app.processEvents()
+                    else:
+                        w.refresh_camera_devices()
+                        self.assertIsNotNone(w.viewer_uvc_worker)
+                        w.viewer_uvc_stop_btn.click()
+                    w.refresh_camera_devices()
+                    self.assertIsNone(w.viewer_uvc_reconnect_device_id)
+                    self.assertIsNone(w.viewer_uvc_worker)
+                    self.assertFalse(popout.isVisible())
 
     def test_algorithm_popout_updates_without_replacing_other_page_preview(self):
         w = self.window

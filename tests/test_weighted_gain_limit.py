@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 
 from thermal_toolkit.algorithms.histogram import histogram_weighted_mapping_native_u8
+from thermal_toolkit.algorithms.parameters import WEIGHTED_GAIN_LIMIT_MAX
 from thermal_toolkit.algorithms import weighted_aci
 from thermal_toolkit.algorithms.tone_mapping import apply_tone_mapping, tone_mapping_parameters
 from thermal_toolkit.algorithms.weighted_grid import histogram_weighted_grid_u8, weighted_tiles
@@ -31,6 +32,7 @@ class WeightedGainLimitTests(unittest.TestCase):
             1: [126, 127, 128, 129, 130],
             2: [124, 126, 128, 130, 132],
             4: [120, 124, 128, 132, 136],
+            8: [112, 120, 128, 136, 144],
         }
         for gain, levels in expected.items():
             with self.subTest(gain=gain):
@@ -153,9 +155,17 @@ class WeightedGainLimitTests(unittest.TestCase):
                 self.assertIsNone(info["gain_anchor_dn"])
 
     def test_invalid_gain_is_rejected(self):
-        for gain in (-1, 0.05, 4.1, 8, float("nan"), float("inf")):
+        for gain in (-1, 0.05, 4.15, WEIGHTED_GAIN_LIMIT_MAX + 0.1, float("nan"), float("inf")):
             with self.subTest(gain=gain), self.assertRaises(ValueError):
                 histogram_weighted_mapping_native_u8(self.example, 16383, gain_limit=gain)
+
+    def test_large_gain_preserves_unlimited_mapping(self):
+        expected, _ = histogram_weighted_mapping_native_u8(self.example, 16383, gain_limit=0)
+        result, info = histogram_weighted_mapping_native_u8(
+            self.example, 16383, gain_limit=WEIGHTED_GAIN_LIMIT_MAX
+        )
+        self.assertEqual(info["gain_limit"], WEIGHTED_GAIN_LIMIT_MAX)
+        np.testing.assert_array_equal(result, expected)
 
     def test_fractional_gain_accumulates_before_output_rounding(self):
         data = {}

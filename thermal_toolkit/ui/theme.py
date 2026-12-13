@@ -319,6 +319,9 @@ class ThemeMixin:
                 selection-background-color: #4f8fbd;
                 padding: 4px;
             }
+            QComboBox#deviceSettingsGroup::item:disabled {
+                color: #86bce2;
+            }
             QPushButton#categoryBadge {
                 background-color: #376f8d;
                 color: #f4fbff;

@@ -16,11 +16,7 @@ CFG_PATHS = {
         "enable": "agc_weighted_enable", "clip_limit": "agc_weighted_clip_limit",
         "gain_limit": "agc_weighted_gain_limit", "gain_limit_low": "agc_weighted_gain_limit_low",
         "gain_limit_high_span_dn": "agc_weighted_gain_limit_high_span_dn",
-        "fast_optimize_enable": "agc_weighted_fast_optimize_enable",
-        "fast_optimize_strength_percent": "agc_weighted_fast_optimize_strength_percent",
-        "band_weight": "agc_weighted_band_weight",
-        "band_low_percentile": "agc_weighted_band_low_percentile",
-        "band_high_percentile": "agc_weighted_band_high_percentile",
+        "lut_apply_mode": "agc_weighted_lut_apply_mode",
     },
     "percentile_linear": {
         "enable": "agc_histogram_p1_p99_enable",
@@ -28,21 +24,7 @@ CFG_PATHS = {
         "percentile_high": "agc_histogram_p1_p99_percentile_high",
         "temporal_previous_percent": "agc_histogram_p1_p99_temporal_previous_percent",
         "minimum_span_dn": "agc_histogram_p1_p99_minimum_span_dn",
-    },
-    "spatial_mean": {"enable": "raw_temporal_denoise_spatial_enable",
-                     "kernel_size": "raw_temporal_denoise_spatial_kernel_size"},
-    "temporal_basic": {
-        "enable": "raw_temporal_denoise_legacy_enable", "threshold_dn": "raw_temporal_denoise_threshold_dn",
-        "history_shift": "raw_temporal_denoise_history_shift",
-        "history_limit_dn": "raw_temporal_denoise_legacy_history_limit_dn",
-    },
-    "temporal_motion": {
-        "enable": "raw_temporal_denoise_motion_protection_enable",
-        "history_permille": "raw_temporal_denoise_motion_history_permille",
-        "strong_threshold_dn": "raw_temporal_denoise_motion_strong_threshold_dn",
-        "hysteresis_dn": "raw_temporal_denoise_motion_hysteresis_dn",
-        "hold_frames": "raw_temporal_denoise_motion_hold_frames",
-        "history_limit_dn": "raw_temporal_denoise_motion_history_limit_dn",
+        "lut_apply_mode": "agc_histogram_p1_p99_lut_apply_mode",
     },
     "bpr": {"enable": "bpr_correction", "threshold": "bpr_threshold"},
     "nuc": {"enable": "nuc_correction"},
@@ -56,11 +38,16 @@ CFG_PATHS = {
 }
 CFG_KEYS = {key: (module, parameter) for module, parameters in CFG_PATHS.items()
             for parameter, key in parameters.items()}
+MODULES = frozenset(CFG_PATHS) | {"system", "gamma", "shutter", "sensor", "lens", "raw", "firmware", "file"}
 GROUP_LABELS = {
     "weighted_mapping": "Weighted Mapping", "percentile_linear": "Percentile Linear",
-    "spatial_mean": "Spatial Mean", "temporal_basic": "Temporal Basic",
-    "temporal_motion": "Temporal Motion",
 }
+RAW_STAGE_LABELS = {
+    "original": "Original RAW",
+    "corrected": "Corrected RAW",
+    "agc": "AGC Output RAW",
+}
+RAW_STAGES = tuple(RAW_STAGE_LABELS)
 SENSOR_TEMPERATURE_COMMAND = "GET sensor temperature"
 LENS_TEMPERATURE_COMMAND = "GET lens temperature"
 TEMPERATURE_COMMANDS = (SENSOR_TEMPERATURE_COMMAND, LENS_TEMPERATURE_COMMAND)
@@ -127,7 +114,8 @@ def decode_command(text):
         return Command(clean, "hello")
     if len(words) >= 2 and words[0] == "FILE":
         return Command(clean, "file", "file")
-    if len(words) == 3 and words[0] == "LIST" and words[2] in ("settings", "commands", "modules"):
+    if (len(words) == 3 and words[0] == "LIST" and words[1] in MODULES
+            and (words[2] in ("settings", "commands") or clean == "LIST system modules")):
         return Command(clean, "list_settings" if words[2] == "settings" else "list_info", words[1], words[2])
     if words and words[0] in ("GET", "SET"):
         action = words[0]
@@ -140,6 +128,8 @@ def decode_command(text):
                 return Command(clean, f"{module}_{action.lower()}", module, parameter, module)
             if action == "GET" and (module, parameter) == ("tdc", "diagnostic"):
                 return Command(clean, "tdc_diagnostic", module, parameter)
+            if action == "GET" and module == "liveview" and parameter in ("tone_curve", "performance"):
+                return Command(clean, parameter, module, parameter)
             if action == "GET" and parameter == "status" and module in ("system", "liveview", "nuc", "tdc", "ffc", "raw"):
                 return Command(clean, "status", module, parameter)
             if action == "GET" and module in ("sensor", "lens") and parameter == "temperature":
@@ -150,5 +140,9 @@ def decode_command(text):
         for operation, kind, minimum, maximum in EXEC_OPERATIONS:
             prefix = ["EXEC", *operation.split()]
             if words[:len(prefix)] == prefix and minimum <= len(words) - len(prefix) <= maximum:
+                if kind in ("snapshot", "record") and len(words) > len(prefix):
+                    stage = words[len(prefix)]
+                    if stage not in RAW_STAGES and not (kind == "snapshot" and stage == "all"):
+                        break
                 return Command(clean, kind, prefix[1])
     return Command(clean, "other")

@@ -183,7 +183,7 @@ class ImageAlgorithmStatisticsMixin:
             self.raw_viewer_histogram_window = UvcVideoWindow(self)
         window = self.raw_viewer_histogram_window
         window.setWindowTitle("Image Algorithm Compare - DN Histogram and CDF")
-        window.set_bgr_frame(cv2.cvtColor(self.raw_algorithm_histogram_rgb, cv2.COLOR_RGB2BGR))
+        window.set_frame(cv2.cvtColor(self.raw_algorithm_histogram_rgb, cv2.COLOR_RGB2BGR))
         window.show()
         window.raise_()
         window.activateWindow()

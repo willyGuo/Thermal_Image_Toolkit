@@ -1,28 +1,63 @@
 """ui / preview_windows."""
 
+import threading
+
 import numpy as np
 from thermal_toolkit.algorithms.mapping import raw_to_display_u8, signed_delta_to_display_u8
 from thermal_toolkit.core.opencv import cv2
-from thermal_toolkit.core.qt import QImage, QMessageBox, QPixmap, QTimer
+from thermal_toolkit.core.qt import QImage, QMessageBox, QObject, QPixmap, Qt, QTimer, pyqtSignal
 from thermal_toolkit.io.export import save_png, save_rgb_png
 from thermal_toolkit.reports.pipeline import save_uvc_comparison_png
+from thermal_toolkit.ui.widgets.groups import QualityScoreCheckBox
 from thermal_toolkit.ui.widgets.preview import SwipeCompareWidget, UvcVideoWindow
 from thermal_toolkit.uvc.recording import UvcRecordingThread
+
+
+class PreviewFrameNotifier(QObject):
+    """Queue at most one GUI wakeup for a group of capture buffers."""
+
+    _queued = pyqtSignal()
+
+    def __init__(self, consume, parent):
+        super().__init__(parent)
+        self._consume = consume
+        self._lock = threading.Lock()
+        self._enabled = False
+        self._pending = False
+        self._queued.connect(self._deliver, Qt.QueuedConnection)
+
+    def start(self):
+        with self._lock:
+            self._enabled = True
+
+    def stop(self):
+        with self._lock:
+            self._enabled = False
+
+    def notify(self):
+        with self._lock:
+            if not self._enabled or self._pending:
+                return
+            self._pending = True
+        self._queued.emit()
+
+    def _deliver(self):
+        with self._lock:
+            self._pending = False
+            if not self._enabled:
+                return
+        self._consume()
 
 
 class PreviewWindowsMixin:
     """ui / preview_windows behavior composed by the main window."""
 
-    def uvc_recording_view(self, function_name):
+    def uvc_video_window_frame(self, function_name, presented=None):
         if function_name == "Single UVC Statistic":
-            if self.viewer_uvc_frame is None:
+            if self.viewer_uvc_frame is None or self.viewer_uvc_reconnect_device_id is not None:
                 return None, None
-            return (
-                cv2.cvtColor(
-                    self.uvc_viewer_display_frame(), cv2.COLOR_GRAY2BGR
-                ),
-                "Single UVC Statistic",
-            )
+            return (self.uvc_viewer_display_frame() if presented is None else presented,
+                    "Single UVC Statistic")
         if function_name == "Dual UVC Compare":
             if not self.dual_uvc_frames_ready():
                 return None, None
@@ -196,7 +231,7 @@ class PreviewWindowsMixin:
                 (self.preview_original.title, self.preview_result.title)
                 if is_algorithm else self.dual_image_names()
             )
-            window.set_bgr_frame(self.compose_dual_image_preview(frames, names))
+            window.set_frame(self.compose_dual_image_preview(frames, names))
             return
         if preview._pixmap is None:
             window.clear_frame()
@@ -205,37 +240,62 @@ class PreviewWindowsMixin:
         window._pixmap = QPixmap(preview._pixmap)
         window._rescale()
 
+    def create_uvc_preview_on_top_checkbox(self):
+        checkbox = QualityScoreCheckBox("Keep Preview on Top")
+        checkbox.setToolTip("Keep detached UVC previews and the histogram above other windows.")
+        checkbox.setChecked(self._uvc_preview_on_top)
+        checkbox.toggled.connect(self.set_uvc_preview_on_top)
+        self._uvc_preview_on_top_checks.append(checkbox)
+        return checkbox
+
+    def set_uvc_preview_on_top(self, enabled):
+        if enabled == self._uvc_preview_on_top:
+            return
+        self._uvc_preview_on_top = enabled
+        for checkbox in self._uvc_preview_on_top_checks:
+            checkbox.setChecked(enabled)
+        for window in self.uvc_video_windows.values():
+            window.set_always_on_top(enabled)
+        if self.viewer_uvc_histogram_window is not None:
+            self.viewer_uvc_histogram_window.set_always_on_top(enabled)
+
     def create_uvc_preview_window(self, function_name):
         # A parentless window can stay visible when the main window is minimized.
         window = UvcVideoWindow()
+        window.set_always_on_top(self._uvc_preview_on_top)
         self.destroyed.connect(window.deleteLater)
         window.closed.connect(lambda: self.on_uvc_preview_closed(function_name))
         return window
 
     def open_uvc_video_window(self):
         function_name = self.FUNCTIONS[self.current_function_index()]
-        frame, title = self.uvc_recording_view(function_name)
+        frame, title = self.uvc_video_window_frame(function_name)
         if frame is None:
             return
         window = self.uvc_video_windows.get(function_name)
         if window is None:
             window = self.create_uvc_preview_window(function_name)
+            window.restored.connect(lambda: self.update_uvc_video_window(function_name))
             self.uvc_video_windows[function_name] = window
         window.setWindowTitle(title)
-        window.set_bgr_frame(frame)
+        window.set_frame(frame)
         window.show()
         window.raise_()
         window.activateWindow()
 
-    def update_uvc_video_window(self, function_name):
+    def update_uvc_video_window(self, function_name, presented=None, *, pixmap=None):
         window = self.uvc_video_windows.get(function_name)
-        if window is None or not window.isVisible():
+        if window is None or not window.isVisible() or window.isMinimized():
             return
-        frame, title = self.uvc_recording_view(function_name)
+        frame, title = self.uvc_video_window_frame(function_name, presented)
         if frame is None:
             return
-        window.setWindowTitle(title)
-        window.set_bgr_frame(frame)
+        if pixmap is None:
+            window.set_frame(frame)
+        else:
+            window.set_pixmap(pixmap)
+        if window.windowTitle() != title:
+            window.setWindowTitle(title)
 
     def close_uvc_video_window(self, function_name):
         window = self.uvc_video_windows.get(function_name)
@@ -249,16 +309,20 @@ class PreviewWindowsMixin:
         QTimer.singleShot(0, lambda: self.stop_uvc_without_preview(function_name))
 
     def stop_uvc_without_preview(self, function_name):
-        if function_name == self.FUNCTIONS[self.current_function_index()]:
+        current_function = self.FUNCTIONS[self.current_function_index()]
+        if function_name == "Single UVC Statistic":
+            if not self.has_uvc_viewer_popout() and (
+                self.viewer_uvc_reconnect_device_id is not None
+                or (self.viewer_uvc_worker is not None and function_name != current_function)
+            ):
+                self.stop_uvc_viewer(log_message=False)
+            return
+        if function_name == current_function:
             return
         window = self.uvc_video_windows.get(function_name)
         if window is not None and window.isVisible():
             return
-        if function_name == "Single UVC Statistic":
-            histogram = self.viewer_uvc_histogram_window
-            if self.viewer_uvc_worker is not None and (histogram is None or not histogram.isVisible()):
-                self.stop_uvc_viewer(log_message=False)
-        elif function_name == "Dual UVC Compare":
+        if function_name == "Dual UVC Compare":
             if any(worker is not None for worker in self.dual_uvc_workers()):
                 self.stop_dual_uvc_cameras(log_message=False)
         elif function_name == "UVC Algorithm Compare" and (
@@ -281,7 +345,7 @@ class PreviewWindowsMixin:
         self.raw_viewer_histogram_window.setWindowTitle(
             "Single Image Statistics - DN Histogram and CDF"
         )
-        self.raw_viewer_histogram_window.set_bgr_frame(
+        self.raw_viewer_histogram_window.set_frame(
             cv2.cvtColor(
                 self.raw_viewer_histogram_rgb, cv2.COLOR_RGB2BGR
             )

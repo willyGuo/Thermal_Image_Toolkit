@@ -10,6 +10,9 @@ BPR_MARK_RADIUS = 5
 
 BPR_HIGHLIGHT_RADIUS = 2
 
+# Match the device's unsigned 32-bit storage in tenths of Gray/DN.
+WEIGHTED_GAIN_LIMIT_MAX = (2**32 - 1) / 10
+
 
 IMAGE_ALGORITHM_OPTIONS = [
     ("Percentile Auto Contrast", "auto_contrast"),

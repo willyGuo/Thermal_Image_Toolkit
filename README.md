@@ -26,9 +26,11 @@ python main.py
 
 ## Serial Terminal（Virtual COM）
 
-支援 CDF 區間加權的 NT533 韌體會在 **Device Settings → Weighted Mapping** 提供 **CDF Band Weight**、**CDF Band Low Percentile** 和 **CDF Band High Percentile**。P90／P99、倍率 1.5 對應區間加權試算；倍率 1.0 關閉區間加權。按 **Write** 寫入裝置 CFG，**Read** 或 **Read All** 可回讀。
+連線後可在指令欄輸入 `GET liveview tone_curve`，以表格查看 SoC 的 ISP API Tone Curve 設定讀回，包含開關、模式、AGC LUT 版本、Y/V 混合值及左 65／右 17 組手動節點。新版 SoC 自動展開輸入時，會顯示基準值與倍率，例如 `u12=clamp((RAW12-2380)*32,0,4095)`，RAWALL 格式倍率仍為固定 ×16。表格 X 使用展開後、乘以 16 前的 RAW12 座標，原始 RAW 約為 `offset+X/gain`，Y 為 0～4095。`manual LUT active=no` 表示列出的手動表當下未啟用。此指令需要支援 Tone Curve 讀回的新韌體。
 
 選擇 **Communication → Serial Terminal**，連接 USB CDC COM。Toolkit 完成 `HELLO` 握手後，以 `LIST system settings` 和 `GET system status` 讀取裝置設定與狀態。一般 COM／echo 韌體可使用右側 Console。
+
+使用支援效能查詢的 NT533 韌體時，先雙擊 UVC 預覽開啟獨立視窗並保持接收。在 Serial Terminal 的 Console 輸入 `GET liveview performance`，約 10 秒後按 ↑ 再按 Enter 重送。第二次有效回覆會顯示 `PERF`，列出 VCAP、RAW、ISP、JPEG、USB 的區間幀率，以及佇列滿、USB 錯誤、校正次數和分段平均毫秒。RAW 耗時已包含校正、AGC 與等待上一張 ISP 的時間。USB 顯示的是裝置端完成等待的速率，請搭配 UVC 頁面的 RX、Preview 判讀。
 
 在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
 
@@ -38,8 +40,8 @@ python main.py
 
 - **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
 - **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 為獨立群組，提供即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
-- **Device Settings** 的演算法群組統一為 **Weighted Mapping**、**Percentile Linear**、**Spatial Mean**、**Temporal Basic**、**Temporal Motion**。後三者各自有降噪開關，按 **Write** 儲存至裝置 CFG、下一幀生效；至少啟用一個即可使用 **Post Denoise RAW**。
-- **RAW Capture to PC** 提供 **Snapshot** 和 **Recording**。Snapshot 可選所有可用階段或單一 Original／Corrected／Post Denoise／AGC。Recording 選好階段與目標張數後按 **Start Recording**。**Stop** 會等待當前傳輸的一張完成。
+- **Device Settings → Contrast (AGC)** 提供 **Weighted Mapping** 與 **Percentile Linear**。按 **Write** 將設定儲存至裝置 CFG。
+- **RAW Capture to PC** 提供 **Snapshot** 和 **Recording**。兩者都可選 **Original RAW**、**Corrected RAW** 或 **AGC Output RAW**。Snapshot 另可選 **All available stages**。Recording 預設為 **Corrected RAW**，選好階段與目標張數後按 **Start Recording**。**Stop** 會等待當前傳輸的一張完成。
 - **Calibration** 提供 BPR、NUC、手動 FFC 和 FFC Shading。支援的 533 韌體可用 **Run FFC + Save RAW**，將實際用來校正的四組 Original 和 FFC 輸入 RAW 存到同一個結果資料夾。執行 **FFC Shading** 前先對準均勻黑體。
 - **File Transfer** 提供 CFG、DPC、NUC K/B 和 FFC Shading 的上傳與下載。
 - **Temperature** 提供 Sensor、Lens 各自的 **Read**，分別送出 `GET sensor temperature`、`GET lens temperature`。單位 °C、顯示小數四位；讀取、失敗、逾時只更新該通道。需要韌體回報 API 2 與對應的 `sensor_temperature`／`lens_temperature` 能力；讀取不依賴 TDC 開關。
@@ -62,7 +64,7 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 
 接收由 `QSerialPort.readyRead` 事件驅動，binary frame 依長度與 CRC 分離，RAW 不送進文字解碼器。磁碟工作在固定大小背景佇列執行。每張完成 sequence／長度／CRC 檢查、flush/fsync、RAW rename 與 metadata 保存後，才回 ACK OK。未完成檔用 `.raw.part`，失敗清理並回 ERROR；不覆蓋既有檔案。20 秒沒有 RAW／完成事件會中斷連線，須重連 COM。控制用 timer 僅處理逾時及擷取期間的 STATUS 更新，沒有接收 polling。
 
-計數是 PC 已完成且裝置收到 ACK 的張數；忙碌時會跳幀，無固定錄影 FPS 保證。保留完整 little-endian UINT16 container，傳輸不會額外 shift 或裁成 12-bit。Corrected 是降噪前資料，Post Denoise 是降噪後、AGC 前；DNS／AGC 階段需對應演算法啟用。
+計數是 PC 已完成且裝置收到 ACK 的張數；忙碌時會跳幀，無固定錄影 FPS 保證。保留完整 little-endian UINT16 container，傳輸不會額外 shift 或裁成 12-bit。**Corrected RAW** 是校正後、AGC 前的資料。啟用 Weighted Mapping 或 Percentile Linear 時，才可擷取 **AGC Output RAW**。
 
 以 **Enter** 或 **Send** 傳送時固定以 CRLF（`\r\n`）結束一行。`HELLO` 可做 legacy echo 測試。Console 的 GET／SET／EXEC／LIST 與 FILE 指令會自動加上 request ID；舊 Application 語法會先正規化再依握手版本選擇 wire 格式。TX 表示實際已排入傳送的文字，完成狀態可從回覆、EVENT 或 SAVED 確認。動作逾時後先查 `GET system status` 再決定是否重試。
 
@@ -70,9 +72,6 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 GET weighted_mapping clip_limit
 SET weighted_mapping clip_limit 2.3
 SET percentile_linear percentile_low 1
-SET spatial_mean kernel_size 5
-SET temporal_basic threshold_dn 12
-SET temporal_motion history_permille 900
 GET gamma enable
 SET shutter state OPEN
 GET sensor temperature
@@ -169,7 +168,7 @@ RAW14 使用 1024 格時，每 16 個 DN 共用一格做 Clip、Redistribution �
 若不同 DN 全落在同一格，使用該影像 Min/Max 的線性曲線。輸入本身少於或等於 1024 階時，沿用原有格數。
 Save 的 `pipeline.json` 記錄選項與實際格數，1024-bin CSV 的權重投影到各原始 DN 區間。
 
-`Gain Limit (Gray / DN)` 可輸入 0.0～4.0，精度／步進為 0.1，預設 2.0，0.0 表示 Off。
+`Gain Limit (Gray / DN)` 以 0.1 為步進，預設 2.0，0.0 表示 Off。設定值可超過 4.0，最高可記錄至 429496729.5。有效斜率達到 255 時，8-bit LUT 已沒有超過上限的灰階增量。
 Weighted Mapping 的順序為 Clip／Redistribution → Bright Weight → 建立 LUT／Automatic Clip 混合 → Gain Limit。
 Bright Threshold Percentile 由 Clip／Redistribution 完成後的直方圖重新計算對應 DN（Grid > 1 時各 tile 分別計算）。Bright Weight 再調整亮部區間權重，正規化建立 LUT。Gain Limit 最後限制 LUT 每增加 1 DN 的灰階增量，並以限幅前、原始像素分布的較低中位 DN 亮度為基準。
 限幅後不再拉滿 0～255。Gain Limit 關閉時保留未限幅的 LUT；空影像／手動模式的單一 DN 沿用零輸出。
@@ -498,8 +497,33 @@ interval CSV的原有LUT欄位仍代表亮度／局部補償之前的Weighted LU
 
 ## Single UVC FPS overlay
 
-In **Single UVC Statistic**, enable **Show FPS** below **Refresh Cameras** to
-show the measured live preview FPS in the top-left corner. It is off by default
-and applies to the main preview, detached UVC window, captures and recordings.
+In **Single UVC Statistic**, **Show FPS** is enabled by default and displays
+the measured live preview FPS in the top-left corner of the main preview,
+detached UVC window, captures and recordings.
 Gray statistics and histograms continue to use the image without text.
-The overlay reports preview FPS; the AVI file retains its configured recording FPS.
+Preview FPS in Single UVC Statistic, Dual UVC Compare and UVC Algorithm Compare
+uses a rolling two-second average, refreshed every 0.5 seconds as frames arrive.
+The first reading appears after about 0.5 seconds of preview; opening or
+reconnecting a camera starts a fresh measurement. Each camera is measured
+independently. The received-frame CSV continues to record unsmoothed interval
+rates for diagnostics.
+The Single UVC status also shows RX FPS and GUI skipped frames over the displayed
+rolling interval (about two seconds), plus skips per second. RX counts decoded
+frames delivered by capture; GUI skips are sequence gaps in the latest-frame
+mailbox, not USB or device drops. Startup and reconnect begin a fresh interval.
+The image FPS overlay keeps its existing preview measurement.
+
+Single UVC Statistic and Dual UVC Compare wake the GUI when a frame arrives.
+The capture buffers keep one read-only snapshot per camera. Pending GUI
+notifications are coalesced so the preview can pick up the latest frames.
+Minimized detached UVC video windows pause rendering and show the latest
+available frame when restored. Capture and recording continue while minimized.
+
+Periodic camera enumeration runs in one background worker. Hidden or minimized
+main previews and hidden histogram images skip rendering while detached video,
+pixel statistics and recording continue; Capture and recording exports force
+an up-to-date histogram.
+
+The AVI uses the FPS reported by the camera backend, or the measured preview FPS
+at the start of recording if the backend has no valid FPS. The fallback is 30 FPS
+if the preview has not measured a valid rate yet.

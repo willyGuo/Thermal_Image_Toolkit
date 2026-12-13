@@ -25,7 +25,7 @@ from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.features.serial_terminal.file_transfer import TableTransferPanel
 from .device_panel import DevicePanel, FFC_RAW_COMMAND
 from .commands import (
-    GSK_READ_COMMAND, GSK_WRITE_COMMAND, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
+    GSK_READ_COMMAND, GSK_WRITE_COMMAND, RAW_STAGES, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
     decode_command,
 )
 from .nuc_dialog import NucCalibrationDialog
@@ -38,6 +38,7 @@ from .protocol import FrameParser, ProtocolFault, RESPONSE, EVENT, RAW_BEGIN, RA
 from .raw_receiver import RawWriter
 from .cfg_upload import FileUploadClient
 from .file_download import FileDownloadClient
+from .performance import LiveviewPerformance
 
 LINE_ENDING = b"\r\n"
 PORT_REFRESH_INTERVAL_MS = 1000
@@ -106,6 +107,7 @@ class SerialTerminalPage(QWidget):
         self.writer = RawWriter(self)
         self._request_id = 0
         self._pending = {}
+        self._performance = LiveviewPerformance()
         self._protocol_ready = False
         self._system_status_received = False
         self._link_session = None
@@ -390,6 +392,7 @@ class SerialTerminalPage(QWidget):
         self._firmware_version = None
         self._recording = False
         self._pending.clear()
+        self._performance.reset()
         self._active_transfer = self._discard_transfer = 0
         self._record_crc_retry = False
         self._snapshot_crc_retry = False
@@ -481,6 +484,8 @@ class SerialTerminalPage(QWidget):
                 self.append_received(self._decoder.decode(item))
                 continue
             if isinstance(item, ProtocolFault):
+                if item.kind == RESPONSE and self._reject_performance_reply(item.request_id, item.message):
+                    continue
                 if item.kind == RESPONSE and self.tdc_dialog.temperature_reply(item.request_id, {}):
                     self._pending.pop(item.request_id, None)
                     continue
@@ -572,6 +577,8 @@ class SerialTerminalPage(QWidget):
                     if not self.writer.submit(item, self.output_root_provider() if item.kind == RAW_BEGIN else None, settings):
                         self._raw_failed("PC writer queue is full")
             except (ValueError, TypeError, KeyError, OSError) as exc:
+                if item.kind == RESPONSE and self._reject_performance_reply(item.request_id, str(exc)):
+                    continue
                 transfer = self.active_file_transfer()
                 if transfer:
                     transfer.disconnected(f"File transfer response failed: {exc}. Reconnect before retrying.")
@@ -635,6 +642,15 @@ class SerialTerminalPage(QWidget):
             self.append_record("TX", f"@{self._request_id} {command}")
         return True
 
+    def _reject_performance_reply(self, request_id, message):
+        pending = self._pending.get(request_id)
+        if not pending or decode_command(pending[0]).kind != "performance":
+            return False
+        self._pending.pop(request_id)
+        self._performance.reset()
+        self.append_record("ERROR", f"{pending[0]}: {message}")
+        return True
+
     def _response(self, frame):
         value = frame.json()
         pending = self._pending.pop(frame.request_id, None)
@@ -645,6 +661,15 @@ class SerialTerminalPage(QWidget):
             return
         command, _sent, quiet = pending
         cmd = decode_command(command)
+        if cmd.kind in ("hello", "restart") or (cmd.kind == "status" and value.get("liveview") is False):
+            self._performance.reset()
+        if cmd.kind == "performance":
+            self.append_record("RX", json.dumps(value, ensure_ascii=False))
+            summary = self._performance.update(value)
+            if summary:
+                self.append_record("PERF", summary)
+            if value.get("ok"):
+                return
         if self.tdc_dialog.temperature_reply(frame.request_id, value):
             return
         if cmd.kind == "dfu":
@@ -702,10 +727,6 @@ class SerialTerminalPage(QWidget):
                 self.device.set_capture_active(False)
                 detail = {
                     "RAW_AGC_DISABLED": "AGC Output RAW unavailable. Enable Percentile Linear or Weighted Mapping first.",
-                    "RAW_DENOISE_DISABLED": (
-                        "Post Denoise RAW unavailable. Enable Spatial Mean, "
-                        "Temporal Basic, or Temporal Motion."
-                    ),
                     "RAW_CAPTURE_BUSY": "Device busy. Wait for the current capture or file transfer to finish.",
                     "RAW_LIVEVIEW_UNAVAILABLE": "RAW capture unavailable. Check the device Liveview status.",
                 }.get(error, str(error))
@@ -714,6 +735,28 @@ class SerialTerminalPage(QWidget):
                 self._sync_control_pending()
             elif cmd.kind in ("gamma_set", "shutter_set"):
                 self.send_command("GET system status", quiet=True)
+            return
+        if cmd.kind == "tone_curve":
+            lines = [
+                f"Tone Curve ISP API readback, pipeline={value['pipeline_id']}, "
+                f"enable={int(value['enabled'])}, mode={value['mode']}, auto_sel={value['auto_select']}",
+                f"AGC={value['agc']}, revision={value['revision']}, "
+                f"manual LUT active={'yes' if value['manual_lut_active'] else 'no'}",
+            ]
+            if value.get("input_scale") is not None:
+                lines.append(f"RAWALL packing scale: x{value['input_scale']}")
+                offset = value.get("normalization_offset_dn", 0)
+                gain = value.get("normalization_gain", 1)
+                lines.append(f"Input normalization: u12=clamp((RAW12-{offset})*{gain},0,4095)")
+            lines.extend([
+                "Input Y/V blend (0=Y, 63=V): " + " ".join(map(str, value["input_yv_blend"])),
+                "Manual LUT, X in normalized RAW12 coordinates (before x16), Y in 0..4095",
+                "Table  Index     X     Y",
+            ])
+            for name, key in (("Left", "manual_left"), ("Right", "manual_right")):
+                for index, (x, y) in enumerate(value[key]):
+                    lines.append(f"{name:<5}  {index:>5} {x:>5} {y:>5}")
+            self.append_record("RX", "\n".join(lines))
             return
         if cmd.kind == "tdc_diagnostic":
             has_gfx = value.get("gfx") is True
@@ -981,7 +1024,7 @@ class SerialTerminalPage(QWidget):
                 and transfer_id == self._active_transfer and self._active_transfer
                 and request_id == self._active_raw_request
                 and not self._record_stop_requested and not self._capture_error
-                and metadata and not self._active_raw_retried
+                and metadata and metadata.get("stage") in RAW_STAGES and not self._active_raw_retried
                 and not self._retry_pending and self._retry_expected is None):
             return False
         if metadata.get("kind") == "recording":
@@ -990,9 +1033,7 @@ class SerialTerminalPage(QWidget):
             request = self._normal_record_request if bpr_request is None else bpr_request
             if not (capability and self._recording and request_id == request):
                 return False
-        elif not (self._snapshot_crc_retry and request_id
-                  and metadata.get("kind") == "snapshot"
-                  and metadata.get("stage") in ("original", "corrected", "dns", "agc")):
+        elif not (self._snapshot_crc_retry and request_id and metadata.get("kind") == "snapshot"):
             return False
         self._retry_expected = (self._active_raw_request, dict(metadata))
         self._retry_pending = transfer_id
@@ -1075,6 +1116,8 @@ class SerialTerminalPage(QWidget):
             limit = cmd.timeout
             if now - sent > limit:
                 self._pending.pop(request, None)
+                if cmd.kind == "performance":
+                    self._performance.reset()
                 if self.tdc_dialog.temperature_reply(request, {}):
                     continue
                 if command == SENSOR_COMMAND_LIST and quiet:
