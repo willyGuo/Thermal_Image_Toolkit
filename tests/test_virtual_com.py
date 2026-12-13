@@ -419,6 +419,7 @@ class QtProtocolTests(unittest.TestCase):
                 ("ffc_startup_enable", "FFC", 0, 1),
                 ("ffc_shading_enable", "FFC", 0, 1),
                 ("fps", "Liveview", 1, 30),
+                ("runtime_skip_frames", "Liveview", 0, 10),
             )
         ]
         settings.append(dict(key="output_mode", group="Liveview", value="1", min=0, max=1,
@@ -435,6 +436,7 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual([device.key.itemData(i) for i in range(device.key.count())],
                          ["fps"])
         self.assertNotIn("output_mode", device.saved_cfg_settings())
+        self.assertNotIn("runtime_skip_frames", device.saved_cfg_settings())
 
     def test_liveview_fps_offers_and_writes_only_30_or_60(self):
         self.handshake()

@@ -30,11 +30,9 @@ python main.py
 
 選擇 **Communication → Serial Terminal**，連接 USB CDC COM。Toolkit 完成 `HELLO` 握手後，以 `LIST system settings` 和 `GET system status` 讀取裝置設定與狀態。一般 COM／echo 韌體可使用右側 Console。
 
-使用支援效能查詢的 NT533 韌體時，先雙擊 UVC 預覽開啟獨立視窗並保持接收。在 Serial Terminal 的 Console 輸入 `GET liveview performance`，約 10 秒後按 ↑ 再按 Enter 重送。第二次有效回覆會顯示 `PERF`，列出 VCAP、RAW、ISP、JPEG、USB 的區間幀率，以及佇列滿、USB 錯誤、校正次數和分段平均毫秒。RAW 耗時已包含校正、AGC 與等待上一張 ISP 的時間。USB 顯示的是裝置端完成等待的速率，請搭配 UVC 頁面的 RX、Preview 判讀。
-
 在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
 
-**Device Settings → Liveview → FPS** 選擇預覽的 30 或 60 FPS。新版 NT533 韌體會固定按 60 FPS 設定擷取，再依所選 FPS 取樣及設定 USB 輸出。寫入後用 **Maintenance → Restart Liveview** 套用。
+**Device Settings → Liveview → FPS** 可選擇 30 或 60 FPS。使用支援雙模式的 NT533 韌體與 ATTO640 驅動時，寫入後用 **Maintenance → Restart Liveview** 套用感測器與 USB 預覽幀率。重新連線後再開啟預覽。
 
 **Sensor & Lens** 可讀取 Sensor Temp 與 Lens Temp。支援 ATTO640 GSK 的韌體會顯示 **GSK** 列，按 **Read** 取得目前值，或在固定的 `0x` 後輸入 `016D` 再按 **Write**。範圍為 `0x0000` 至 `0x03FF`。支援儲存的韌體會在寫入並回讀驗證後，將 `sensor_gsk` 保存至 `tiffany_thermal.cfg`，供下次啟動套用。Toolkit 會在收到韌體的存檔確認後顯示成功訊息。Console 也可使用 `GET sensor gsk` 與 `SET sensor gsk 0x016D`。
 

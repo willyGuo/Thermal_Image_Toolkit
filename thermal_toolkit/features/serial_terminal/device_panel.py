@@ -317,6 +317,7 @@ class DevicePanel(QWidget):
             key = item["key"]
             if key in (
                 "output_mode",
+                "runtime_skip_frames",
                 "agc_weighted_band_weight",
                 "agc_weighted_band_low_percentile",
                 "agc_weighted_band_high_percentile",

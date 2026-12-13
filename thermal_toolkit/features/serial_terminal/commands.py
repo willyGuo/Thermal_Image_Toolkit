@@ -10,7 +10,6 @@ CFG_PATHS = {
         "fps": "fps",
         "mirror": "liveview_mirror",
         "pseudo_color_mode": "pseudo_color_mode", "startup_skip_frames": "startup_skip_frames",
-        "runtime_skip_frames": "runtime_skip_frames",
     },
     "weighted_mapping": {
         "enable": "agc_weighted_enable", "clip_limit": "agc_weighted_clip_limit",
@@ -128,8 +127,8 @@ def decode_command(text):
                 return Command(clean, f"{module}_{action.lower()}", module, parameter, module)
             if action == "GET" and (module, parameter) == ("tdc", "diagnostic"):
                 return Command(clean, "tdc_diagnostic", module, parameter)
-            if action == "GET" and module == "liveview" and parameter in ("tone_curve", "performance"):
-                return Command(clean, parameter, module, parameter)
+            if action == "GET" and (module, parameter) == ("liveview", "tone_curve"):
+                return Command(clean, "tone_curve", module, parameter)
             if action == "GET" and parameter == "status" and module in ("system", "liveview", "nuc", "tdc", "ffc", "raw"):
                 return Command(clean, "status", module, parameter)
             if action == "GET" and module in ("sensor", "lens") and parameter == "temperature":

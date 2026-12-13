@@ -10,8 +10,9 @@ from thermal_toolkit.features.serial_terminal.commands import (
 
 class CommandVocabularyTests(unittest.TestCase):
     def test_cfg_parameters_use_only_module_paths(self):
-        self.assertEqual(len(CFG_KEYS), 30)
-        self.assertEqual(sum(map(len, CFG_PATHS.values())), 30)
+        self.assertEqual(len(CFG_KEYS), 29)
+        self.assertNotIn("runtime_skip_frames", CFG_KEYS)
+        self.assertEqual(sum(map(len, CFG_PATHS.values())), 29)
         for key, (module, parameter) in CFG_KEYS.items():
             for action in ("GET", "SET"):
                 value = "1" if action == "SET" else None
@@ -88,16 +89,14 @@ class CommandVocabularyTests(unittest.TestCase):
         self.assertEqual(decode_command("FILE BEGIN nuc_kb 1228800 1").kind, "file")
         self.assertEqual(decode_command("  EXEC   nuc  START ").text, "EXEC nuc START")
 
-    def test_liveview_diagnostics_are_read_only(self):
-        for parameter in ("tone_curve", "performance"):
-            with self.subTest(parameter=parameter):
-                command = decode_command(f"GET liveview {parameter}")
-                self.assertEqual(command.kind, parameter)
-                self.assertEqual(command.module, "liveview")
-                self.assertFalse(command.blocks_controls)
-                for text in (f"GET liveview {parameter} extra", f"SET liveview {parameter} 1",
-                             f"GET system {parameter}"):
-                    self.assertEqual(decode_command(text).kind, "other")
+    def test_liveview_tone_curve_is_read_only(self):
+        command = decode_command("GET liveview tone_curve")
+        self.assertEqual(command.kind, "tone_curve")
+        self.assertEqual(command.module, "liveview")
+        self.assertFalse(command.blocks_controls)
+        for text in ("GET liveview tone_curve extra", "SET liveview tone_curve 1",
+                     "GET system tone_curve", "GET liveview performance"):
+            self.assertEqual(decode_command(text).kind, "other")
 
     def test_toolkit_and_firmware_cfg_registries_match_when_checkout_is_available(self):
         workspace = Path(__file__).resolve().parents[1]

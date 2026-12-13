@@ -38,7 +38,6 @@ from .protocol import FrameParser, ProtocolFault, RESPONSE, EVENT, RAW_BEGIN, RA
 from .raw_receiver import RawWriter
 from .cfg_upload import FileUploadClient
 from .file_download import FileDownloadClient
-from .performance import LiveviewPerformance
 
 LINE_ENDING = b"\r\n"
 PORT_REFRESH_INTERVAL_MS = 1000
@@ -107,7 +106,6 @@ class SerialTerminalPage(QWidget):
         self.writer = RawWriter(self)
         self._request_id = 0
         self._pending = {}
-        self._performance = LiveviewPerformance()
         self._protocol_ready = False
         self._system_status_received = False
         self._link_session = None
@@ -392,7 +390,6 @@ class SerialTerminalPage(QWidget):
         self._firmware_version = None
         self._recording = False
         self._pending.clear()
-        self._performance.reset()
         self._active_transfer = self._discard_transfer = 0
         self._record_crc_retry = False
         self._snapshot_crc_retry = False
@@ -484,8 +481,6 @@ class SerialTerminalPage(QWidget):
                 self.append_received(self._decoder.decode(item))
                 continue
             if isinstance(item, ProtocolFault):
-                if item.kind == RESPONSE and self._reject_performance_reply(item.request_id, item.message):
-                    continue
                 if item.kind == RESPONSE and self.tdc_dialog.temperature_reply(item.request_id, {}):
                     self._pending.pop(item.request_id, None)
                     continue
@@ -577,8 +572,6 @@ class SerialTerminalPage(QWidget):
                     if not self.writer.submit(item, self.output_root_provider() if item.kind == RAW_BEGIN else None, settings):
                         self._raw_failed("PC writer queue is full")
             except (ValueError, TypeError, KeyError, OSError) as exc:
-                if item.kind == RESPONSE and self._reject_performance_reply(item.request_id, str(exc)):
-                    continue
                 transfer = self.active_file_transfer()
                 if transfer:
                     transfer.disconnected(f"File transfer response failed: {exc}. Reconnect before retrying.")
@@ -642,15 +635,6 @@ class SerialTerminalPage(QWidget):
             self.append_record("TX", f"@{self._request_id} {command}")
         return True
 
-    def _reject_performance_reply(self, request_id, message):
-        pending = self._pending.get(request_id)
-        if not pending or decode_command(pending[0]).kind != "performance":
-            return False
-        self._pending.pop(request_id)
-        self._performance.reset()
-        self.append_record("ERROR", f"{pending[0]}: {message}")
-        return True
-
     def _response(self, frame):
         value = frame.json()
         pending = self._pending.pop(frame.request_id, None)
@@ -661,15 +645,6 @@ class SerialTerminalPage(QWidget):
             return
         command, _sent, quiet = pending
         cmd = decode_command(command)
-        if cmd.kind in ("hello", "restart") or (cmd.kind == "status" and value.get("liveview") is False):
-            self._performance.reset()
-        if cmd.kind == "performance":
-            self.append_record("RX", json.dumps(value, ensure_ascii=False))
-            summary = self._performance.update(value)
-            if summary:
-                self.append_record("PERF", summary)
-            if value.get("ok"):
-                return
         if self.tdc_dialog.temperature_reply(frame.request_id, value):
             return
         if cmd.kind == "dfu":
@@ -1116,8 +1091,6 @@ class SerialTerminalPage(QWidget):
             limit = cmd.timeout
             if now - sent > limit:
                 self._pending.pop(request, None)
-                if cmd.kind == "performance":
-                    self._performance.reset()
                 if self.tdc_dialog.temperature_reply(request, {}):
                     continue
                 if command == SENSOR_COMMAND_LIST and quiet:
