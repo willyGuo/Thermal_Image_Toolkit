@@ -301,6 +301,13 @@ class DualUvcPageMixin:
             self.submit_dual_uvc_recording_pair()
             self.update_uvc_video_window('Dual UVC Compare')
 
+    def dual_uvc_preview_for_key(self, key):
+        if key == 'a':
+            return self.preview_original
+        if key == 'b':
+            return self.preview_result
+        return self.dual_uvc_get('preview', key)
+
     def handle_dual_uvc_frame(self, key, frame, frame_time=None, submit_recording=True):
         if key not in self.dual_uvc_active_keys():
             return
@@ -314,8 +321,8 @@ class DualUvcPageMixin:
         self.dual_uvc_set('output_fps', key, self.dual_uvc_get('fps_counter', key).frame(now))
         self.dual_uvc_get('status', key).setText(f'Camera {key.upper()} {display.shape[1]}x{display.shape[0]} | Output FPS {self.dual_uvc_get("output_fps", key):.1f}')
         if self.current_function_index() == len(self.FUNCTIONS) - 3:
-            preview = {'a': self.preview_original, 'b': self.preview_result, 'c': self.dual_uvc_preview_c, 'd': self.dual_uvc_preview_d}[key]
-            preview.set_array(display)
+            if self.preview_area.isVisible() and not self.isMinimized():
+                self.dual_uvc_preview_for_key(key).set_array(display)
             if key == 'a':
                 self.current_original = display
             elif key == 'b':

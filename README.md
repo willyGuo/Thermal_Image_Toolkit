@@ -28,7 +28,7 @@ python main.py
 
 連線後可在指令欄輸入 `GET liveview tone_curve`，以表格查看 SoC 的 ISP API Tone Curve 設定讀回，包含開關、模式、AGC LUT 版本、Y/V 混合值及左 65／右 17 組手動節點。新版 SoC 自動展開輸入時，會顯示基準值與倍率，例如 `u12=clamp((RAW12-2380)*32,0,4095)`，RAWALL 格式倍率仍為固定 ×16。表格 X 使用展開後、乘以 16 前的 RAW12 座標，原始 RAW 約為 `offset+X/gain`，Y 為 0～4095。`manual LUT active=no` 表示列出的手動表當下未啟用。此指令需要支援 Tone Curve 讀回的新韌體。
 
-選擇 **Communication → Serial Terminal**，連接 USB CDC COM。Toolkit 完成 `HELLO` 握手後，以 `LIST system settings` 和 `GET system status` 讀取裝置設定與狀態。一般 COM／echo 韌體可使用右側 Console。
+在左上角的功能選單直接點選 **Serial Terminal**，連接 USB CDC COM。Toolkit 完成 `HELLO` 握手後，以 `LIST system settings` 和 `GET system status` 讀取裝置設定與狀態。一般 COM／echo 韌體可使用右側 Console。
 
 在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
 
@@ -514,8 +514,10 @@ The image FPS overlay keeps its existing preview measurement.
 Single UVC Statistic and Dual UVC Compare wake the GUI when a frame arrives.
 The capture buffers keep one read-only snapshot per camera. Pending GUI
 notifications are coalesced so the preview can pick up the latest frames.
-Minimized detached UVC video windows pause rendering and show the latest
-available frame when restored. Capture and recording continue while minimized.
+Double-click a UVC preview to open a separate window. While it is visible,
+only that window renders the video. The main preview resumes when you minimize
+or close the separate window. The Single UVC histogram works independently.
+Capture, analysis and recording continue in either view.
 
 Periodic camera enumeration runs in one background worker. Hidden or minimized
 main previews and hidden histogram images skip rendering while detached video,

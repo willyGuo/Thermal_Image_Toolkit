@@ -135,7 +135,8 @@ class UvcAlgorithmPageMixin:
         selected_pipeline_index = self.uvc_preview_stage_combo.currentData()
         preview = pipeline_record_image(self.uvc_pipeline_records, selected_pipeline_index, self.uvc_processed_frame)
         self.current_result = preview
-        self.preview_result.set_array(preview)
+        if self.preview_area.isVisible() and not self.isMinimized():
+            self.preview_result.set_array(preview)
         self.update_uvc_result_title()
 
     def build_uvc_overview_items(self):
@@ -374,7 +375,8 @@ class UvcAlgorithmPageMixin:
         now = time.perf_counter()
         if self.current_function_index() == len(self.FUNCTIONS) - 1:
             self.current_original = self.uvc_original_frame
-            self.preview_original.set_array(self.uvc_original_frame)
+            if self.preview_area.isVisible() and not self.isMinimized():
+                self.preview_original.set_array(self.uvc_original_frame)
             self.update_uvc_stage_preview()
         self.update_uvc_video_window('UVC Algorithm Compare')
         self.uvc_capture_btn.setEnabled(True)

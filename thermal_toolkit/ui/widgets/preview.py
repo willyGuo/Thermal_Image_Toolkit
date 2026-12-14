@@ -176,6 +176,7 @@ class UvcVideoWindow(QWidget):
     """Resizable image-only window for UVC views and recording layouts."""
 
     closed = pyqtSignal()
+    display_changed = pyqtSignal(bool)
     restored = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -227,11 +228,15 @@ class UvcVideoWindow(QWidget):
         image = QImage(
             pixels.data, pixels.shape[1], pixels.shape[0], pixels.strides[0], pixel_format
         ).copy()
-        self.set_pixmap(QPixmap.fromImage(image))
-
-    def set_pixmap(self, pixmap):
-        self._pixmap = pixmap
+        self._pixmap = QPixmap.fromImage(image)
         self._rescale()
+
+    def bring_to_front(self):
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def clear_frame(self):
         self._pixmap = None
@@ -254,6 +259,14 @@ class UvcVideoWindow(QWidget):
     def resizeEvent(self, event):
         self._rescale()
         super().resizeEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.display_changed.emit(not self.isMinimized())
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.display_changed.emit(False)
 
     def changeEvent(self, event):
         super().changeEvent(event)

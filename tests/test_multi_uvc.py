@@ -295,6 +295,65 @@ class MultiUvcTests(unittest.TestCase):
         )
         self.assertEqual([int(frame[0, 0]) for frame in w.dual_uvc_frames()], list(values))
 
+    def test_single_uvc_renders_video_and_histogram_once_and_restores_each(self):
+        w = self.window
+        w.show()
+        function = 'Single UVC Statistic'
+        w.change_page(w.FUNCTIONS.index(function))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        w.viewer_uvc_histogram_group.set_expanded(True)
+        w.viewer_uvc_show_fps_check.setChecked(False)
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+        worker = w.viewer_uvc_worker
+
+        def send(value):
+            w.viewer_uvc_last_analysis_time = 0.0
+            worker.consumer(np.full((60, 80), value, np.uint8))
+            w.consume_uvc_viewer_latest_frame()
+
+        send(30)
+        w.open_uvc_histogram_window()
+        histogram = w.viewer_uvc_histogram_window
+        inline_chart = w.viewer_uvc_histogram_preview
+        chart_updates = QSignalSpy(inline_chart.image_changed)
+        send(71)
+        self.assertEqual(len(chart_updates), 0)
+        self.assertEqual(w.preview_result._pixmap.toImage().pixelColor(0, 36).red(), 71)
+        w.open_uvc_video_window()
+        popout = w.uvc_video_windows[function]
+        self.assertTrue(w.uvc_detached_notice.isVisible())
+        updates = QSignalSpy(w.preview_result.image_changed)
+        send(112)
+        self.assertEqual(len(updates), 0)
+        self.assertEqual(len(chart_updates), 0)
+        self.assertEqual(w.viewer_uvc_stats['mean'], 112)
+        self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 112)
+        histogram.close()
+        self.app.processEvents()
+        self.assertIsNotNone(inline_chart._pixmap)
+        self.assertFalse(w.preview_result.isVisible())
+        popout.showMinimized()
+        self.app.processEvents()
+        self.assertTrue(w.preview_result.isVisible())
+        self.assertEqual(w.preview_result._pixmap.toImage().pixelColor(0, 36).red(), 112)
+        send(126)
+        self.assertEqual(w.preview_result._pixmap.toImage().pixelColor(0, 36).red(), 126)
+        w.preview_result.double_clicked.emit()
+        self.app.processEvents()
+        self.assertFalse(popout.isMinimized())
+        self.assertFalse(w.preview_result.isVisible())
+        self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 126)
+        w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+        w.change_page(w.FUNCTIONS.index(function))
+        self.assertTrue(w.uvc_detached_notice.isVisible())
+        send(169)
+        popout.close()
+        self.app.processEvents()
+        self.assertTrue(w.preview_result.isVisible())
+        self.assertEqual(w.preview_result._pixmap.toImage().pixelColor(0, 36).red(), 169)
+        self.assertIs(w.viewer_uvc_worker, worker)
+
     def test_minimized_single_uvc_skips_main_render_but_keeps_latest_and_detached_video(self):
         w = self.window
         w.show()
@@ -560,6 +619,28 @@ class MultiUvcTests(unittest.TestCase):
         self.assertTrue(w.dual_uvc_preview_container_c.isHidden())
         self.assertTrue(w.dual_uvc_preview_container_d.isHidden())
 
+    def test_four_camera_popout_skips_all_inline_renders_and_restores_latest(self):
+        w = self.window
+        w.show()
+        self.start_frames(4)
+        w.open_uvc_video_window()
+        panels = (w.preview_original, w.preview_result, w.dual_uvc_preview_c, w.dual_uvc_preview_d)
+        updates = [QSignalSpy(panel.image_changed) for panel in panels]
+        values = (61, 88, 102, 178)
+        for worker, value in zip(w.dual_uvc_workers(), values):
+            worker.consumer(np.full((60, 80), value, np.uint8))
+        popout = w.uvc_video_windows['Dual UVC Compare']
+        with patch.object(popout, 'set_frame', wraps=popout.set_frame) as render:
+            w.consume_dual_uvc_latest_frames()
+            render.assert_called_once()
+        self.assertEqual([len(spy) for spy in updates], [0] * 4)
+        self.assertTrue(np.all(w.current_result == values[1]))
+        popout.close()
+        self.app.processEvents()
+        for panel, value in zip(panels, values):
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(panel._pixmap.toImage().pixelColor(0, 36).red(), value)
+
     def test_dual_uvc_popout_keeps_playing_until_closed_off_page(self):
         w = self.window
         w.show()
@@ -665,7 +746,8 @@ class MultiUvcTests(unittest.TestCase):
         with patch.object(w, 'uvc_viewer_display_frame', wraps=w.uvc_viewer_display_frame) as render:
             w.consume_uvc_viewer_latest_frame()
             render.assert_called_once_with()
-        self.assertEqual(w.preview_result._pixmap.cacheKey(), popout._pixmap.cacheKey())
+        self.assertFalse(w.preview_result.isVisible())
+        self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 132)
         w.change_page(w.FUNCTIONS.index('Serial Terminal'))
         self.minimize_main_with_popouts(popout, histogram)
         old_histogram = histogram._pixmap.cacheKey()
@@ -834,6 +916,19 @@ class MultiUvcTests(unittest.TestCase):
             self.assertTrue(processed.wait(2000))
             w.open_uvc_video_window()
             popout = w.uvc_video_windows[function_name]
+            original_updates = QSignalSpy(w.preview_original.image_changed)
+            result_updates = QSignalSpy(w.preview_result.image_changed)
+            worker.consumer(np.full((60, 80), 97, np.uint8))
+            self.assertTrue(processed.wait(2000))
+            self.assertEqual((len(original_updates), len(result_updates)), (0, 0))
+            self.assertTrue(np.all(w.current_original == 97))
+            self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 97)
+            popout.close()
+            self.app.processEvents()
+            self.assertEqual(w.preview_original._pixmap.toImage().pixelColor(0, 36).red(), 97)
+            self.assertEqual(w.preview_result._pixmap.toImage().pixelColor(0, 36).red(),
+                             int(w.current_result[36, 0]))
+            w.open_uvc_video_window()
             w.change_page(w.FUNCTIONS.index('Single Image Statistics'))
             self.minimize_main_with_popouts(popout)
             other_result = np.full((60, 80), 73, np.uint8)

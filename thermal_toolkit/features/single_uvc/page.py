@@ -136,20 +136,17 @@ class SingleUvcPageMixin:
             })
         if self.viewer_uvc_frame is None:
             return
-        inline_visible = self.uvc_viewer_main_preview_visible()
-        presented = self.uvc_viewer_display_frame() if inline_visible else None
-        self.update_uvc_viewer_previews(presented, inline_visible)
+        self.update_uvc_viewer_previews()
 
-    def update_uvc_viewer_previews(self, presented, inline_visible):
-        pixmap = None
-        if inline_visible:
+    def update_uvc_viewer_previews(self, recording=False):
+        inline = (self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic')
+                  and self.preview_result.isVisible() and not self.isMinimized())
+        presented = self.uvc_viewer_display_frame() if inline or recording else None
+        if inline:
             self.preview_result.set_array(presented)
-            pixmap = self.preview_result._pixmap
-        self.update_uvc_video_window('Single UVC Statistic', presented=presented, pixmap=pixmap)
-
-    def uvc_viewer_main_preview_visible(self):
-        return (self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic')
-                and self.preview_result.isVisible() and not self.isMinimized())
+        else:
+            self.update_uvc_video_window('Single UVC Statistic', presented=presented)
+        return presented
 
     def clear_uvc_viewer_analysis(self, reset_timeline=True):
         self.viewer_uvc_stats = None
@@ -198,10 +195,10 @@ class SingleUvcPageMixin:
             return
         self.viewer_uvc_histogram_rgb = render_gray_histogram_rgb(
             self.viewer_uvc_histogram, self.viewer_uvc_stats, show_cdf=show_cdf)
-        if inline_visible:
-            self.viewer_uvc_histogram_preview.set_array(self.viewer_uvc_histogram_rgb)
         if popout_visible:
             self.update_uvc_histogram_window()
+        elif inline_visible:
+            self.viewer_uvc_histogram_preview.set_array(self.viewer_uvc_histogram_rgb)
 
     def uvc_histogram_window_title(self):
         show_cdf = self.app_settings['timeline'].get('raw_histogram_show_cdf', False)
@@ -212,20 +209,27 @@ class SingleUvcPageMixin:
             return
         if self.viewer_uvc_reconnect_device_id is not None:
             return
-        self.refresh_uvc_histogram_cdf(force=True)
-        if self.viewer_uvc_histogram_rgb is None:
+        if self.viewer_uvc_stats is None or self.viewer_uvc_histogram is None:
             QMessageBox.information(self, 'No Histogram', 'Start Single UVC Statistic and wait for gray statistics first.')
             return
         if self.viewer_uvc_histogram_window is None:
             self.viewer_uvc_histogram_window = self.create_uvc_preview_window(
                 'Single UVC Statistic'
             )
-            self.viewer_uvc_histogram_window.restored.connect(self.refresh_uvc_histogram_cdf)
+            self.viewer_uvc_histogram_window.display_changed.connect(self.on_uvc_histogram_display_changed)
         self.viewer_uvc_histogram_window.setWindowTitle(self.uvc_histogram_window_title())
-        self.viewer_uvc_histogram_window.set_frame(cv2.cvtColor(self.viewer_uvc_histogram_rgb, cv2.COLOR_RGB2BGR))
-        self.viewer_uvc_histogram_window.show()
-        self.viewer_uvc_histogram_window.raise_()
-        self.viewer_uvc_histogram_window.activateWindow()
+        self.viewer_uvc_histogram_window.bring_to_front()
+
+    def on_uvc_histogram_display_changed(self, detached):
+        if self._closing:
+            return
+        preview = self.viewer_uvc_histogram_preview
+        if detached:
+            preview.set_array(None)
+            preview.setText('Histogram in a separate window')
+            self.refresh_uvc_histogram_cdf()
+        else:
+            preview.set_array(self.viewer_uvc_histogram_rgb)
 
     def update_uvc_histogram_window(self):
         window = self.viewer_uvc_histogram_window
@@ -475,11 +479,9 @@ class SingleUvcPageMixin:
         self.viewer_uvc_flow_counter.frame(sequence, frame_time)
         if self.current_function_index() == self.FUNCTIONS.index('Single UVC Statistic'):
             self.current_result = display
-        inline_visible = self.uvc_viewer_main_preview_visible()
         recording_worker = self.viewer_uvc_recording_worker
         recording = recording_worker is not None and recording_worker.isRunning()
-        presented = self.uvc_viewer_display_frame() if inline_visible or recording else None
-        self.update_uvc_viewer_previews(presented, inline_visible)
+        presented = self.update_uvc_viewer_previews(recording=recording)
         if recording:
             recording_worker.submit(presented, frame_time)
         self.update_uvc_viewer_button_states()

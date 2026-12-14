@@ -142,7 +142,7 @@ class ThermalRawToolkit(
                 "UVC Algorithm Compare",
             ),
         ),
-        ("Communication", ("Serial Terminal",)),
+        (None, ("Serial Terminal",)),
     ]
     FUNCTION_DESCRIPTIONS = [
         "選擇 RAW 檔後立即顯示影像、RAW DN 統計、Histogram／CDF 與單張品質評分；Run／Save Analysis 會保存完整分析結果。",
@@ -226,6 +226,11 @@ class ThermalRawToolkit(
         self.serial_terminal.result_saved.connect(self.serial_result_saved)
         self.stack.addWidget(self.serial_terminal)
         self.preview_content_stack.addWidget(self.serial_terminal.console_widget)
+        self.uvc_detached_notice = PreviewLabel("UVC Preview")
+        self.uvc_detached_notice.setText("Preview in a separate window. Double-click to bring it to the front.")
+        self.uvc_detached_notice.setWordWrap(True)
+        self.uvc_detached_notice.double_clicked.connect(self.open_uvc_video_window)
+        self.preview_content_stack.addWidget(self.uvc_detached_notice)
         self.build_single_uvc_page()
         self.build_dual_uvc_page()
         self.build_image_algorithm_page()
@@ -359,15 +364,14 @@ class ThermalRawToolkit(
         self.category_badge = QPushButton(self.FUNCTION_GROUPS[0][0])
         self.category_badge.setObjectName("categoryBadge")
         self.category_badge.setCursor(Qt.PointingHandCursor)
-        self.category_badge.setToolTip(
-            "Select a Category and Function"
-        )
+        self.category_badge.setToolTip("Select a function")
         self.navigation_menu = QMenu(self.category_badge)
         self.navigation_action_group = QActionGroup(self)
         self.navigation_action_group.setExclusive(True)
         self.function_actions = {}
         for category_name, function_names in self.FUNCTION_GROUPS:
-            category_menu = self.navigation_menu.addMenu(category_name)
+            category_menu = (self.navigation_menu if category_name is None
+                             else self.navigation_menu.addMenu(category_name))
             for function_name in function_names:
                 function_index = self.FUNCTIONS.index(function_name)
                 action = QAction(function_name, self)
@@ -447,8 +451,8 @@ class ThermalRawToolkit(
         self.right_splitter = QSplitter(Qt.Vertical)
         self.right_splitter.setHandleWidth(6)
         self.right_splitter.setChildrenCollapsible(True)
-        preview_area = QWidget()
-        previews = QHBoxLayout(preview_area)
+        self.preview_area = QWidget()
+        previews = QHBoxLayout(self.preview_area)
         previews.setContentsMargins(0, 0, 0, 0)
         previews.setSpacing(8)
         self.preview_original = PreviewLabel("Original / Input Preview")
@@ -493,7 +497,7 @@ class ThermalRawToolkit(
         self.dual_swipe_preview.position_changed.connect(self.sync_dual_swipe_position)
         self.dual_compare_mode.currentIndexChanged.connect(self.update_dual_compare_mode)
         self.preview_content_stack = QStackedWidget()
-        self.preview_content_stack.addWidget(preview_area)
+        self.preview_content_stack.addWidget(self.preview_area)
         self.right_splitter.addWidget(self.preview_content_stack)
 
         self.info_area = QWidget()
@@ -573,7 +577,12 @@ class ThermalRawToolkit(
         self.active_function_index = index
         function_name = self.FUNCTIONS[index]
         is_serial = function_name == "Serial Terminal"
-        self.preview_content_stack.setCurrentIndex(1 if is_serial else 0)
+        if is_serial:
+            self.preview_content_stack.setCurrentWidget(self.serial_terminal.console_widget)
+        else:
+            window = self.uvc_video_windows.get(function_name)
+            detached = window is not None and window.isVisible() and not window.isMinimized()
+            self.preview_content_stack.setCurrentWidget(self.uvc_detached_notice if detached else self.preview_area)
         category_name = self.category_name_for_function(function_name)
         self.function_actions[index].setChecked(True)
         single_raw_page_index = self.FUNCTIONS.index("Single Image Statistics")
@@ -584,8 +593,9 @@ class ThermalRawToolkit(
         for uvc_index in (viewer_uvc_page_index, uvc_page_index, dual_uvc_page_index):
             self.stop_uvc_without_preview(self.FUNCTIONS[uvc_index])
         self.stack.setCurrentIndex(index)
-        self.category_badge.setText(category_name)
+        self.category_badge.setText(category_name or function_name)
         self.function_title.setText(function_name)
+        self.function_title.setVisible(category_name is not None)
         self.function_description.setText(self.FUNCTION_DESCRIPTIONS[index])
         show_comparison, original_title, result_title = self.PREVIEW_LAYOUTS[index]
         if index == raw_algorithm_page_index:
@@ -663,9 +673,8 @@ class ThermalRawToolkit(
             and function_name not in ("Temporal Drift Analyzer", "Bad pixel calibration")
         )
         self.log.clear()
-        self.log.append(
-            f"Selected: {category_name} / {function_name}"
-        )
+        selection = f"{category_name} / {function_name}" if category_name else function_name
+        self.log.append(f"Selected: {selection}")
         if (
             index == raw_algorithm_page_index
             and self.raw_algorithm_source is not None

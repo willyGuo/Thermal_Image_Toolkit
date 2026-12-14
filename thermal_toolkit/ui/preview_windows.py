@@ -269,31 +269,49 @@ class PreviewWindowsMixin:
 
     def open_uvc_video_window(self):
         function_name = self.FUNCTIONS[self.current_function_index()]
+        window = self.uvc_video_windows.get(function_name)
+        if window is not None and window.isVisible():
+            window.bring_to_front()
+            return
         frame, title = self.uvc_video_window_frame(function_name)
         if frame is None:
             return
-        window = self.uvc_video_windows.get(function_name)
         if window is None:
             window = self.create_uvc_preview_window(function_name)
+            window.display_changed.connect(
+                lambda visible: self.on_uvc_video_display_changed(function_name, visible)
+            )
             window.restored.connect(lambda: self.update_uvc_video_window(function_name))
             self.uvc_video_windows[function_name] = window
         window.setWindowTitle(title)
         window.set_frame(frame)
-        window.show()
-        window.raise_()
-        window.activateWindow()
+        window.bring_to_front()
 
-    def update_uvc_video_window(self, function_name, presented=None, *, pixmap=None):
+    def on_uvc_video_display_changed(self, function_name, detached):
+        if self._closing or self.FUNCTIONS[self.current_function_index()] != function_name:
+            return
+        self.preview_content_stack.setCurrentWidget(self.uvc_detached_notice if detached else self.preview_area)
+        if detached or self.isMinimized():
+            return
+        # Restore from the latest captured images even if no new frame arrives.
+        if function_name == "Single UVC Statistic":
+            if self.viewer_uvc_reconnect_device_id is None:
+                self.preview_result.set_array(self.uvc_viewer_display_frame())
+        elif function_name == "Dual UVC Compare":
+            for key in self.dual_uvc_active_keys():
+                self.dual_uvc_preview_for_key(key).set_array(self.dual_uvc_get('frame', key))
+        elif function_name == "UVC Algorithm Compare":
+            self.preview_original.set_array(self.uvc_original_frame)
+            self.update_uvc_stage_preview()
+
+    def update_uvc_video_window(self, function_name, presented=None):
         window = self.uvc_video_windows.get(function_name)
         if window is None or not window.isVisible() or window.isMinimized():
             return
         frame, title = self.uvc_video_window_frame(function_name, presented)
         if frame is None:
             return
-        if pixmap is None:
-            window.set_frame(frame)
-        else:
-            window.set_pixmap(pixmap)
+        window.set_frame(frame)
         if window.windowTitle() != title:
             window.setWindowTitle(title)
 

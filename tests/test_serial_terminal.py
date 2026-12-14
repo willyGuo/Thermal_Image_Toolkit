@@ -668,7 +668,8 @@ class SerialTerminalTests(unittest.TestCase):
             window = ThermalRawToolkit()
         try:
             window.camera_refresh_timer.stop()
-            self.assertEqual(window.function_title.text(), "Serial Terminal")
+            self.assertEqual(window.category_badge.text(), "Serial Terminal")
+            self.assertTrue(window.function_title.isHidden())
             self.assertIs(window.stack.currentWidget(), window.serial_terminal)
             self.assertFalse(window.serial_terminal.port.isOpen())
             self.assertEqual(window.stack.count(), len(window.FUNCTIONS))
@@ -677,12 +678,18 @@ class SerialTerminalTests(unittest.TestCase):
             for index in range(len(window.FUNCTIONS)):
                 window.change_page(index)
                 self.assertEqual(window.stack.currentIndex(), index)
-            communication = window.navigation_menu.actions()[-1].menu()
-            self.assertEqual(communication.title(), "Communication")
-            serial_action = communication.actions()[0]
-            self.assertEqual(serial_action.text(), "Serial Terminal")
-            serial_action.trigger()
-            self.assertEqual(window.category_badge.text(), "Communication")
+            menu = window.navigation_menu
+            self.assertEqual([action.text() for action in menu.actions()],
+                             ["Calibration", "Analyzer", "Image", "UVC", "Serial Terminal"])
+            serial_action = menu.actions()[-1]
+            self.assertIsNone(serial_action.menu())
+            self.assertFalse(serial_action.isChecked())
+            menu.popup(window.category_badge.mapToGlobal(window.category_badge.rect().bottomLeft()))
+            QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(serial_action).center())
+            self.assertTrue(serial_action.isChecked())
+            self.assertIs(window.stack.currentWidget(), window.serial_terminal)
+            self.assertEqual(window.category_badge.text(), "Serial Terminal")
+            self.assertTrue(window.function_title.isHidden())
             self.assertEqual(window.preview_content_stack.currentWidget(), window.serial_terminal.console_widget)
             self.assertEqual(window.main_splitter.orientation(), Qt.Horizontal)
             self.assertTrue(window.run_btn.isHidden())
@@ -695,6 +702,10 @@ class SerialTerminalTests(unittest.TestCase):
                 self.assertEqual(window.last_output_dir, directory)
                 self.assertTrue(window.open_result_btn.isEnabled())
             window.change_page(window.FUNCTIONS.index("Image Algorithm Compare"))
+            self.assertFalse(serial_action.isChecked())
+            self.assertEqual(window.category_badge.text(), "Image")
+            self.assertFalse(window.function_title.isHidden())
+            self.assertEqual(window.function_title.text(), "Image Algorithm Compare")
             self.assertTrue(window.serial_terminal.port.isOpen())
             self.assertEqual(window.preview_content_stack.currentIndex(), 0)
             self.assertEqual(window.main_splitter.orientation(), Qt.Horizontal)
