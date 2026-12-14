@@ -49,6 +49,7 @@ class UvcCaptureThread(QThread):
         self._camera_info_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._reconnect_event = threading.Event()
+        self._index_changed = threading.Event()
 
     def stop(self):
         self._stop_event.set()
@@ -60,12 +61,19 @@ class UvcCaptureThread(QThread):
 
     def update_camera_device(self, camera_index, camera_name=None):
         with self._camera_info_lock:
-            changed = self.camera_index != camera_index
+            # An open stream stays bound to the same device when another
+            # camera is unplugged and Windows renumbers the remaining indices.
+            if self.camera_index != camera_index:
+                self._index_changed.set()
+                if camera_index is None:
+                    self._reconnect_event.set()
             self.camera_index = camera_index
             if camera_name:
                 self.camera_name = camera_name
-        if changed:
-            self._reconnect_event.set()
+        if camera_index is None and self.selected_capture_mode is not None:
+            # A driver read may still be in progress. Invalidate the preview
+            # now, but leave release() and thread shutdown to run().
+            self._report_interruption(f"{self.camera_name} disconnected.")
 
     def _camera_device_snapshot(self):
         with self._camera_info_lock:
@@ -170,23 +178,24 @@ class UvcCaptureThread(QThread):
         text = "".join(chr((fourcc >> (8 * index)) & 0xFF) for index in range(4))
         return text.strip("\x00 ") or "UNKNOWN"
 
+    def _report_interruption(self, message):
+        # Device enumeration and the read loop can detect the same removal.
+        with self._camera_info_lock:
+            if self._stop_event.is_set():
+                return
+            self._stop_event.set()
+        self.status_changed.emit(message)
+        self.stream_interrupted.emit(message)
+
     def run(self):
         capture = None
         next_auto_mode = "novatek_mjpg"
-        stream_started = False
         try:
             while not self._stop_event.is_set():
                 self._reconnect_event.clear()
+                self._index_changed.clear()
                 camera_index, camera_name = self._camera_device_snapshot()
                 if camera_index is None:
-                    if stream_started:
-                        message = (
-                            f"{camera_name} disconnected after streaming "
-                            "started; stopping camera."
-                        )
-                        self.status_changed.emit(message)
-                        self.stream_interrupted.emit(message)
-                        return
                     self.status_changed.emit(
                         f"{camera_name} disconnected; waiting for hot-plug..."
                     )
@@ -214,18 +223,18 @@ class UvcCaptureThread(QThread):
                     capture = None
                     self.status_changed.emit(f"Camera open error: {exc}; retrying...")
 
+                # A scan may have invalidated the requested index while
+                # VideoCapture was opening. Never publish this handle's frames.
+                if self._index_changed.is_set() or self._reconnect_event.is_set():
+                    if capture is not None:
+                        self._release_capture(capture)
+                        capture = None
+                    continue
+
                 if capture is None or not capture.isOpened():
                     if capture is not None:
                         self._release_capture(capture)
                         capture = None
-                    if stream_started:
-                        message = (
-                            f"Cannot reopen {camera_name} after streaming "
-                            "was interrupted; stopping camera."
-                        )
-                        self.status_changed.emit(message)
-                        self.stream_interrupted.emit(message)
-                        return
                     if self.capture_mode == "auto_detect":
                         next_auto_mode = self._alternate_auto_mode(
                             active_capture_mode
@@ -282,14 +291,14 @@ class UvcCaptureThread(QThread):
 
                     if self._stop_event.is_set():
                         break
-                    if self._reconnect_event.is_set():
-                        if stream_started:
-                            message = (
+                    if self._reconnect_event.is_set() or (
+                        not received_frame and self._index_changed.is_set()
+                    ):
+                        if received_frame:
+                            self._report_interruption(
                                 f"{camera_name} stream interrupted; "
                                 "stopping camera."
                             )
-                            self.status_changed.emit(message)
-                            self.stream_interrupted.emit(message)
                             return
                         self.status_changed.emit(
                             f"Reconnecting {camera_name} (index {camera_index})..."
@@ -299,12 +308,10 @@ class UvcCaptureThread(QThread):
                         if self.fps_logger is not None:
                             self.fps_logger.frame_received()
                         failed_since = None
-                        stream_started = True
                         if not received_frame:
                             received_frame = True
                             self.selected_capture_mode = active_capture_mode
                             if self.capture_mode == "auto_detect":
-                                next_auto_mode = active_capture_mode
                                 self.status_changed.emit(
                                     f"Auto Detect selected: "
                                     f"{self._capture_mode_name(active_capture_mode)}; "
@@ -328,15 +335,13 @@ class UvcCaptureThread(QThread):
                     if self.capture_mode == "auto_detect" and not received_frame:
                         no_frame_timeout = UVC_AUTO_DETECT_FRAME_TIMEOUT_SECONDS
                     if now - failed_since >= no_frame_timeout:
-                        if stream_started:
-                            message = (
+                        if received_frame:
+                            self._report_interruption(
                                 f"{camera_name} stream interrupted for "
                                 f"{no_frame_timeout:.1f}s; stopping camera."
                             )
-                            self.status_changed.emit(message)
-                            self.stream_interrupted.emit(message)
                             return
-                        if self.capture_mode == "auto_detect" and not received_frame:
+                        if self.capture_mode == "auto_detect":
                             next_auto_mode = self._alternate_auto_mode(
                                 active_capture_mode
                             )

@@ -513,18 +513,33 @@ frames delivered by capture; GUI skips are sequence gaps in the latest-frame
 mailbox, not USB or device drops. Startup and reconnect begin a fresh interval.
 The image FPS overlay keeps its existing preview measurement.
 
-Single UVC Statistic and Dual UVC Compare wake the GUI when a frame arrives.
-The capture buffers keep one read-only snapshot per camera. Pending GUI
-notifications are coalesced so the preview can pick up the latest frames.
-Double-click a UVC preview to open a separate window. While it is visible,
-only that window renders the video. The main preview resumes when you minimize
-or close the separate window. The Single UVC histogram works independently.
+Dual UVC Compare checks each camera's latest frame every 10 ms. Double-click
+a preview to open the comparison grid in a separate window. Both the main
+page and the separate window continue to display new frames while Dual UVC
+Compare is selected. The timer controls display updates, not USB capture FPS.
+
+Single UVC Statistic wakes the GUI on frame arrival and combines pending
+notifications. In Single UVC Statistic and UVC Algorithm Compare, opening
+a separate video window pauses the main video preview until you minimize or
+close the separate window. The Single UVC histogram works independently.
 Capture, analysis and recording continue in either view.
 
-Periodic camera enumeration runs in one background worker. Hidden or minimized
-main previews and hidden histogram images skip rendering while detached video,
-pixel statistics and recording continue; Capture and recording exports force
-an up-to-date histogram.
+With a detached Single UVC video or histogram, or a detached UVC Algorithm
+Compare window, the preview waits for the same camera to return after a
+disconnect. Dual UVC Compare reconnects each slot independently in both
+the main and detached views. Other tiles keep updating while a camera is
+missing or still opening. The camera list is checked every second. Reconnection
+requires the original device ID, even if Windows changes the camera index.
+An identical name or a reused index alone cannot identify a camera.
+
+An interrupted recording is finalized. Capture and new recording become
+available again after fresh frames arrive from all required cameras.
+Use Stop to cancel retries. When viewing another Function, closing the
+last detached preview for the stream also stops it.
+
+Periodic camera enumeration runs in one background worker. Hidden Single UVC
+histograms skip rendering while statistics and recording continue. Capture
+and recording exports force an up-to-date histogram.
 
 The AVI uses the FPS reported by the camera backend, or the measured preview FPS
 at the start of recording if the backend has no valid FPS. The fallback is 30 FPS

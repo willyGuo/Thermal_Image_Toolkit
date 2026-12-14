@@ -59,10 +59,18 @@ class PreviewWindowsMixin:
             return (self.uvc_viewer_display_frame() if presented is None else presented,
                     "Single UVC Statistic")
         if function_name == "Dual UVC Compare":
-            if not self.dual_uvc_frames_ready():
+            if not self.dual_uvc_display_timer.isActive():
                 return None, None
+            frames = tuple(self.dual_uvc_preview_frame(key) for key in self.dual_uvc_active_keys())
+            if all(frame is None for frame in frames):
+                return None, None
+            # A slow first frame from one camera must not block the other tiles.
+            if any(frame is None for frame in frames):
+                shape = next(frame.shape for frame in frames if frame is not None)
+                waiting = self.dual_uvc_waiting_tile(shape, "Waiting for frame")
+                frames = tuple(waiting if frame is None else frame for frame in frames)
             return (
-                UvcRecordingThread.compose_multi_frame(self.dual_uvc_frames(), self.dual_uvc_labels()),
+                UvcRecordingThread.compose_multi_frame(frames, self.dual_uvc_labels()),
                 'UVC Comparison Recording View',
             )
         if function_name == "UVC Algorithm Compare":
@@ -278,10 +286,11 @@ class PreviewWindowsMixin:
             return
         if window is None:
             window = self.create_uvc_preview_window(function_name)
-            window.display_changed.connect(
-                lambda visible: self.on_uvc_video_display_changed(function_name, visible)
-            )
-            window.restored.connect(lambda: self.update_uvc_video_window(function_name))
+            if function_name != "Dual UVC Compare":
+                window.display_changed.connect(
+                    lambda visible: self.on_uvc_video_display_changed(function_name, visible)
+                )
+                window.restored.connect(lambda: self.update_uvc_video_window(function_name))
             self.uvc_video_windows[function_name] = window
         window.setWindowTitle(title)
         window.set_frame(frame)
@@ -297,16 +306,15 @@ class PreviewWindowsMixin:
         if function_name == "Single UVC Statistic":
             if self.viewer_uvc_reconnect_device_id is None:
                 self.preview_result.set_array(self.uvc_viewer_display_frame())
-        elif function_name == "Dual UVC Compare":
-            for key in self.dual_uvc_active_keys():
-                self.dual_uvc_preview_for_key(key).set_array(self.dual_uvc_get('frame', key))
         elif function_name == "UVC Algorithm Compare":
             self.preview_original.set_array(self.uvc_original_frame)
             self.update_uvc_stage_preview()
 
     def update_uvc_video_window(self, function_name, presented=None):
         window = self.uvc_video_windows.get(function_name)
-        if window is None or not window.isVisible() or window.isMinimized():
+        if window is None or not window.isVisible():
+            return
+        if function_name != "Dual UVC Compare" and window.isMinimized():
             return
         frame, title = self.uvc_video_window_frame(function_name, presented)
         if frame is None:
@@ -335,13 +343,16 @@ class PreviewWindowsMixin:
             ):
                 self.stop_uvc_viewer(log_message=False)
             return
-        if function_name == current_function:
-            return
         window = self.uvc_video_windows.get(function_name)
         if window is not None and window.isVisible():
             return
+        if function_name == "UVC Algorithm Compare" and self.uvc_reconnect_device_id is not None:
+            self.stop_uvc_camera(log_message=False)
+            return
+        if function_name == current_function:
+            return
         if function_name == "Dual UVC Compare":
-            if any(worker is not None for worker in self.dual_uvc_workers()):
+            if self.dual_uvc_reconnect_ids or any(worker is not None for worker in self.dual_uvc_workers()):
                 self.stop_dual_uvc_cameras(log_message=False)
         elif function_name == "UVC Algorithm Compare" and (
             self.uvc_worker is not None or self.uvc_processing_worker is not None

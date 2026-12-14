@@ -135,6 +135,10 @@ class SingleUvcRecordingMixin:
         self.viewer_uvc_recording_start_histogram = None
         self.viewer_uvc_recording_stop_reason = None
         self.viewer_uvc_recording_started_perf = 0.0
+        if self.viewer_uvc_reconnect_device_id is not None:
+            # The final histogram was computed from the last good frame.
+            self.viewer_uvc_frame = None
+            self.clear_uvc_viewer_analysis()
         self.update_uvc_viewer_button_states()
 
     def stop_uvc_viewer_recording(self, _checked=False, reason=None, log_message=True, wait_ms=3000):
@@ -142,7 +146,7 @@ class SingleUvcRecordingMixin:
         worker = self.viewer_uvc_recording_worker
         if worker is None:
             return True
-        stop_reason = reason or 'Stopped by user'
+        stop_reason = self.viewer_uvc_recording_stop_reason or reason or 'Stopped by user'
         self.viewer_uvc_recording_stop_reason = stop_reason
         self.viewer_uvc_record_start_btn.setEnabled(False)
         self.viewer_uvc_record_stop_btn.setEnabled(False)

@@ -9,6 +9,13 @@ class CameraControlsMixin:
     """ui / camera_controls behavior composed by the main window."""
 
     @staticmethod
+    def stable_camera_id(worker):
+        device_id = getattr(worker, "camera_device_id", None)
+        if device_id and not device_id.startswith("camera-index:"):
+            return device_id
+        return None
+
+    @staticmethod
     def camera_combo_device_id(combo):
         return combo.currentData(CAMERA_DEVICE_ID_ROLE)
 
@@ -24,6 +31,7 @@ class CameraControlsMixin:
         default_index,
         preferred_device_id=None,
         preferred_name=None,
+        keep_missing=False,
     ):
         combo.blockSignals(True)
         try:
@@ -47,7 +55,12 @@ class CameraControlsMixin:
                 if preferred_device_id and device_id == preferred_device_id:
                     selected_item = item_index
 
-            if combo.count() == 0:
+            if selected_item < 0 and keep_missing:
+                selected_item = combo.count()
+                combo.addItem(f"{preferred_name} (disconnected)", None)
+                combo.setItemData(selected_item, preferred_device_id, CAMERA_DEVICE_ID_ROLE)
+                combo.setItemData(selected_item, preferred_name, CAMERA_FRIENDLY_NAME_ROLE)
+            elif combo.count() == 0:
                 combo.addItem("No camera detected", None)
                 combo.setItemData(
                     0, "", CAMERA_DEVICE_ID_ROLE
@@ -75,7 +88,12 @@ class CameraControlsMixin:
     def refresh_camera_devices(self, _checked=False, log_changes=True):
         if self._closing or self._camera_refresh_worker is not None:
             return
-        self.apply_camera_devices(enumerate_camera_devices(), log_changes)
+        try:
+            devices = enumerate_camera_devices()
+        except Exception as exc:
+            self.log.append(f"Camera refresh failed: {exc}")
+            return
+        self.apply_camera_devices(devices, log_changes)
 
     def refresh_camera_devices_async(self):
         """Coalesce periodic scans: there is at most one enumeration in flight."""
@@ -110,6 +128,51 @@ class CameraControlsMixin:
         self._camera_refresh_worker = None
         return True
 
+    def populate_camera_selections(self, devices):
+        # A device can disappear and return before the capture thread exits.
+        # Pin active slots to their original IDs throughout both scans.
+        for combo, worker, pending_id in (
+            (self.viewer_uvc_camera_combo, self.viewer_uvc_worker, self.viewer_uvc_reconnect_device_id),
+            (self.uvc_camera_combo, self.uvc_worker, self.uvc_reconnect_device_id),
+        ):
+            target = pending_id or self.stable_camera_id(worker)
+            self.populate_camera_combo(
+                combo, devices, DEFAULT_CAMERA_INDEX, target or self.camera_combo_device_id(combo),
+                self.camera_combo_friendly_name(combo), keep_missing=bool(target),
+            )
+
+        # If the cameras were plugged in one at a time, multiple idle slots
+        # may still point at the first one. Allocate unused devices in order.
+        defaults = [DEFAULT_CAMERA_INDEX] + [i for i in range(4) if i != DEFAULT_CAMERA_INDEX]
+        available = {str(d["device_id"]): int(d["index"]) for d in devices}
+        for key, default in zip(self.CAMERA_KEYS, defaults):
+            combo = self.dual_uvc_get("camera", key)
+            target = self.dual_uvc_reconnect_ids.get(key) or self.stable_camera_id(self.dual_uvc_get("worker", key))
+            preferred = target or self.camera_combo_device_id(combo)
+            if not target and preferred not in available:
+                preferred = None
+                if available and default not in available.values():
+                    default = next(iter(available.values()))
+            self.populate_camera_combo(
+                combo, devices, default, preferred, self.camera_combo_friendly_name(combo),
+                keep_missing=bool(target),
+            )
+            available.pop(self.camera_combo_device_id(combo), None)
+
+    def reconnect_uvc_previews(self, devices_by_id):
+        if self._closing:
+            return
+        info = devices_by_id.get(self.viewer_uvc_reconnect_device_id)
+        if info is not None:
+            self.reconnect_uvc_viewer(info)
+        info = devices_by_id.get(self.uvc_reconnect_device_id)
+        if info is not None:
+            self.reconnect_uvc_algorithm(info)
+        for key, device_id in tuple(self.dual_uvc_reconnect_ids.items()):
+            info = devices_by_id.get(device_id)
+            if info is not None:
+                self.reconnect_dual_uvc_camera(key, info)
+
     def apply_camera_devices(self, devices, log_changes=True):
         signature = tuple(
             (
@@ -119,8 +182,10 @@ class CameraControlsMixin:
             )
             for device in devices
         )
+        devices_by_id = {str(device["device_id"]): device for device in devices}
         if signature == self._camera_device_signature:
-            self.reconnect_uvc_viewer()
+            # A read timeout or fast unplug/replug can leave the list unchanged.
+            self.reconnect_uvc_previews(devices_by_id)
             return
 
         old_devices = {
@@ -131,44 +196,9 @@ class CameraControlsMixin:
             str(device["device_id"]): str(device["name"])
             for device in devices
         }
-        selections = []
-        for combo in (
-            self.viewer_uvc_camera_combo,
-            self.uvc_camera_combo,
-            *(self.dual_uvc_get('camera', key) for key in self.CAMERA_KEYS),
-        ):
-            selections.append(
-                (
-                    self.camera_combo_device_id(combo),
-                    self.camera_combo_friendly_name(combo),
-                )
-            )
-
-        self.populate_camera_combo(
-            self.viewer_uvc_camera_combo,
-            devices,
-            DEFAULT_CAMERA_INDEX,
-            self.viewer_uvc_reconnect_device_id or selections[0][0],
-            selections[0][1],
-        )
-        self.populate_camera_combo(
-            self.uvc_camera_combo,
-            devices,
-            DEFAULT_CAMERA_INDEX,
-            *selections[1],
-        )
-        defaults = [DEFAULT_CAMERA_INDEX] + [index for index in range(4) if index != DEFAULT_CAMERA_INDEX]
-        for position, key in enumerate(self.CAMERA_KEYS):
-            self.populate_camera_combo(
-                self.dual_uvc_get('camera', key), devices, defaults[position],
-                *selections[position + 2],
-            )
-
+        self.populate_camera_selections(devices)
         self.camera_devices = devices
         self._camera_device_signature = signature
-        devices_by_id = {
-            str(device["device_id"]): device for device in devices
-        }
         for worker in (
             self.viewer_uvc_worker,
             self.uvc_worker,
@@ -198,4 +228,4 @@ class CameraControlsMixin:
             if removed:
                 self.log.append("Camera disconnected: " + ", ".join(removed))
 
-        self.reconnect_uvc_viewer()
+        self.reconnect_uvc_previews(devices_by_id)

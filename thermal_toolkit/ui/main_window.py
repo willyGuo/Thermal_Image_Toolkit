@@ -296,15 +296,15 @@ class ThermalRawToolkit(
         self.raw_pipeline_records = []
         self.raw_algorithm_quality_original = None
         self.raw_algorithm_quality_final = None
-        self.dual_uvc_notifications = PreviewFrameNotifier(
-            self.consume_dual_uvc_latest_frames, self
-        )
+        self.dual_uvc_display_timer = QTimer(self)
+        self.dual_uvc_display_timer.setInterval(10)
+        self.dual_uvc_display_timer.timeout.connect(self.consume_dual_uvc_latest_frames)
         for key in self.CAMERA_KEYS:
             for field, value in (('worker', None), ('frame', None), ('frame_time', 0.0),
                                  ('actual_fps', 0.0), ('output_fps', 0.0),
                                  ('buffer_sequence', 0)):
                 self.dual_uvc_set(field, key, value)
-            self.dual_uvc_set('buffer', key, LatestFrameBuffer(self.dual_uvc_notifications.notify))
+            self.dual_uvc_set('buffer', key, LatestFrameBuffer())
             self.dual_uvc_set('fps_counter', key, PreviewFpsCounter())
         self.dual_uvc_recording_worker = None
         self.dual_uvc_recording_output_dir = None
@@ -312,7 +312,9 @@ class ThermalRawToolkit(
         self.dual_uvc_recording_stop_reason = None
         self.dual_uvc_recording_started_perf = 0.0
         self.dual_uvc_restart_when_stopped = False
+        self.dual_uvc_reconnect_ids = {}
         self.uvc_worker = None
+        self.uvc_reconnect_device_id = None
         self.uvc_processing_worker = None
         self.uvc_recording_worker = None
         self.uvc_recording_output_dir = None
@@ -581,7 +583,8 @@ class ThermalRawToolkit(
             self.preview_content_stack.setCurrentWidget(self.serial_terminal.console_widget)
         else:
             window = self.uvc_video_windows.get(function_name)
-            detached = window is not None and window.isVisible() and not window.isMinimized()
+            detached = (function_name != "Dual UVC Compare" and window is not None
+                        and window.isVisible() and not window.isMinimized())
             self.preview_content_stack.setCurrentWidget(self.uvc_detached_notice if detached else self.preview_area)
         category_name = self.category_name_for_function(function_name)
         self.function_actions[index].setChecked(True)
@@ -617,6 +620,9 @@ class ThermalRawToolkit(
         self.preview_result.set_array(None)
         self.update_dual_compare_mode()
         self.update_dual_uvc_preview_layout()
+        if index == dual_uvc_page_index and self.dual_uvc_display_timer.isActive():
+            for key in self.dual_uvc_active_keys():
+                self.dual_uvc_preview_for_key(key).set_array(self.dual_uvc_preview_frame(key))
         action_labels = {
             "Single Image Statistics": "Save Analysis Results",
             "Average RAW Folder": "Average and Save",
@@ -760,7 +766,7 @@ class ThermalRawToolkit(
             return
         self._closing = True
         self.viewer_uvc_notifications.stop()
-        self.dual_uvc_notifications.stop()
+        self.dual_uvc_display_timer.stop()
         self.camera_refresh_timer.stop()
         self.setEnabled(False)
         self.drift_preview_timer.stop()
@@ -773,6 +779,8 @@ class ThermalRawToolkit(
         self.uvc_restart_when_stopped = False
         self.dual_uvc_restart_when_stopped = False
         self.viewer_uvc_restart_when_stopped = False
+        self.uvc_reconnect_device_id = None
+        self.dual_uvc_reconnect_ids.clear()
         for function_name in self.uvc_video_windows:
             self.close_uvc_video_window(function_name)
         self.close_uvc_histogram_window()

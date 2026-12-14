@@ -1,7 +1,6 @@
 """uvc / recording."""
 
 from collections import deque
-from functools import lru_cache
 from pathlib import Path
 import numpy as np
 import threading
@@ -97,43 +96,29 @@ class UvcRecordingThread(QThread):
         """Native-size camera tiles: two columns, separate label headers."""
         if not 2 <= len(frames) <= 4 or len(frames) != len(labels):
             raise ValueError('Expected two to four frames with matching labels.')
-        tiles = [cls._display_gray(frame) for frame in frames]
+        tiles = [cls._display_bgr(frame) for frame in frames]
         width = max(tile.shape[1] for tile in tiles)
         height = max(tile.shape[0] for tile in tiles) + 36
         canvas_width = 2 * width
         canvas_height = ((len(tiles) + 1) // 2) * height
         canvas = np.zeros((canvas_height + canvas_height % 2, canvas_width, 3), dtype=np.uint8)
-        font = QFont()
+        positions = []
         for index, (tile, label) in enumerate(zip(tiles, labels)):
             x, y = (index % 2) * width, (index // 2) * height
-            tile_height, tile_width = tile.shape
-            image_y = y + 36
-            cv2.cvtColor(tile, cv2.COLOR_GRAY2BGR,
-                         dst=canvas[image_y:image_y + tile_height, x:x + tile_width])
-            strip = cls._multi_label_strip(width, str(label), font)
-            canvas[y:y + strip.shape[0], x:x + width] = strip
-        return canvas
-
-    @classmethod
-    @lru_cache(maxsize=32)
-    def _multi_label_strip(cls, width, label, font):
-        background = np.zeros((35, width, 3), dtype=np.uint8)
-        strip = cls._draw_labels(background, ((0, 0, width, label),), base_font=font)
-        strip.setflags(write=False)
-        return strip
+            canvas[y + 36:y + 36 + tile.shape[0], x:x + tile.shape[1]] = tile
+            positions.append((x, y, width, label))
+        return cls._draw_labels(canvas, positions)
 
     @staticmethod
-    def _display_gray(image):
+    def _display_bgr(image):
         array = np.asarray(image)
         if array.ndim != 2:
             raise ValueError("UVC recording requires 2D grayscale images.")
         if array.dtype == np.uint8:
-            return np.ascontiguousarray(array)
-        return np.clip(array, 0, 255).astype(np.uint8)
-
-    @classmethod
-    def _display_bgr(cls, image):
-        return cv2.cvtColor(cls._display_gray(image), cv2.COLOR_GRAY2BGR)
+            gray = np.ascontiguousarray(array)
+        else:
+            gray = np.clip(array, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
     @classmethod
     def _compose_frame(
@@ -182,7 +167,7 @@ class UvcRecordingThread(QThread):
         ))
 
     @staticmethod
-    def _draw_labels(canvas, positions, *, base_font=None):
+    def _draw_labels(canvas, positions):
         """Draw Unicode camera names into a BGR frame using Qt's system fonts."""
         # Paint on RGB32: Qt does not support painting on every BGR format.
         rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
@@ -192,7 +177,7 @@ class UvcRecordingThread(QThread):
 
         painter = QPainter(image)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
-        font = QFont() if base_font is None else QFont(base_font)
+        font = QFont()
         font.setPixelSize(18)
         font.setBold(True)
         painter.setFont(font)

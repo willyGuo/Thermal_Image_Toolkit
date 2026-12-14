@@ -134,7 +134,7 @@ class SingleUvcPageMixin:
                 'elapsed_seconds': round(max(0.0, time.perf_counter() - self.viewer_uvc_recording_started_perf), 3),
                 'enabled': bool(checked),
             })
-        if self.viewer_uvc_frame is None:
+        if self.viewer_uvc_frame is None or self.viewer_uvc_reconnect_device_id is not None:
             return
         self.update_uvc_viewer_previews()
 
@@ -288,7 +288,8 @@ class SingleUvcPageMixin:
             self.run_btn.setEnabled(ready)
 
     def capture_uvc_viewer(self, _checked=False):
-        if self.viewer_uvc_worker is None or self.viewer_uvc_frame is None:
+        if (self.viewer_uvc_worker is None or self.viewer_uvc_frame is None
+                or self.viewer_uvc_reconnect_device_id is not None):
             QMessageBox.information(self, 'No UVC Frame', 'Start Single UVC Statistic and wait for an image first.')
             return
         self.update_uvc_viewer_analysis(self.viewer_uvc_frame, force_histogram=True)
@@ -372,9 +373,9 @@ class SingleUvcPageMixin:
 
     def stop_uvc_viewer(self, _checked=False, log_message=True, wait_ms=2000):
         self.viewer_uvc_restart_when_stopped = False
-        self.viewer_uvc_reconnect_device_id = None
         self.close_uvc_video_window('Single UVC Statistic')
         self.close_uvc_histogram_window()
+        self.viewer_uvc_reconnect_device_id = None
         self.viewer_uvc_notifications.stop()
         if not self.stop_uvc_viewer_recording(reason='Single UVC Statistic camera stopped', log_message=log_message, wait_ms=wait_ms):
             return False
@@ -418,15 +419,19 @@ class SingleUvcPageMixin:
         worker = self.sender()
         if self._closing or worker is None or worker is not self.viewer_uvc_worker:
             return
-        device_id = worker.camera_device_id
-        if not device_id or device_id.startswith('camera-index:') or not self.has_uvc_viewer_popout():
+        device_id = self.stable_camera_id(worker)
+        if not device_id or not self.has_uvc_viewer_popout():
             self.log.append(f'Single UVC Statistic automatically stopped: {message}')
-            if self.stop_uvc_viewer(log_message=False):
+            if self.stop_uvc_viewer(log_message=False, wait_ms=0):
                 self.viewer_uvc_status.setText('Camera stopped — stream interrupted')
             return
 
         self.viewer_uvc_reconnect_device_id = device_id
         self.viewer_uvc_notifications.stop()
+        self.stop_uvc_viewer_recording(reason='Single UVC Statistic stream interrupted', wait_ms=0)
+        if self.viewer_uvc_recording_worker is None:
+            self.viewer_uvc_frame = None
+        self.clear_uvc_viewer_analysis()
         status = f'Waiting to reconnect to {worker.camera_name}...'
         self.viewer_uvc_status.setText(status)
         for window in (self.uvc_video_windows.get('Single UVC Statistic'), self.viewer_uvc_histogram_window):
@@ -443,15 +448,11 @@ class SingleUvcPageMixin:
         histogram = self.viewer_uvc_histogram_window
         return any(window is not None and window.isVisible() for window in (video, histogram))
 
-    def reconnect_uvc_viewer(self):
-        device_id = self.viewer_uvc_reconnect_device_id
-        if (self._closing or device_id is None or self.viewer_uvc_worker is not None
+    def reconnect_uvc_viewer(self, camera_info):
+        if (self.viewer_uvc_worker is not None
                 or self.viewer_uvc_recording_worker is not None or not self.has_uvc_viewer_popout()):
             return
-        for camera_info in self.camera_devices:
-            if camera_info['device_id'] == device_id:
-                self.open_uvc_viewer(camera_info)
-                return
+        self.open_uvc_viewer(camera_info)
 
     def consume_uvc_viewer_latest_frame(self):
         frame, sequence, frame_time = self.viewer_uvc_buffer.take_latest(
@@ -503,8 +504,7 @@ class SingleUvcPageMixin:
         if not reconnecting:
             self.close_uvc_video_window('Single UVC Statistic')
             self.close_uvc_histogram_window()
-        reason = 'Single UVC Statistic stream interrupted' if reconnecting else 'Single UVC Statistic capture thread finished'
-        self.stop_uvc_viewer_recording(reason=reason, wait_ms=0)
+            self.stop_uvc_viewer_recording(reason='Single UVC Statistic capture thread finished', wait_ms=0)
         self.viewer_uvc_worker = None
         self.viewer_uvc_notifications.stop()
         self.viewer_uvc_actual_fps = 0.0

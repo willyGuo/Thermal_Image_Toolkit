@@ -93,7 +93,7 @@ class DualUvcRecordingMixin:
         worker = self.dual_uvc_recording_worker
         if worker is None:
             return True
-        stop_reason = reason or 'User requested'
+        stop_reason = self.dual_uvc_recording_stop_reason or reason or 'User requested'
         self.dual_uvc_recording_stop_reason = stop_reason
         worker.stop()
         self.dual_uvc_record_start_btn.setEnabled(False)

@@ -166,12 +166,29 @@ class UvcAlgorithmPageMixin:
             self.log.append('Previous capture thread is still stopping; camera will start automatically afterward.')
             return
         self.uvc_restart_when_stopped = False
-        capture_mode = DEFAULT_UVC_CAPTURE_MODE
         camera_info = self.selected_camera_info(self.uvc_camera_combo)
-        camera_index = camera_info['index']
-        if camera_index is None:
+        if camera_info['index'] is None:
             QMessageBox.warning(self, 'Camera Disconnected', 'Select a connected camera before starting UVC.')
             return
+        self.open_uvc_algorithm(camera_info, processing_config)
+
+    def reconnect_uvc_algorithm(self, camera_info):
+        window = self.uvc_video_windows.get('UVC Algorithm Compare')
+        if (self._closing or self.uvc_reconnect_device_id is None
+                or window is None or not window.isVisible()
+                or self.uvc_worker is not None or self.uvc_processing_worker is not None
+                or self.uvc_recording_worker is not None):
+            return
+        try:
+            processing_config = self.build_uvc_processing_config()
+        except Exception as exc:
+            self.uvc_status.setText(f'Pipeline configuration error: {exc}')
+            return
+        self.open_uvc_algorithm(camera_info, processing_config)
+
+    def open_uvc_algorithm(self, camera_info, processing_config):
+        camera_index = camera_info['index']
+        capture_mode = DEFAULT_UVC_CAPTURE_MODE
         requested_fps = DEFAULT_UVC_FPS
         processing_worker = UvcProcessingThread(self)
         processing_worker.set_config(processing_config)
@@ -188,6 +205,22 @@ class UvcAlgorithmPageMixin:
         worker.finished.connect(worker.deleteLater)
         self.uvc_worker = worker
         self.uvc_processing_worker = processing_worker
+        self.clear_uvc_algorithm_frames()
+        self.uvc_last_frame_time = time.perf_counter()
+        self.uvc_waiting_for_frame = False
+        self.uvc_reconnect_requested = False
+        self.uvc_watchdog_timer.start()
+        self.uvc_start_btn.setEnabled(False)
+        self.uvc_stop_btn.setEnabled(True)
+        self.uvc_status.setText(f"Opening {camera_info['name']} (Camera {camera_index}, {capture_mode})...")
+        self.log.append(f"Starting {camera_info['name']} (Camera {camera_index}) in {capture_mode} mode using the background capture thread...")
+        processing_order = self.uvc_pipeline_editor.summary()
+        self.log.append(f'UVC processing order: {processing_order}')
+        self.log.append('UVC processor uses latest-frame-wins; pending old frames are replaced.')
+        processing_worker.start()
+        worker.start()
+
+    def clear_uvc_algorithm_frames(self):
         self.uvc_original_source = None
         self.uvc_original_frame = None
         self.uvc_processed_frame = None
@@ -198,26 +231,14 @@ class UvcAlgorithmPageMixin:
         self.uvc_last_processing_error = None
         self.uvc_fps_counter.reset()
         self.uvc_fps_display = 0.0
-        now = time.perf_counter()
-        self.uvc_last_frame_time = now
-        self.uvc_waiting_for_frame = False
-        self.uvc_reconnect_requested = False
         self.uvc_actual_fps = 0.0
-        self.preview_original.set_array(None)
-        self.preview_result.set_array(None)
-        self.uvc_watchdog_timer.start()
-        self.uvc_start_btn.setEnabled(False)
-        self.uvc_stop_btn.setEnabled(True)
+        if self.current_function_index() == len(self.FUNCTIONS) - 1:
+            self.current_original = self.current_result = None
+            self.preview_original.set_array(None)
+            self.preview_result.set_array(None)
         self.uvc_capture_btn.setEnabled(False)
         self.uvc_record_start_btn.setEnabled(False)
         self.uvc_record_stop_btn.setEnabled(False)
-        self.uvc_status.setText(f"Opening {camera_info['name']} (Camera {camera_index}, {capture_mode})...")
-        self.log.append(f"Starting {camera_info['name']} (Camera {camera_index}) in {capture_mode} mode using the background capture thread...")
-        processing_order = self.uvc_pipeline_editor.summary()
-        self.log.append(f'UVC processing order: {processing_order}')
-        self.log.append('UVC processor uses latest-frame-wins; pending old frames are replaced.')
-        processing_worker.start()
-        worker.start()
 
     def stop_uvc_processing_worker(self, wait_ms=100):
         worker = self.uvc_processing_worker
@@ -231,6 +252,8 @@ class UvcAlgorithmPageMixin:
 
     def stop_uvc_camera(self, _checked=False, log_message=True):
         self.uvc_restart_when_stopped = False
+        self.uvc_reconnect_device_id = None
+        self.uvc_camera_combo.setEnabled(True)
         self.close_uvc_video_window('UVC Algorithm Compare')
         self.stop_uvc_recording(reason='Camera stopped', log_message=log_message)
         worker = self.uvc_worker
@@ -293,7 +316,23 @@ class UvcAlgorithmPageMixin:
         self.uvc_status.setText(message)
 
     def handle_uvc_stream_interrupted(self, message):
-        if self._closing or self.sender() is not self.uvc_worker:
+        worker = self.sender()
+        if self._closing or worker is None or worker is not self.uvc_worker:
+            return
+        device_id = self.stable_camera_id(worker)
+        window = self.uvc_video_windows.get('UVC Algorithm Compare')
+        if device_id and window is not None and window.isVisible():
+            self.uvc_reconnect_device_id = device_id
+            self.uvc_watchdog_timer.stop()
+            self.uvc_camera_combo.setEnabled(False)
+            # Discard any in-flight pipeline result from the disconnected camera.
+            self.uvc_processing_revision += 1
+            self.clear_uvc_algorithm_frames()
+            self.stop_uvc_recording(reason='UVC Algorithm Compare stream interrupted', wait_ms=0)
+            status = f'Waiting to reconnect to {worker.camera_name}...'
+            self.uvc_status.setText(status)
+            window.show_status_message(status)
+            self.log.append(f'{message} {status}')
             return
         self.log.append(f'UVC Algorithm Compare automatically stopped: {message}')
         if self.stop_uvc_camera(log_message=False):
@@ -302,10 +341,13 @@ class UvcAlgorithmPageMixin:
     def handle_uvc_worker_finished(self):
         if self.sender() is not self.uvc_worker:
             return
-        self.stop_uvc_recording(reason='Camera capture thread finished', wait_ms=0)
         self.uvc_worker = None
-        self.close_uvc_video_window('UVC Algorithm Compare')
         self.uvc_watchdog_timer.stop()
+        if self.uvc_reconnect_device_id is not None:
+            self.stop_uvc_processing_worker()
+            return
+        self.stop_uvc_recording(reason='Camera capture thread finished', wait_ms=0)
+        self.close_uvc_video_window('UVC Algorithm Compare')
         if self.stop_uvc_processing_worker():
             self.finish_uvc_camera_stop()
         else:
@@ -315,7 +357,7 @@ class UvcAlgorithmPageMixin:
         if self.sender() is not self.uvc_processing_worker:
             return
         self.uvc_processing_worker = None
-        if self.uvc_worker is None:
+        if self.uvc_worker is None and self.uvc_reconnect_device_id is None:
             self.finish_uvc_camera_stop()
 
     def check_uvc_stream(self):
@@ -360,10 +402,18 @@ class UvcAlgorithmPageMixin:
         processing_worker.submit(frame, config)
 
     def handle_uvc_processed_frame(self, payload):
-        if self._closing or self.sender() is not self.uvc_processing_worker:
+        if self._closing or self.uvc_worker is None or self.sender() is not self.uvc_processing_worker:
             return
         if payload['revision'] != self.uvc_processing_revision:
             return
+        if self.uvc_reconnect_device_id is not None:
+            window = self.uvc_video_windows.get('UVC Algorithm Compare')
+            if window is None or not window.isVisible():
+                self.stop_uvc_camera(log_message=False)
+                return
+            self.uvc_reconnect_device_id = None
+            self.uvc_camera_combo.setEnabled(True)
+            self.log.append('UVC Algorithm Compare reconnected')
         self.uvc_last_processing_error = None
         self.uvc_original_source = payload['original_source']
         self.uvc_original_frame = payload['original_display']

@@ -277,23 +277,33 @@ class MultiUvcTests(unittest.TestCase):
             self.assertEqual(w.viewer_uvc_buffer_sequence, 1)
             self.assertTrue(np.all(w.viewer_uvc_frame == 179))
 
-    def test_dual_uvc_combines_pending_wakes_across_cameras(self):
+    def wait_for_dual_display_tick(self):
+        timer = self.window.dual_uvc_display_timer
+        self.assertTrue(timer.isActive())
+        self.assertTrue(QSignalSpy(timer.timeout).wait(1000))
+
+    def test_dual_uvc_timer_reads_latest_frame_per_camera_and_stops(self):
         w = self.window
         w.dual_uvc_count.setCurrentIndex(2)
+        self.assertFalse(w.dual_uvc_display_timer.isActive())
         w.start_dual_uvc_cameras()
+        self.assertEqual(w.dual_uvc_display_timer.interval(), 10)
         values = (31, 79, 141, 179)
-        with patch.object(w.dual_uvc_notifications, '_consume',
-                          wraps=w.consume_dual_uvc_latest_frames) as wake:
-            for key, value in zip(w.CAMERA_KEYS, values):
-                worker = w.dual_uvc_get('worker', key)
-                worker.consumer(np.full((60, 80), 0, np.uint8))
-                worker.consumer(np.full((60, 80), value, np.uint8))
-            self.app.processEvents()
-            wake.assert_called_once_with()
+        for key, value in zip(w.CAMERA_KEYS, values):
+            worker = w.dual_uvc_get('worker', key)
+            worker.consumer(np.full((60, 80), 0, np.uint8))
+            worker.consumer(np.full((60, 80), value, np.uint8))
+        self.assertEqual(w.dual_uvc_frames(), (None,) * 4)
+        self.wait_for_dual_display_tick()
         self.assertEqual(
             [w.dual_uvc_get('buffer_sequence', key) for key in w.CAMERA_KEYS], [2] * 4
         )
         self.assertEqual([int(frame[0, 0]) for frame in w.dual_uvc_frames()], list(values))
+        with patch.object(w, 'handle_dual_uvc_frame') as render:
+            self.wait_for_dual_display_tick()
+            render.assert_not_called()
+        w.stop_dual_uvc_cameras()
+        self.assertFalse(w.dual_uvc_display_timer.isActive())
 
     def test_single_uvc_renders_video_and_histogram_once_and_restores_each(self):
         w = self.window
@@ -540,11 +550,8 @@ class MultiUvcTests(unittest.TestCase):
                 self.assertEqual(w.dual_uvc_preview_container_d.isHidden(), count < 4)
                 w.stop_dual_uvc_cameras()
 
-    def test_cached_multi_uvc_titles_keep_pixels_and_refresh_on_name_change(self):
+    def test_multi_uvc_redraws_titles_on_full_canvas_and_refreshes_name(self):
         compose = UvcRecordingThread.compose_multi_frame
-        cache = UvcRecordingThread._multi_label_strip
-        cache.cache_clear()
-        self.addCleanup(cache.cache_clear)
         frames = (np.full((51, 133), 31, np.uint8), np.full((63, 151), 141, np.uint8))
         labels = ('Camera A \u5de6', 'Camera B \u53f3')
         changed = ('Renamed \u5de6', labels[1])
@@ -560,7 +567,8 @@ class MultiUvcTests(unittest.TestCase):
                           wraps=UvcRecordingThread._draw_labels) as draw:
             first = compose(frames, labels)
             np.testing.assert_array_equal(first[:36], expected)
-            self.assertEqual(draw.call_count, 2)
+            self.assertEqual(draw.call_count, 1)
+            self.assertEqual(draw.call_args.args[0].shape, first.shape)
             first[:36] = 0
             repeated = compose(frames, labels)
             np.testing.assert_array_equal(repeated[:36], expected)
@@ -619,7 +627,167 @@ class MultiUvcTests(unittest.TestCase):
         self.assertTrue(w.dual_uvc_preview_container_c.isHidden())
         self.assertTrue(w.dual_uvc_preview_container_d.isHidden())
 
-    def test_four_camera_popout_skips_all_inline_renders_and_restores_latest(self):
+    def test_cameras_added_one_at_a_time_get_distinct_idle_slots(self):
+        w = self.window
+        for count in range(1, 5):
+            w.apply_camera_devices([dict(d, name='Thermal') for d in self.devices[:count]])
+            ids = [w.camera_combo_device_id(w.dual_uvc_get('camera', k)) for k in w.CAMERA_KEYS[:count]]
+            self.assertEqual(set(ids), {f'id-{i}' for i in range(count)})
+
+    def test_dual_popout_keeps_rendering_while_one_camera_is_still_opening(self):
+        w = self.window
+        w.show()
+        w.start_dual_uvc_cameras()
+        a, b = w.dual_uvc_workers()[:2]
+        a.consumer(np.full((60, 80), 21, np.uint8))
+        self.wait_for_dual_display_tick()
+        w.open_uvc_video_window()
+        popout = w.uvc_video_windows['Dual UVC Compare']
+        a.consumer(np.full((60, 80), 99, np.uint8))
+        self.wait_for_dual_display_tick()
+        self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 99)
+        self.assertEqual(popout._pixmap.toImage().pixelColor(80, 36).red(), 0)
+        self.assertFalse(w.dual_uvc_capture_btn.isEnabled())
+        b.consumer(np.full((60, 80), 111, np.uint8))
+        self.wait_for_dual_display_tick()
+        self.assertEqual(popout._pixmap.toImage().pixelColor(80, 36).red(), 111)
+        self.assertTrue(w.dual_uvc_capture_btn.isEnabled())
+
+    def test_late_interrupt_after_stop_does_not_reopen_dual_camera(self):
+        w = self.window
+        self.start_frames(2)
+        old = w.dual_uvc_worker_a
+        old.allow_stop = False
+        self.assertFalse(w.stop_dual_uvc_cameras(wait_ms=0))
+        old.interrupt_stream()
+        w.refresh_camera_devices()
+        self.assertFalse(any(w.dual_uvc_workers()))
+        self.assertTrue(w.dual_uvc_start_btn.isEnabled())
+
+    def test_dual_reconnects_only_missing_slots_and_keeps_grid_live(self):
+        w = self.window
+        w.show()
+        self.devices[:] = [dict(d, name='Thermal') for d in self.devices]
+        w.refresh_camera_devices()
+        frames = self.start_frames(4)
+        a, b, c, d = w.dual_uvc_workers()
+        w.open_uvc_video_window()
+        popout = w.uvc_video_windows['Dual UVC Compare']
+        w.start_dual_uvc_recording()
+        recording = w.dual_uvc_recording_worker
+        w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+        sentinel = object()
+        w.current_result = sentinel
+        self.minimize_main_with_popouts(popout)
+        tile_width = max(f.shape[1] for f in frames)
+        tile_height = max(f.shape[0] for f in frames) + 36
+
+        def pixels():
+            image = popout._pixmap.toImage()
+            return [image.pixelColor(x, y + 36).red()
+                    for y in (0, tile_height) for x in (0, tile_width)]
+
+        # A same-name replacement takes A's old index. D moves into C's.
+        self.devices[:] = [dict(index=i, name='Thermal', device_id=device_id)
+                           for i, device_id in enumerate((b.camera_device_id, 'other', d.camera_device_id))]
+        w.refresh_camera_devices()
+        self.assertIsNone(w.dual_uvc_camera_a.currentData())
+        self.assertIsNone(w.dual_uvc_camera_c.currentData())
+        self.assertEqual(d.updated, (2, 'Thermal'))
+        a.consumer(np.full_like(frames[0], 250))  # queued before the interruption
+        a.interrupt_stream()
+        c.interrupt_stream()
+        self.assertTrue(recording.wait(3000))
+        self.app.processEvents()
+        self.assertIsNone(w.dual_uvc_recording_worker)
+        manifest = json.loads((Path(self.temp.name) / 'recording.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['stop_reason'], 'Camera A stream interrupted')
+        self.assertTrue(popout.isVisible())
+        self.assertFalse(w.dual_uvc_capture_btn.isEnabled())
+        self.assertFalse(w.dual_uvc_record_start_btn.isEnabled())
+        self.assertTrue(w.dual_uvc_stop_btn.isEnabled())
+        w.refresh_camera_devices()
+        self.assertEqual(w.dual_uvc_workers(), (None, b, None, d))
+        b.consumer(np.full_like(frames[1], 111))
+        d.consumer(np.full_like(frames[3], 133))
+        self.wait_for_dual_display_tick()
+        self.assertEqual(pixels(), [0, 111, 0, 133])
+        self.assertIsNone(w.dual_uvc_frame_a)
+        self.assertIsNone(w.dual_uvc_frame_c)
+
+        for key, original, value, expected in (
+            ('c', c, 166, [0, 111, 166, 133]),
+            ('a', a, 177, [177, 111, 166, 133]),
+        ):
+            index = len(self.devices)
+            self.devices.append(dict(index=index, name='Thermal', device_id=original.camera_device_id))
+            w.refresh_camera_devices()
+            worker = w.dual_uvc_get('worker', key)
+            self.assertEqual(worker.index, index)
+            self.assertEqual(w.dual_uvc_get('camera', key).currentData(), index)
+            original.consumer(np.full_like(frames[0], 255))  # delayed delivery from the old handle
+            self.wait_for_dual_display_tick()
+            self.assertFalse(w.dual_uvc_frames_ready())
+            self.assertFalse(w.dual_uvc_capture_btn.isEnabled())
+            worker.consumer(np.full_like(frames[w.CAMERA_KEYS.index(key)], value))
+            self.wait_for_dual_display_tick()
+            self.assertEqual(pixels(), expected)
+            self.assertEqual(w.dual_uvc_get('output_fps', key), 0)
+        self.assertIs(w.dual_uvc_worker_b, b)
+        self.assertIs(w.dual_uvc_worker_d, d)
+        self.assertIs(w.current_result, sentinel)
+        self.assertTrue(w.dual_uvc_capture_btn.isEnabled())
+        self.assertTrue(w.dual_uvc_record_start_btn.isEnabled())
+        self.assertIsNone(w.dual_uvc_recording_worker)
+        manifest = w.dual_uvc_camera_manifest()
+        for key, original in zip(w.CAMERA_KEYS, (a, b, c, d)):
+            self.assertEqual(manifest[f'camera_{key}']['camera_device_id'], original.camera_device_id)
+        popout.close()
+        self.app.processEvents()
+        self.assertFalse(any(w.dual_uvc_workers()))
+
+    def test_all_dual_cameras_can_return_or_be_cancelled_while_waiting(self):
+        w = self.window
+        w.show()
+        self.start_frames(2)
+        w.open_uvc_video_window()
+        popout = w.uvc_video_windows['Dual UVC Compare']
+        w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+        for action in ('replug', 'stop', 'close'):
+            with self.subTest(action=action):
+                if not popout.isVisible():
+                    w.change_page(w.FUNCTIONS.index('Dual UVC Compare'))
+                    self.start_frames(2)
+                    w.open_uvc_video_window()
+                    w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+                a, b = w.dual_uvc_workers()[:2]
+                w.apply_camera_devices([])
+                a.interrupt_stream()
+                b.interrupt_stream()
+                self.app.processEvents()
+                self.assertFalse(any(w.dual_uvc_workers()))
+                self.assertTrue(popout.isVisible())
+                self.assertTrue(w.dual_uvc_stop_btn.isEnabled())
+                self.assertFalse(w.dual_uvc_start_btn.isEnabled())
+                if action == 'stop':
+                    w.dual_uvc_stop_btn.click()
+                if action == 'close':
+                    popout.close()
+                    self.app.processEvents()
+                w.refresh_camera_devices()
+                if action == 'replug':
+                    for old, new in zip((a, b), w.dual_uvc_workers()):
+                        self.assertEqual(new.camera_device_id, old.camera_device_id)
+                        new.consumer(np.full((60, 80), 87, np.uint8))
+                    self.wait_for_dual_display_tick()
+                    self.assertTrue(w.dual_uvc_frames_ready())
+                    self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 87)
+                else:
+                    self.assertFalse(popout.isVisible())
+                    self.assertFalse(any(w.dual_uvc_workers()))
+                    self.assertTrue(w.dual_uvc_start_btn.isEnabled())
+
+    def test_four_camera_popout_and_main_preview_both_render_latest(self):
         w = self.window
         w.show()
         self.start_frames(4)
@@ -631,10 +799,19 @@ class MultiUvcTests(unittest.TestCase):
             worker.consumer(np.full((60, 80), value, np.uint8))
         popout = w.uvc_video_windows['Dual UVC Compare']
         with patch.object(popout, 'set_frame', wraps=popout.set_frame) as render:
-            w.consume_dual_uvc_latest_frames()
+            self.wait_for_dual_display_tick()
             render.assert_called_once()
-        self.assertEqual([len(spy) for spy in updates], [0] * 4)
+        self.assertEqual([len(spy) for spy in updates], [1] * 4)
+        self.assertTrue(w.preview_area.isVisible())
+        self.assertTrue(popout.isVisible())
+        for i, (panel, value) in enumerate(zip(panels, values)):
+            self.assertEqual(panel._pixmap.toImage().pixelColor(0, 36).red(), value)
+            self.assertEqual(popout._pixmap.toImage().pixelColor((i % 2) * 80, (i // 2) * 96 + 36).red(), value)
         self.assertTrue(np.all(w.current_result == values[1]))
+        w.change_page(w.FUNCTIONS.index('Serial Terminal'))
+        w.change_page(w.FUNCTIONS.index('Dual UVC Compare'))
+        self.assertTrue(w.preview_area.isVisible())
+        self.assertTrue(popout.isVisible())
         popout.close()
         self.app.processEvents()
         for panel, value in zip(panels, values):
@@ -874,6 +1051,54 @@ class MultiUvcTests(unittest.TestCase):
             self.assertIsNotNone(histogram._pixmap)
             self.assertIsNone(w.viewer_uvc_recording_worker)
 
+    def test_single_fast_replug_before_interruption_keeps_selection_and_manifest(self):
+        w = self.window
+        w.show()
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+            old = w.viewer_uvc_worker
+            old.consumer(np.full((60, 80), 21, np.uint8))
+            self.app.processEvents()
+            w.open_uvc_video_window()
+            self.devices[old.index] = dict(index=old.index, name=old.camera_name, device_id='other')
+            w.refresh_camera_devices()
+            self.assertIsNone(w.viewer_uvc_camera_combo.currentData())
+            self.devices.append(dict(index=4, name=old.camera_name, device_id=old.camera_device_id))
+            w.refresh_camera_devices()
+            old.interrupt_stream()
+            w.refresh_camera_devices()  # same device signature as the preceding scan
+            self.assertEqual(w.viewer_uvc_worker.index, 4)
+            w.viewer_uvc_worker.consumer(np.full((60, 80), 111, np.uint8))
+            self.app.processEvents()
+            manifest = w.uvc_viewer_camera_manifest()
+            self.assertEqual(manifest['camera_device_id'], old.camera_device_id)
+            self.assertEqual(manifest['camera_index'], 4)
+            popout = w.uvc_video_windows['Single UVC Statistic']
+            self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 111)
+
+    def test_single_histogram_only_reconnect_does_not_redisplay_old_frame(self):
+        w = self.window
+        w.show()
+        w.change_page(w.FUNCTIONS.index('Single UVC Statistic'))
+        w.app_settings['camera_mirror']['camera_a'] = False
+        with patch('thermal_toolkit.features.single_uvc.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_viewer()
+            original = w.viewer_uvc_worker
+            original.consumer(np.full((60, 80), 144, np.uint8))
+            self.app.processEvents()
+            w.open_uvc_histogram_window()
+            original.interrupt_stream()
+            w.viewer_uvc_show_fps_check.click()
+            self.assertIsNone(w.preview_result._pixmap)
+            self.assertIsNone(w.viewer_uvc_histogram_window._pixmap)
+            w.refresh_camera_devices()
+            w.viewer_uvc_worker.consumer(np.full((60, 80), 33, np.uint8))
+            self.app.processEvents()
+            self.assertEqual(w.preview_result._pixmap.toImage().pixelColor(0, 36).red(), 33)
+            self.assertIsNotNone(w.viewer_uvc_histogram_window._pixmap)
+
     def test_single_uvc_can_cancel_pending_reconnect(self):
         w = self.window
         w.show()
@@ -901,6 +1126,53 @@ class MultiUvcTests(unittest.TestCase):
                     self.assertIsNone(w.viewer_uvc_reconnect_device_id)
                     self.assertIsNone(w.viewer_uvc_worker)
                     self.assertFalse(popout.isVisible())
+
+    def test_algorithm_reconnects_on_same_signature_and_drops_old_results(self):
+        w = self.window
+        w.show()
+        function = 'UVC Algorithm Compare'
+        w.change_page(w.FUNCTIONS.index(function))
+        w.uvc_pipeline_editor.set_stages([{'algorithm': 'gamma'}])
+        with patch('thermal_toolkit.features.uvc_algorithm.page.UvcCaptureThread', FakeCapture):
+            w.start_uvc_camera()
+            old = w.uvc_worker
+            processed = QSignalSpy(w.uvc_processing_worker.frame_processed)
+            old.consumer(np.full((60, 80), 35, np.uint8))
+            self.assertTrue(processed.wait(2000))
+            w.open_uvc_video_window()
+            popout = w.uvc_video_windows[function]
+            w.change_page(w.FUNCTIONS.index('Single Image Statistics'))
+            sentinel = object()
+            w.current_result = sentinel
+            self.devices[old.index] = dict(index=old.index, name=old.camera_name, device_id='other')
+            w.refresh_camera_devices()
+            old.interrupt_stream()
+            self.assertTrue(popout.isVisible())
+            self.assertIn('Waiting to reconnect', popout.image_label.text())
+            self.assertFalse(w.uvc_capture_btn.isEnabled())
+            w.refresh_camera_devices()
+            self.assertIsNone(w.uvc_worker)
+            self.devices.append(dict(index=4, name=old.camera_name, device_id=old.camera_device_id))
+            w.refresh_camera_devices()
+            self.assertEqual(w.uvc_worker.index, 4)
+            self.assertEqual(w.uvc_camera_combo.currentData(), 4)
+            w.uvc_processing_worker.frame_processed.emit(processed[0][0])
+            self.assertIsNone(popout._pixmap)
+            self.assertFalse(w.uvc_capture_btn.isEnabled())
+            processed = QSignalSpy(w.uvc_processing_worker.frame_processed)
+            w.uvc_worker.consumer(np.full((60, 80), 145, np.uint8))
+            self.assertTrue(processed.wait(2000))
+            self.assertTrue(w.uvc_capture_btn.isEnabled())
+            self.assertIs(w.current_result, sentinel)
+            self.assertEqual(popout._pixmap.toImage().pixelColor(0, 36).red(), 145)
+            w.uvc_worker.interrupt_stream()
+            w.refresh_camera_devices()  # same ID and index
+            self.assertIsNotNone(w.uvc_worker)
+            popout.close()
+            self.app.processEvents()
+            w.refresh_camera_devices()
+            self.assertIsNone(w.uvc_worker)
+            self.assertIsNone(w.uvc_processing_worker)
 
     def test_algorithm_popout_updates_without_replacing_other_page_preview(self):
         w = self.window
