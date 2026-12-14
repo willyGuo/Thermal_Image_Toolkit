@@ -5,14 +5,48 @@ import zlib
 
 from thermal_toolkit.features.bpr.calibration import DPC_TABLE_BYTES
 
+from .commands import CFG_KEYS
 from .tdc_calibration import TDC_TABLE_BYTES, TDC_UPLOAD_KINDS, validate_tdc_table
 
-CFG_KINDS = {"app_cfg", "isp_cfg"}
+CFG_KINDS = {"app_cfg": "Application CFG", "isp_cfg": "ISP CFG"}
+# Include file-only settings and legacy keys still read by the firmware.
+APP_CFG_KEYS = {key.encode("ascii") for key in CFG_KEYS} | {
+    b"sensor_gsk", b"ffc_interval_sec", b"tdc_correction", b"tdc_reference_temperature_c",
+}
 CALIBRATION_RETRY_KINDS = {"dpc", "nuc_kb", *TDC_UPLOAD_KINDS}
 MAX_CFG_BYTES = 2 * 1024 * 1024
 NUC_TABLE_BYTES = 640 * 480 * 2
 FFC_SHADING_HEADER_BYTES = 32
 FFC_SHADING_BYTES = FFC_SHADING_HEADER_BYTES + NUC_TABLE_BYTES
+
+
+def _detect_cfg_kind(data):
+    """Inspect ASCII markers only. The original bytes are used for CRC and upload."""
+    if b"\0" in data:
+        raise ValueError("Expected a text CFG file.")
+    section = None
+    has_app = has_isp = False
+    for line in data.removeprefix(b"\xef\xbb\xbf").splitlines():
+        line = line.partition(b"#")[0].partition(b";")[0].strip()
+        if line.startswith(b"[") and line.endswith(b"]"):
+            section = line.upper()
+            continue
+        key, _, value = line.partition(b"=")
+        if not value.strip():
+            continue
+        key = key.strip()
+        if key in APP_CFG_KEYS:
+            has_app = True
+        elif section == b"[INFO]" and key in (b"sensor", b"isp_version", b"iq_version"):
+            has_isp = True
+
+    if has_app and section is not None:
+        raise ValueError("Application CFG settings and section headers are mixed. Check the file.")
+    if has_app:
+        return "app_cfg"
+    if has_isp:
+        return "isp_cfg"
+    raise ValueError("Cannot identify this file as an Application CFG or ISP CFG.")
 
 
 def read_cfg(path, kind, maximum=MAX_CFG_BYTES):
@@ -27,6 +61,9 @@ def read_cfg(path, kind, maximum=MAX_CFG_BYTES):
         data = stream.read(maximum + 1)
     if not 0 < len(data) <= maximum:
         raise ValueError(f"CFG size must be 1..{maximum:,} bytes.")
+    detected = _detect_cfg_kind(data)
+    if detected != kind:
+        raise ValueError(f"Detected {CFG_KINDS[detected]}. Change File Type or choose an {CFG_KINDS[kind]} file.")
     return data
 
 

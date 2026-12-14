@@ -33,6 +33,31 @@ APP_DATA = b"fps=25\nagc_weighted_clip_limit=2.3\n"
 
 
 class CfgFileTests(unittest.TestCase):
+    def test_cfg_type_uses_content_even_if_renamed(self):
+        with tempfile.TemporaryDirectory() as name:
+            for kind, other, data in (
+                ("app_cfg", "isp_cfg", b"# [INFO]\n# sensor=atto640\n tdc_sensor_enable = 0\n"),
+                ("app_cfg", "isp_cfg", b"sensor_gsk=off\n"),
+                ("isp_cfg", "app_cfg", b"\xef\xbb\xbf[INFO]\r\nsensor=os04c10\r\n; fps=30\r\n"),
+                ("isp_cfg", "app_cfg", b"[INFO]\nisp_version=0x01000200\n[NR]\nenable=1\n"),
+            ):
+                with self.subTest(kind=kind, data=data):
+                    path = Path(name) / Path(TARGETS[other]).name
+                    path.write_bytes(data)
+                    self.assertEqual(read_cfg(path, kind), data)
+                    with self.assertRaises(ValueError):
+                        read_cfg(path, other)
+
+    def test_unknown_or_mixed_cfg_cannot_be_sent_as_either_type(self):
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "settings.cfg"
+            for data in (b"# fps=60\nunknown=1\n", b"[INFO]\nother=1\n", b"fps=60\0",
+                         b"fps=30\n[INFO]\nsensor=atto640\n", b"[INFO]\nsensor=atto640\nfps=30\n"):
+                path.write_bytes(data)
+                for kind in TARGETS:
+                    with self.subTest(kind=kind, data=data), self.assertRaises(ValueError):
+                        read_cfg(path, kind)
+
     def test_file_bounds_and_byte_preservation_without_schema(self):
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / "settings.CFG"
@@ -146,6 +171,34 @@ class CfgQtTests(unittest.TestCase):
             received.extend(chunk)
             sequence += 1
             self.response(rid, dict(ok=True, upload_id=89, received=len(received), next_sequence=sequence))
+
+    def test_swapped_cfg_blocks_send_but_allows_receive_and_type_correction(self):
+        self.handshake(download_supported=True)
+        writes = list(self.page.port.writes)
+        for selected, correct, label, data in (
+            ("app_cfg", "isp_cfg", "ISP CFG", b"[INFO]\nsensor=atto640\n"),
+            ("isp_cfg", "app_cfg", "Application CFG", APP_DATA),
+        ):
+            with self.subTest(selected=selected):
+                panel, _ = self.select(selected, data)
+                self.assertFalse(panel.send_btn.isEnabled())
+                self.assertIn(label, panel.validation_label.text())
+                self.assertTrue(panel.receive_btn.isEnabled())
+                panel.send_btn.click()
+                self.assertEqual(self.page.port.writes, writes)
+                panel.type_combo.setCurrentIndex(panel.type_combo.findData(correct))
+                self.assertTrue(panel.send_btn.isEnabled())
+
+    def test_replaced_cfg_is_rechecked_before_file_begin(self):
+        self.handshake()
+        panel, path = self.select()
+        writes = list(self.page.port.writes)
+        path.write_bytes(b"[INFO]\nsensor=atto640\n")
+        panel.send_btn.click()
+        self.assertFalse(self.page.uploader.active)
+        self.assertEqual(self.page.port.writes, writes)
+        self.assertFalse(panel.send_btn.isEnabled())
+        self.assertIn("ISP CFG", panel.validation_label.text())
 
     def test_application_commit_leaves_settings_to_normal_reload(self):
         self.handshake()

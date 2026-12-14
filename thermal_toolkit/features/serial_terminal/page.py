@@ -36,7 +36,7 @@ from .firmware_dialog import FirmwareUpdateDialog
 from .firmware_update import DFU_ENTER_COMMAND
 from .protocol import FrameParser, ProtocolFault, RESPONSE, EVENT, RAW_BEGIN, RAW_DATA, RAW_END
 from .raw_receiver import RawWriter
-from .cfg_upload import FileUploadClient
+from .cfg_upload import CFG_KINDS, FileUploadClient
 from .file_download import FileDownloadClient
 
 LINE_ENDING = b"\r\n"
@@ -1228,10 +1228,14 @@ class SerialTerminalPage(QWidget):
 
     def start_file_upload(self):
         panel = self.file_transfer
-        panel.refresh_validation()
+        kind = panel.type_combo.currentData()
+        if kind not in CFG_KINDS:
+            panel.refresh_validation()
         if not panel.send_btn.isEnabled():
             return
-        self.uploader.start(panel.upload_source(), panel.type_combo.currentData(), panel.maximum, panel.chunk)
+        # start() revalidates the exact CFG bytes it sends. Refresh stale selections on failure.
+        if not self.uploader.start(panel.upload_source(), kind, panel.maximum, panel.chunk):
+            panel.refresh_validation()
 
     def start_file_download(self):
         panel = self.file_transfer

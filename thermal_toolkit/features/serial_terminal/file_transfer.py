@@ -9,7 +9,9 @@ from thermal_toolkit.core.qt import (
 )
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
-from .cfg_upload import CFG_KINDS, DPC_TABLE_BYTES, FFC_SHADING_BYTES, MAX_CFG_BYTES, NUC_TABLE_BYTES
+from .cfg_upload import (
+    CFG_KINDS, DPC_TABLE_BYTES, FFC_SHADING_BYTES, MAX_CFG_BYTES, NUC_TABLE_BYTES, read_cfg,
+)
 from .tdc_calibration import TDC_TABLE_BYTES, TDC_TARGETS, TDC_UPLOAD_KINDS
 
 SINGLE_TABLE_LABELS = {
@@ -276,10 +278,7 @@ class TableTransferPanel(CollapsibleGroupBox):
             size = selected.stat().st_size
             self.size_label.setText(f"{size:,} bytes")
             if kind in CFG_KINDS:
-                if selected.suffix.lower() != ".cfg":
-                    raise ValueError("Select a .cfg file.")
-                if not 0 < size <= self.maximum:
-                    raise ValueError(f"CFG size must be 1..{self.maximum:,} bytes.")
+                read_cfg(selected, kind, self.maximum)
             else:
                 if selected.suffix.lower() != ".bin":
                     raise ValueError("Select a .bin file.")
@@ -296,7 +295,7 @@ class TableTransferPanel(CollapsibleGroupBox):
         self.size_valid = True
         self.validation_label.setStyleSheet("color: #9bd3a8;")
         if kind in CFG_KINDS:
-            message = "Ready to send the CFG file."
+            message = f"Ready to send {CFG_KINDS[kind]}."
         else:
             label = SINGLE_TABLE_LABELS[kind]
             message = (f"Ready to send the {label} table." if kind in self.targets

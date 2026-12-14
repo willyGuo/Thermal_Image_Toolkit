@@ -86,6 +86,8 @@ LIST system modules
 
 **File Transfer** 的 **Application CFG** 和 **ISP CFG** 上傳上限為 2 MiB，收到 **Saved** 後可用 **Restart Liveview** 套用。**DPC (dpc_table.bin)** 使用 16,384 bytes 的 Novatek SIE 表，保存至 `/mnt/userdata/thermal_op/dpc_table.bin`。保存 CFG 或 DPC 時會保留舊檔為 `.bak`。
 
+選擇 CFG 或切換 **File Type** 時，Toolkit 會依檔案內容辨識類型。**Application CFG** 須包含至少一個可辨識的設定鍵（如 `fps`、`tdc_sensor_enable`），且不含區段標題。**ISP CFG** 須在 `[INFO]` 區段包含 `sensor`、`isp_version` 或 `iq_version` 其中一項。類型選反、格式混用或無法辨識時，**Send File** 會停用，仍可使用 **Receive File**。送出前會重新讀取並檢查檔案。
+
 選 **NUC K/B (K.bin + B.bin)** 時，分別選擇 NT533 的 Q7 K 表與 B offset 表。每份 614,400 bytes。兩份檔案一起傳送並在 SoC 成對保存。使用支援即時載入的韌體時，DPC 和 NUC 表存檔後會載入正在運行的 Liveview，並保留各自的校正開關狀態。**Loaded into Liveview** 表示裝置已回報載入成功。舊版韌體和載入失敗時，Toolkit 會顯示相應的重新載入方式。
 
 在 Windows 開啟 **Maintenance → Firmware Update**。首次使用預設載入 Toolkit 目錄下的 `dfu_nt98533/dfu_image`。用 **Browse** 選定資料夾後，Toolkit 會保存路徑，重開程式後仍會載入該位置並驗證套件。Toolkit 讀取上一層的 `dfu.cfg` 和 `dfu-util-static.exe`，顯示版本及選取的分割區。**Update Mode** 預設為 **App Only (rootfs)**，只寫入包含主程式的 `rootfs.squash.bin.raw`；選 **Full Update (dfu.cfg)** 則更新套件 `dfu.cfg` 中啟用的全部分割區。切換模式會立即更新檔案清單，不會修改 `dfu.cfg`。按 **Update Firmware** 後，533 經 Virtual COM 接收重啟指令，切換成 USB DFU。Toolkit 確認 COM 消失及 DFU 出現後，用同一條 USB 線逐項寫入。完成後，533 重啟並可重新連線 Virtual COM。
