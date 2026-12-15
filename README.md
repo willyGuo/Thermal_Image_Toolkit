@@ -98,9 +98,11 @@ LIST system modules
 
 在 **File Transfer** 選 **FFC Shading (ffc_shading.bin)**，可用 **Receive File** 備份，或用 **Send File** 還原。檔案共 614,432 bytes，包含校正檔頭及校驗值。533 會在驗證後保存，並依現有 FFC Shading、NUC 及 TDC 設定套用。
 
+備份 TDC 表時，在 **File Transfer** 選 **Sensor TDC (DCC_value.bin)** 或 **Lens TDC (LC_value.bin)**，直接按 **Receive File**，不需先選 PC 檔案。Toolkit 會驗證檔案長度、CRC32 及係數範圍。
+
 單獨上傳 TDC 表時，在 **File Transfer** 選 **Sensor TDC (DCC_value.bin)** 或 **Lens TDC (LC_value.bin)**，按 **Browse** 選擇對應的 `.bin` 後按 **Send File**。每張表為 640×480 little-endian float32，共 1,228,800 bytes。裝置驗證並保存後，Liveview 會載入該表，並依元件的補償開關決定是否套用。
 
-**Receive File** 可下載 CFG、DPC、NUC K/B 或 FFC Shading。Toolkit 驗證後存到 `virtual_com/download_YYYYMMDD_HHMMSS_<項目>`，例如 `download_20261127_165556_ffc_shading`。同名時依序加上 `_01`、`_02`。可用 **Open Last Result Folder** 開啟。
+**Receive File** 可下載 CFG、DPC、NUC K/B、FFC Shading、Sensor TDC 或 Lens TDC。Toolkit 驗證後存到 `virtual_com/download_YYYYMMDD_HHMMSS_<項目>`，例如 `download_20261127_165556_ffc_shading`。同名時依序加上 `_01`、`_02`。可用 **Open Last Result Folder** 開啟。
 
 主機驗證：
 

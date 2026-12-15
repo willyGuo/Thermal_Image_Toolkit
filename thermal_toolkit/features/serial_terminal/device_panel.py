@@ -26,6 +26,7 @@ SETTING_LABELS = {
     "agc_weighted_gain_limit": "Gain Limit High",
     "agc_weighted_gain_limit_low": "Gain Limit Low",
     "agc_weighted_gain_limit_high_span_dn": "Gain Limit High Span (DN)",
+    "agc_weighted_cdf_mode": "Gray Distribution",
     "agc_weighted_lut_apply_mode": "LUT Apply Mode",
     "agc_histogram_p1_p99_lut_apply_mode": "LUT Apply Mode",
     "fps": "FPS",
@@ -455,6 +456,8 @@ class DevicePanel(QWidget):
                        if item["min"] <= fps <= item["max"]]
         elif key == "pseudo_color_mode":
             options = [(name, str(n)) for n, name in enumerate(("Grayscale", "Reverse", "Rainbow", "Hot Iron"))]
+        elif key == "agc_weighted_cdf_mode":
+            options = [("Weighted", "0"), ("HE", "1")]
         elif key in ("agc_weighted_lut_apply_mode", "agc_histogram_p1_p99_lut_apply_mode"):
             options = [("CPU LUT", "0"), ("ISP Tone Curve", "1")]
         elif key == "shutter":

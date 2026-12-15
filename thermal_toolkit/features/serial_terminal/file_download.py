@@ -9,6 +9,7 @@ import re
 from tempfile import mkdtemp
 import zlib
 
+from .tdc_calibration import TDC_FILENAMES, TDC_TABLE_BYTES, validate_tdc_table
 from .cfg_upload import (
     CALIBRATION_RETRY_KINDS, CFG_KINDS, DPC_TABLE_BYTES, FFC_SHADING_BYTES, MAX_CFG_BYTES,
     NUC_TABLE_BYTES, validate_ffc_shading,
@@ -36,6 +37,9 @@ class FileDownloadClient:
         elif kind == "nuc_kb":
             self.names = ("K.bin", "B.bin")
             self.maximum = self.exact_size = 2 * NUC_TABLE_BYTES
+        elif kind in TDC_FILENAMES:
+            self.names = (TDC_FILENAMES[kind],)
+            self.maximum = self.exact_size = TDC_TABLE_BYTES
         elif kind == "ffc_shading":
             self.names = ("ffc_shading.bin",)
             self.maximum = self.exact_size = FFC_SHADING_BYTES
@@ -117,6 +121,8 @@ class FileDownloadClient:
                     raise ValueError("Downloaded file failed length or CRC verification.")
                 if self.kind == "ffc_shading":
                     validate_ffc_shading(self.data)
+                elif self.kind in TDC_FILENAMES:
+                    validate_tdc_table(bytes(self.data))
                 directory = self._save()
                 self._reset()
                 self.saved(str(directory))

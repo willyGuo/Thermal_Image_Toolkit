@@ -15,6 +15,7 @@ CFG_PATHS = {
         "enable": "agc_weighted_enable", "clip_limit": "agc_weighted_clip_limit",
         "gain_limit": "agc_weighted_gain_limit", "gain_limit_low": "agc_weighted_gain_limit_low",
         "gain_limit_high_span_dn": "agc_weighted_gain_limit_high_span_dn",
+        "cdf_mode": "agc_weighted_cdf_mode",
         "lut_apply_mode": "agc_weighted_lut_apply_mode",
     },
     "percentile_linear": {

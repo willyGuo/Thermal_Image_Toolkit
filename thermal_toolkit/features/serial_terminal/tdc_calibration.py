@@ -12,6 +12,7 @@ TDC_RAW_BYTES = TDC_PIXELS * 2
 TDC_TABLE_BYTES = TDC_PIXELS * 4
 TDC_MIN_DELTA_C = 0.1
 TDC_TARGETS = {"Sensor": "tdc_sensor", "Lens": "tdc_lens"}
+TDC_FILENAMES = {TDC_TARGETS["Sensor"]: "DCC_value.bin", TDC_TARGETS["Lens"]: "LC_value.bin"}
 TDC_UPLOAD_KINDS = frozenset(TDC_TARGETS.values())
 
 

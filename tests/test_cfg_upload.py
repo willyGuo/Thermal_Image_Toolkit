@@ -277,9 +277,17 @@ class CfgQtTests(unittest.TestCase):
         panel.type_combo.setCurrentIndex(panel.type_combo.findData("tdc_sensor"))
         self.assertEqual(panel.upload_source().name, "DCC_value.bin")
 
-    def test_tdc_file_upload_requires_an_advertised_target(self):
-        self.handshake(dpc_supported=True)
+    def test_tdc_receive_requires_download_support(self):
+        self.handshake(tdc_supported=True, download_supported=False)
+        panel = self.page.file_transfer
+        for kind in TDC_FILES:
+            panel.type_combo.setCurrentIndex(panel.type_combo.findData(kind))
+            self.assertFalse(panel.receive_btn.isEnabled())
+
+    def test_tdc_transfer_requires_an_advertised_target(self):
+        self.handshake(dpc_supported=True, download_supported=True)
         panel, _ = self.select("tdc_sensor", bytes(TDC_TABLE_BYTES))
+        self.assertFalse(panel.receive_btn.isEnabled())
         self.assertFalse(panel.send_btn.isEnabled())
         self.assertIn("unavailable", panel.destination_label.text())
 
@@ -411,7 +419,8 @@ class CfgQtTests(unittest.TestCase):
     @patch("thermal_toolkit.features.serial_terminal.file_download.datetime")
     def test_download_saves_device_files_and_publishes_result_folder(self, clock):
         clock.now.return_value = datetime(2026, 11, 27, 16, 55, 56)
-        self.handshake(dpc_supported=True, nuc_supported=True, download_supported=True, shading_supported=True)
+        self.handshake(dpc_supported=True, nuc_supported=True, download_supported=True,
+                       shading_supported=True, tdc_supported=True)
         panel = self.page.file_transfer
         directories = []
         self.page.result_saved.connect(directories.append)
@@ -423,6 +432,10 @@ class CfgQtTests(unittest.TestCase):
             ("dpc", DPC_TARGET, {"dpc_table.bin": bytes(range(256)) * 64}),
             ("nuc_kb", NUC_TARGET, {"K.bin": k, "B.bin": b}),
             ("ffc_shading", SHADING_TARGET, {"ffc_shading.bin": SHADING_DATA}),
+            ("tdc_sensor", TDC_DEVICE_PATHS["tdc_sensor"],
+             {"DCC_value.bin": struct.pack("<f", 2.5) * (TDC_TABLE_BYTES // 4)}),
+            ("tdc_lens", TDC_DEVICE_PATHS["tdc_lens"],
+             {"LC_value.bin": struct.pack("<f", -0.75) * (TDC_TABLE_BYTES // 4)}),
         )
         for kind, target, files in samples:
             with self.subTest(kind=kind):
@@ -468,6 +481,16 @@ class CfgQtTests(unittest.TestCase):
         self.response(rid, dict(ok=True, completed="download_abort"))
         self.assertFalse(self.page.downloader.active)
         self.assertEqual(directories, [])
+        self.assertFalse((Path(self.tmp.name) / "virtual_com").exists())
+
+    def test_tdc_receive_rejects_invalid_coefficients_even_with_valid_crc(self):
+        self.handshake(tdc_supported=True, download_supported=True)
+        data = struct.pack("<f", float("nan")) + bytes(TDC_TABLE_BYTES - 4)
+        rid = self.receive_until_done("tdc_lens", TDC_DEVICE_PATHS["tdc_lens"], data)
+        self.response(rid, dict(ok=True, completed="file_download", download_id=67,
+                                bytes=len(data), crc32=zlib.crc32(data)))
+        self.assertIn("finite", self.page.file_transfer.transfer_status.text())
+        self.assertFalse(self.page.downloader.active)
         self.assertFalse((Path(self.tmp.name) / "virtual_com").exists())
 
     def test_failed_second_pc_write_removes_both_download_files(self):

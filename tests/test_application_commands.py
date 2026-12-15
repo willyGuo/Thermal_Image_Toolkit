@@ -10,9 +10,9 @@ from thermal_toolkit.features.serial_terminal.commands import (
 
 class CommandVocabularyTests(unittest.TestCase):
     def test_cfg_parameters_use_only_module_paths(self):
-        self.assertEqual(len(CFG_KEYS), 29)
+        self.assertEqual(len(CFG_KEYS), 30)
         self.assertNotIn("runtime_skip_frames", CFG_KEYS)
-        self.assertEqual(sum(map(len, CFG_PATHS.values())), 29)
+        self.assertEqual(sum(map(len, CFG_PATHS.values())), 30)
         for key, (module, parameter) in CFG_KEYS.items():
             for action in ("GET", "SET"):
                 value = "1" if action == "SET" else None

@@ -12,7 +12,7 @@ from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from .cfg_upload import (
     CFG_KINDS, DPC_TABLE_BYTES, FFC_SHADING_BYTES, MAX_CFG_BYTES, NUC_TABLE_BYTES, read_cfg,
 )
-from .tdc_calibration import TDC_TABLE_BYTES, TDC_TARGETS, TDC_UPLOAD_KINDS
+from .tdc_calibration import TDC_FILENAMES, TDC_TABLE_BYTES, TDC_TARGETS, TDC_UPLOAD_KINDS
 
 SINGLE_TABLE_LABELS = {
     "dpc": "DPC",
@@ -47,10 +47,10 @@ class TableTransferPanel(CollapsibleGroupBox):
                             ("ISP CFG (isp_atto640_0.cfg)", "isp_cfg"),
                             ("NUC K/B (K.bin + B.bin)", "nuc_kb"),
                             ("DPC (dpc_table.bin)", "dpc"),
-                            ("FFC Shading (ffc_shading.bin)", "ffc_shading"),
-                            ("Sensor TDC (DCC_value.bin)", TDC_TARGETS["Sensor"]),
-                            ("Lens TDC (LC_value.bin)", TDC_TARGETS["Lens"])):
+                            ("FFC Shading (ffc_shading.bin)", "ffc_shading")):
             self.type_combo.addItem(label, kind)
+        for channel, kind in TDC_TARGETS.items():
+            self.type_combo.addItem(f"{channel} TDC ({TDC_FILENAMES[kind]})", kind)
         type_label = QLabel("File Type")
         type_label.setBuddy(self.type_combo)
         form.addRow(type_label)
@@ -201,7 +201,7 @@ class TableTransferPanel(CollapsibleGroupBox):
         self.send_btn.setEnabled(available and supported and self.size_valid)
         source = self.targets.get(kind)
         self.receive_btn.setEnabled(
-            available and self.download_supported and kind not in TDC_UPLOAD_KINDS
+            available and self.download_supported
             and isinstance(source, str) and bool(source)
         )
         self.type_combo.setEnabled(not self.busy)

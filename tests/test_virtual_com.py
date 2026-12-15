@@ -585,6 +585,20 @@ class QtProtocolTests(unittest.TestCase):
         device.update_shutter("open")
         self.assertEqual(list(device.schema), ["agc_weighted_clip_limit"])
 
+    def test_weighted_gray_distribution(self):
+        self.handshake()
+        device = self.page.device
+        setting = dict(key="agc_weighted_cdf_mode", group="Weighted", value="0",
+                       min=0, max=1, step=1, apply="frame")
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": [setting]})
+        self.assertEqual(device.key.currentText(), "Gray Distribution")
+        self.assertEqual(device.choice.currentText(), "Weighted")
+        device.choice.setCurrentIndex(device.choice.findData("1"))
+        self.assertEqual(device.choice.currentText(), "HE")
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping cdf_mode 1\r\n")
+
     def test_weighted_mapping_lut_apply_mode_uses_named_choices(self):
         self.handshake()
         device = self.page.device
