@@ -585,6 +585,27 @@ class QtProtocolTests(unittest.TestCase):
         device.update_shutter("open")
         self.assertEqual(list(device.schema), ["agc_weighted_clip_limit"])
 
+    def test_adaptive_gain_controls(self):
+        self.handshake()
+        device = self.page.device
+        entries = (("adaptive_gain_enable", "1"), ("adaptive_gain_min", "1.4"),
+                   ("adaptive_gain_max", "5.0"), ("lut_redistribution_enable", "1"))
+        settings = [dict(key="agc_weighted_" + name, group="Weighted", value=value,
+                         min=0, max=1 if name.endswith("enable") else 255,
+                         step=1 if name.endswith("enable") else 0.1, apply="frame")
+                    for name, value in entries]
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": settings})
+        self.assertEqual(device.group.currentText(), "Weighted Mapping")
+        for item in settings:
+            device.key.setCurrentIndex(device.key.findData(item["key"]))
+            self.assertEqual(device.key.currentData(), item["key"])
+            if item["step"] == 1:
+                self.assertEqual(device.choice.currentData(), "1")
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping lut_redistribution_enable 0\r\n")
+
     def test_weighted_gray_distribution(self):
         self.handshake()
         device = self.page.device
