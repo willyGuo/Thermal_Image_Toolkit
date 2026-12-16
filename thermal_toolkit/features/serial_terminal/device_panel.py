@@ -26,13 +26,10 @@ SETTING_LABELS = {
     "agc_weighted_gain_limit": "Gain Limit High",
     "agc_weighted_gain_limit_low": "Gain Limit Low",
     "agc_weighted_gain_limit_high_span_dn": "Gain Limit High Span (DN)",
+    "agc_weighted_hot_memory_enable": "Hot Memory",
     "agc_weighted_adaptive_gain_enable": "Adaptive Gain",
     "agc_weighted_adaptive_gain_min": "Adaptive Gain Min (Gray/DN)",
     "agc_weighted_adaptive_gain_max": "Adaptive Gain Max (Gray/DN)",
-    "agc_weighted_lut_redistribution_enable": "LUT Redistribution (Adaptive)",
-    "agc_weighted_cdf_mode": "Gray Distribution",
-    "agc_weighted_lut_apply_mode": "LUT Apply Mode",
-    "agc_histogram_p1_p99_lut_apply_mode": "LUT Apply Mode",
     "fps": "FPS",
     "gamma": "Gamma",
     "shutter": "Position",
@@ -328,6 +325,12 @@ class DevicePanel(QWidget):
                 "agc_weighted_band_high_percentile",
                 "agc_weighted_lut_update_interval_frames",
                 "agc_histogram_p1_p99_lut_update_interval_frames",
+                "agc_weighted_lut_apply_mode",
+                "agc_histogram_p1_p99_lut_apply_mode",
+                "agc_weighted_histogram_power",
+                "agc_weighted_linear_blend_percent",
+                "agc_weighted_cdf_mode",
+                "agc_weighted_lut_redistribution_enable",
             ):  # Older firmware can still list retired settings.
                 continue
             if key not in CFG_KEYS and key not in RUNTIME_GROUPS:
@@ -460,10 +463,6 @@ class DevicePanel(QWidget):
                        if item["min"] <= fps <= item["max"]]
         elif key == "pseudo_color_mode":
             options = [(name, str(n)) for n, name in enumerate(("Grayscale", "Reverse", "Rainbow", "Hot Iron"))]
-        elif key == "agc_weighted_cdf_mode":
-            options = [("Weighted", "0"), ("HE", "1")]
-        elif key in ("agc_weighted_lut_apply_mode", "agc_histogram_p1_p99_lut_apply_mode"):
-            options = [("CPU LUT", "0"), ("ISP Tone Curve", "1")]
         elif key == "shutter":
             options = [("Open", "open"), ("Closed", "closed")]
             if item["value"] == "unknown":

@@ -38,7 +38,8 @@ python main.py
 
 - **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
 - **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 為獨立群組，提供即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
-- **Device Settings → Contrast (AGC)** 提供 **Weighted Mapping** 與 **Percentile Linear**。按 **Write** 將設定儲存至裝置 CFG。
+- **Device Settings → Contrast (AGC)** 提供 **Weighted Mapping** 與 **Percentile Linear**。兩者的預覽均固定使用 ISP Tone Curve。Weighted Mapping 固定採用相鄰區間加權，開啟 Adaptive Gain 時一律執行 LUT Redistribution。連線舊版韌體時會略過已移除的兩個 LUT Apply Mode、Gray Distribution 與 LUT Redistribution 開關，其餘設定仍可讀寫。按 **Write** 將設定儲存至裝置 CFG。
+- **Weighted Mapping → Hot Memory** 由支援的韌體提供。On 會記住實際高溫區，離開後維持 3 秒，再用 10 秒衰減。熱源回來會抵消補償。Off 清除記憶並使用原本曲線計算。按 **Write** 保存，按 **Read** 確認。
 - **RAW Capture to PC** 提供 **Snapshot** 和 **Recording**。兩者都可選 **Original RAW**、**Corrected RAW** 或 **AGC Output RAW**。Snapshot 另可選 **All available stages**。Recording 預設為 **Corrected RAW**，選好階段與目標張數後按 **Start Recording**。**Stop** 會等待當前傳輸的一張完成。
 - **Calibration** 提供 BPR、NUC、手動 FFC 和 FFC Shading。支援的 533 韌體可用 **Run FFC + Save RAW**，將實際用來校正的四組 Original 和 FFC 輸入 RAW 存到同一個結果資料夾。執行 **FFC Shading** 前先對準均勻黑體。
 - **File Transfer** 提供 CFG、DPC、NUC K/B 和 FFC Shading 的上傳與下載。
@@ -67,6 +68,8 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 以 **Enter** 或 **Send** 傳送時固定以 CRLF（`\r\n`）結束一行。`HELLO` 可做 legacy echo 測試。Console 的 GET／SET／EXEC／LIST 與 FILE 指令會自動加上 request ID；舊 Application 語法會先正規化再依握手版本選擇 wire 格式。TX 表示實際已排入傳送的文字，完成狀態可從回覆、EVENT 或 SAVED 確認。動作逾時後先查 `GET system status` 再決定是否重試。
 
 ```text
+GET weighted_mapping hot_memory_enable
+SET weighted_mapping hot_memory_enable 1
 GET weighted_mapping clip_limit
 SET weighted_mapping clip_limit 2.3
 SET percentile_linear percentile_low 1

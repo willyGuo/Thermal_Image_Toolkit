@@ -585,11 +585,50 @@ class QtProtocolTests(unittest.TestCase):
         device.update_shutter("open")
         self.assertEqual(list(device.schema), ["agc_weighted_clip_limit"])
 
+    def test_legacy_agc_schema_skips_retired_options(self):
+        self.handshake()
+        device = self.page.device
+        clip = dict(key="agc_weighted_clip_limit", group="Weighted", value="2.0",
+                    min=0, max=100, step=0.1, apply="frame")
+        retired = ("agc_weighted_histogram_power", "agc_weighted_linear_blend_percent",
+                    "agc_weighted_lut_apply_mode", "agc_histogram_p1_p99_lut_apply_mode",
+                   "agc_weighted_cdf_mode", "agc_weighted_lut_redistribution_enable")
+        settings = [dict(clip, key=key) for key in retired] + [clip]
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": settings})
+        self.assertEqual(list(device.schema), [clip["key"]])
+        self.assertEqual(list(device.saved_cfg_settings()), [clip["key"]])
+        self.assertEqual(device.key.currentData(), clip["key"])
+        with self.assertRaisesRegex(ValueError, "Unknown device setting"):
+            device.load_schema(settings + [dict(clip, key="agc_weighted_unknown")])
+        self.assertEqual(list(device.schema), [clip["key"]])
+
+    def test_hot_memory_switch(self):
+        self.handshake()
+        device = self.page.device
+        key = "agc_weighted_hot_memory_enable"
+        item = dict(key=key, group="Weighted", value="1", min=0, max=1,
+                    step=1, apply="frame", persistent=True)
+        device.refresh.click()
+        self.response(5, dict(ok=True, settings=[item]))
+        self.assertEqual(device.group.currentText(), "Weighted Mapping")
+        self.assertEqual(device.key.currentText(), "Hot Memory")
+        self.assertEqual(device.choice.currentData(), "1")
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping hot_memory_enable 0\r\n")
+        self.response(6, dict(ok=True, key=key, value="0", apply="frame"))
+        self.response(7, dict(ok=True, settings=[dict(item, value="0")]))
+        device.read.click()
+        self.assertEqual(self.page.port.writes[-1], b"@8 GET weighted_mapping hot_memory_enable\r\n")
+        self.response(8, dict(ok=True, key=key, value="0", apply="frame"))
+        self.assertEqual(device.saved_cfg_settings()[key], "0")
+
     def test_adaptive_gain_controls(self):
         self.handshake()
         device = self.page.device
         entries = (("adaptive_gain_enable", "1"), ("adaptive_gain_min", "1.4"),
-                   ("adaptive_gain_max", "5.0"), ("lut_redistribution_enable", "1"))
+                   ("adaptive_gain_max", "5.0"))
         settings = [dict(key="agc_weighted_" + name, group="Weighted", value=value,
                          min=0, max=1 if name.endswith("enable") else 255,
                          step=1 if name.endswith("enable") else 0.1, apply="frame")
@@ -602,63 +641,10 @@ class QtProtocolTests(unittest.TestCase):
             self.assertEqual(device.key.currentData(), item["key"])
             if item["step"] == 1:
                 self.assertEqual(device.choice.currentData(), "1")
+        device.key.setCurrentIndex(device.key.findData("agc_weighted_adaptive_gain_enable"))
         device.choice.setCurrentIndex(device.choice.findData("0"))
         device.apply.click()
-        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping lut_redistribution_enable 0\r\n")
-
-    def test_weighted_gray_distribution(self):
-        self.handshake()
-        device = self.page.device
-        setting = dict(key="agc_weighted_cdf_mode", group="Weighted", value="0",
-                       min=0, max=1, step=1, apply="frame")
-        device.refresh.click()
-        self.response(5, {"ok": True, "settings": [setting]})
-        self.assertEqual(device.key.currentText(), "Gray Distribution")
-        self.assertEqual(device.choice.currentText(), "Weighted")
-        device.choice.setCurrentIndex(device.choice.findData("1"))
-        self.assertEqual(device.choice.currentText(), "HE")
-        device.apply.click()
-        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping cdf_mode 1\r\n")
-
-    def test_weighted_mapping_lut_apply_mode_uses_named_choices(self):
-        self.handshake()
-        device = self.page.device
-        key = "agc_weighted_lut_apply_mode"
-        setting = dict(key=key, group="Weighted", value="1", min=0, max=1, step=1, apply="frame")
-        retired = dict(setting, key="agc_weighted_lut_update_interval_frames", value="4", min=1, max=120)
-        device.refresh.click()
-        self.response(5, {"ok": True, "settings": [setting, retired]})
-        self.assertEqual(device.group.currentText(), "Weighted Mapping")
-        self.assertEqual(device.key.count(), 1)
-        self.assertEqual(device.key.currentText(), "LUT Apply Mode")
-        self.assertEqual(device.choice.currentText(), "ISP Tone Curve")
-        device.choice.setCurrentIndex(device.choice.findData("0"))
-        self.assertEqual(device.choice.currentText(), "CPU LUT")
-        device.apply.click()
-        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping lut_apply_mode 0\r\n")
-        self.response(6, dict(ok=True, key=key, value="0", apply="frame", persistent=True))
-        self.response(7, {"ok": True, "settings": [dict(setting, value="0")]})
-        self.assertEqual(device.choice.currentText(), "CPU LUT")
-
-    def test_percentile_linear_lut_apply_mode_uses_named_choices(self):
-        self.handshake()
-        device = self.page.device
-        mode = dict(key="agc_histogram_p1_p99_lut_apply_mode", group="Histogram",
-                    value="0", min=0, max=1, step=1, apply="frame")
-        retired = dict(mode, key="agc_histogram_p1_p99_lut_update_interval_frames", value="4", min=1, max=120)
-        device.refresh.click()
-        self.response(5, {"ok": True, "settings": [mode, retired]})
-        self.assertEqual(device.group.currentText(), "Percentile Linear")
-        self.assertEqual(device.key.count(), 1)
-        self.assertEqual(device.key.currentText(), "LUT Apply Mode")
-        self.assertEqual(device.choice.currentText(), "CPU LUT")
-        device.choice.setCurrentIndex(device.choice.findData("1"))
-        self.assertEqual(device.choice.currentText(), "ISP Tone Curve")
-        device.apply.click()
-        self.assertEqual(self.page.port.writes[-1], b"@6 SET percentile_linear lut_apply_mode 1\r\n")
-        self.response(6, dict(ok=True, key=mode["key"], value="1", apply="frame", persistent=True))
-        self.response(7, {"ok": True, "settings": [dict(mode, value="1")]})
-        self.assertEqual(device.choice.currentText(), "ISP Tone Curve")
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping adaptive_gain_enable 0\r\n")
 
     def test_tdc_reference_temperature_settings_send_independent_values(self):
         self.handshake()
