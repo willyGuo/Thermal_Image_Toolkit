@@ -16,6 +16,19 @@ from thermal_toolkit.features.nuc.calculation_page import NucCalculationPageMixi
 
 
 class NucTablesTests(unittest.TestCase):
+    def test_nt533_q7_compensates_at_each_pixel_midpoint(self):
+        # Mean response is 501.5 DN. The first pixel's ideal gain is 1.003
+        # and offset is -6. Both gains round to unity in Q7.
+        low = np.full(640 * 480, 2000, dtype="<u2")
+        high = np.resize(np.array([2500, 2503], dtype="<u2"), low.size)
+        payload = build_nt533_nuc_pair(low.tobytes(), high.tobytes())
+        k = np.frombuffer(payload, dtype="<u2", count=low.size)
+        b = np.frombuffer(payload, dtype="<i2", offset=low.nbytes)
+        self.assertTrue(np.all(k == 128))
+        # Pixel midpoints 2250 and 2251.5 target 2250.75 before rounding B.
+        np.testing.assert_array_equal(b, np.resize([1, -1], low.size))
+        self.assertEqual(build_nt533_nuc_pair(high.tobytes(), low.tobytes()), payload)
+
     def test_nt533_q7_ties_preserve_fractional_means(self):
         low = np.resize(np.array([1000, 1001], dtype="<u2"), 640 * 480)
         payload = build_nt533_nuc_pair(low.tobytes(), (low + 128).astype("<u2").tobytes())
@@ -29,8 +42,8 @@ class NucTablesTests(unittest.TestCase):
         payload = build_nt533_nuc_pair(low.tobytes(), high.astype("<u2").tobytes())
         self.assertEqual(payload[:4], b"\x81\0\x80\0")
         self.assertEqual(payload[low.nbytes:low.nbytes + 4], b"\xf8\xff\0\0")
-        # Preserve valid negative sensor polarity.
-        self.assertTrue(build_nt533_nuc_pair(high.astype("<u2").tobytes(), low.tobytes()))
+        # Reversing polarity preserves the pair even for a non-unity gain.
+        self.assertEqual(build_nt533_nuc_pair(high.astype("<u2").tobytes(), low.tobytes()), payload)
 
     def test_nt533_rejects_invalid_points_and_q7_gain_rounded_to_256(self):
         low = np.full(640 * 480, 1000, dtype="<u2")

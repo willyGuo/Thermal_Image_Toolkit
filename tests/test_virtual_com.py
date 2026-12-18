@@ -624,6 +624,28 @@ class QtProtocolTests(unittest.TestCase):
         self.response(8, dict(ok=True, key=key, value="0", apply="frame"))
         self.assertEqual(device.saved_cfg_settings()[key], "0")
 
+    def test_adaptive_gain_target_span(self):
+        self.handshake()
+        device = self.page.device
+        key = "agc_weighted_adaptive_gain_target_span"
+        self.assertEqual(device.key.findData(key), -1)
+        item = dict(key=key, group="Weighted", value="160", min=1, max=255, step=1, apply="frame")
+        device.refresh.click()
+        self.response(5, dict(ok=True, settings=[item]))
+        self.assertEqual(device.group.currentText(), "Weighted Mapping")
+        self.assertEqual(device.key.currentText(), "Adaptive Gain Target Span (Gray)")
+        self.assertEqual(device.value.value(), 160)
+        self.assertEqual(device.value.decimals(), 0)
+        device.value.setValue(140)
+        device.apply.click()
+        self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping adaptive_gain_target_span 140\r\n")
+        self.response(6, dict(ok=True, key=key, value="140", apply="frame"))
+        self.response(7, dict(ok=True, settings=[dict(item, value="140")]))
+        device.read.click()
+        self.assertEqual(self.page.port.writes[-1], b"@8 GET weighted_mapping adaptive_gain_target_span\r\n")
+        self.response(8, dict(ok=True, key=key, value="140", apply="frame"))
+        self.assertEqual(device.saved_cfg_settings()[key], "140")
+
     def test_adaptive_gain_controls(self):
         self.handshake()
         device = self.page.device

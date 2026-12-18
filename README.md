@@ -38,6 +38,7 @@ python main.py
 
 - **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
 - **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 為獨立群組，提供即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
+- **Serial Terminal → Device Settings → Weighted Mapping → Adaptive Gain Target Span (Gray)** 設定輸出目標跨度（1～255，預設 160）。支援新版韌體時按 Read All 讀取，調整後按 Write 保存。開啟 Adaptive Gain 才生效。舊版韌體未回報此欄位時會隱藏。
 - **Device Settings → Contrast (AGC)** 提供 **Weighted Mapping** 與 **Percentile Linear**。兩者的預覽均固定使用 ISP Tone Curve。Weighted Mapping 固定採用相鄰區間加權，開啟 Adaptive Gain 時一律執行 LUT Redistribution。連線舊版韌體時會略過已移除的兩個 LUT Apply Mode、Gray Distribution 與 LUT Redistribution 開關，其餘設定仍可讀寫。按 **Write** 將設定儲存至裝置 CFG。
 - **Weighted Mapping → Hot Memory** 由支援的韌體提供。On 會記住實際高溫區，離開後維持 3 秒，再用 10 秒衰減。熱源回來會抵消補償。Off 清除記憶並使用原本曲線計算。按 **Write** 保存，按 **Read** 確認。
 - **RAW Capture to PC** 提供 **Snapshot** 和 **Recording**。兩者都可選 **Original RAW**、**Corrected RAW** 或 **AGC Output RAW**。Snapshot 另可選 **All available stages**。Recording 預設為 **Corrected RAW**，選好階段與目標張數後按 **Start Recording**。**Stop** 會等待當前傳輸的一張完成。
@@ -48,6 +49,8 @@ python main.py
 RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/<timestamp>/`，包含 RAW、`manifest.json` 與每檔 metadata 的 `frames.jsonl`。底部的 **Open Last Result Folder** 會開啟最近成功收到 RAW 的資料夾；只連線或讀設定不會建立結果資料夾。
 
 開啟 **Calibration → Calibrate NUC**，在子視窗的 **NUC Parameters** 設定 **Average Frames per Point**（1～64，預設 4）。按 **Start Calibration** 時，Toolkit 保存畫面上的張數，低溫和高溫都用這個值。533 會確認 Liveview 與有效的 BPR 表。缺表時先做 **Calibrate BPR**，或用 **File Transfer** 還原有效 DPC 表。待黑體穩定後依序按 **Capture Low** 與 **Capture High**。533 逐張回傳原始 RAW，Toolkit 收齊張數後在記憶體中對每個溫點分別平均，再計算 Q7 K 與有號加法 B 並成對傳回 533。裝置確認已保存、載入並開啟 NUC 後，視窗顯示完成。
+
+NT533 的兩點校正會自動補償 Q7 量化誤差。Toolkit 先算出 Q7 的 K，再以每個像素的 RAW 中間值 `M = (Low + High) / 2` 計算 `B = round(mean(M) - (K / 128) × M)`。其中 `mean(M)` 是全畫面中間值的平均。計算 B 時保留小數到最後一步，遇到 ±0.5 時往遠離零的方向取整。533 仍沿用 `((RAW × K) >> 7) + B`。舊表需重新執行 **Calibrate NUC** 才會更新，直接上傳既有 K/B 檔案會保留原值。
 
 開啟 **Calibration → Calibrate BPR**，在子視窗的 **BPR Parameters** 調整黑體低溫、高溫、DC σ、Responsivity 偏差百分比、NETD σ 與 DC 鄰域。高溫須高於低溫。按 **Default** 可恢復預設值。按 **Start Calibration** 或 **Cancel** 時會保存有效的參數。Serial Terminal 與離線 **Setting → Bad pixel calibration** 各使用一組參數。舊設定檔首次載入時，以既有離線設定初始化 Terminal 的參數。
 

@@ -30,6 +30,7 @@ SETTING_LABELS = {
     "agc_weighted_adaptive_gain_enable": "Adaptive Gain",
     "agc_weighted_adaptive_gain_min": "Adaptive Gain Min (Gray/DN)",
     "agc_weighted_adaptive_gain_max": "Adaptive Gain Max (Gray/DN)",
+    "agc_weighted_adaptive_gain_target_span": "Adaptive Gain Target Span (Gray)",
     "fps": "FPS",
     "gamma": "Gamma",
     "shutter": "Position",
@@ -500,6 +501,8 @@ class DevicePanel(QWidget):
                 hint = "Saved to CFG. Applies when the background TDC update completes."
             if key == "fps" and self.choice.currentIndex() < 0:
                 hint = f"The saved value is {item['value']} FPS. {hint}"
+            if key == "agc_weighted_adaptive_gain_target_span":
+                hint += " Adaptive Gain uses Target / (P99 - P1), bounded by Min and Max with noise protection."
             self.apply_hint.setText(hint)
         self._update_apply_enabled()
 

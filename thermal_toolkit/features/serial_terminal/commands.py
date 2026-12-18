@@ -19,6 +19,7 @@ CFG_PATHS = {
         "adaptive_gain_enable": "agc_weighted_adaptive_gain_enable",
         "adaptive_gain_min": "agc_weighted_adaptive_gain_min",
         "adaptive_gain_max": "agc_weighted_adaptive_gain_max",
+        "adaptive_gain_target_span": "agc_weighted_adaptive_gain_target_span",
     },
     "percentile_linear": {
         "enable": "agc_histogram_p1_p99_enable",

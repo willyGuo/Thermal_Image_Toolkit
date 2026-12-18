@@ -6,14 +6,15 @@ from thermal_toolkit.core.constants import NOVATEK_NUC_GAIN_SHIFT
 
 
 def build_nt533_nuc_pair(low_raw, high_raw):
-    """Return the device upload payload (Q7 uint16 K, then additive int16 B)."""
+    """Return Q7 uint16 K followed by midpoint-compensated additive int16 B."""
     frame_bytes = 640 * 480 * 2
     if len(low_raw) != frame_bytes or len(high_raw) != frame_bytes:
         raise ValueError("Both averaged RAW frames must be 640 × 480, 16-bit.")
     low = np.frombuffer(low_raw, dtype="<u2").astype(np.int64)
     high = np.frombuffer(high_raw, dtype="<u2").astype(np.int64)
     low_sum = int(low.sum())
-    delta_sum = int(high.sum()) - low_sum
+    high_sum = int(high.sum())
+    delta_sum = high_sum - low_sum
     if delta_sum == 0:
         raise ValueError("Low and High have the same mean. Check the blackbody temperatures and coverage.")
     delta = high - low
@@ -33,8 +34,10 @@ def build_nt533_nuc_pair(low_raw, high_raw):
     valid = rounded_k > 0
     pixels, rounded_k = pixels[valid], rounded_k[valid]
     k[pixels] = rounded_k
-    numerator = low_sum * unity - low.size * rounded_k * low[pixels]
-    denominator = low.size * unity
+    # B = frame midpoint - (K / 128) * pixel midpoint. Round only the final
+    # offset so fractional means and half-DN pixel midpoints are preserved.
+    numerator = (low_sum + high_sum) * unity - low.size * rounded_k * (low[pixels] + high[pixels])
+    denominator = 2 * low.size * unity
     rounded_b = np.sign(numerator) * ((np.abs(numerator) + denominator // 2) // denominator)
     b[pixels] = np.clip(rounded_b, -32768, 32767)
     return k.tobytes() + b.tobytes()
