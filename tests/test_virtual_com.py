@@ -257,7 +257,7 @@ class QtProtocolTests(unittest.TestCase):
                          table_upload=True, table_targets={"dpc": "/mnt/userdata/thermal_op/dpc_table.bin"})
         if nuc_calibration:
             hello.update(nuc_raw_calibration=True, width=640, height=480, container_bits=16, table_upload=True)
-            hello.setdefault("table_targets", {})["nuc_kb"] = "/mnt/userdata/thermal_op"
+            hello.setdefault("table_targets", {})["nuc_kb_x8"] = "/mnt/userdata/thermal_op"
         self.response(1, hello)
         schema = [{"key": "agc_weighted_clip_limit", "group": "Weighted", "value": "2.0",
                    "min": 0, "max": 100, "step": 0.1, "apply": "frame"}]
@@ -1389,30 +1389,30 @@ class QtProtocolTests(unittest.TestCase):
         self.assertTrue(dialog.low.isEnabled())
         self.assertFalse(p.device.start.isEnabled())
         dialog.low.click()
-        request = self._send_nuc_raw("LOW", 45, [39998, 40001])
+        request = self._send_nuc_raw("LOW", 45, [2998, 3001])
         self.response(request, {"ok": True, "nuc_phase": 1})
         self.assertFalse(dialog.high.isEnabled())
         self.assertIn("2 / 2", dialog.notice.text())
-        request = self._send_nuc_raw("LOW", 46, [40001, 40000])
+        request = self._send_nuc_raw("LOW", 46, [3001, 3000])
         self.response(request, {"ok": True, "nuc_phase": 1})
         request = self._nuc_command("EXEC nuc FINISH LOW")
         self.response(request, {"ok": True, "nuc_phase": 2})
         pixels = 640 * 480
-        np.testing.assert_array_equal(np.frombuffer(dialog.low_raw, dtype="<u2"), np.resize([40000, 40001], pixels))
+        np.testing.assert_array_equal(np.frombuffer(dialog.low_raw, dtype="<u2"), np.resize([3000, 3001], pixels))
         self.assertIn("Toolkit averaged 2 low-temperature RAW frames", dialog.notice.text())
         self.assertTrue(dialog.result_banner.isHidden())
         self.assertTrue(dialog.high.isEnabled())
         self.assertFalse(field.isEnabled())
         dialog.high.click()
-        request = self._send_nuc_raw("HIGH", 47, [40126, 40132])
+        request = self._send_nuc_raw("HIGH", 47, [3126, 3132])
         self.response(request, {"ok": True, "nuc_phase": 2})
-        request = self._send_nuc_raw("HIGH", 48, [40129, 40125])
+        request = self._send_nuc_raw("HIGH", 48, [3129, 3125])
         self.response(request, {"ok": True, "nuc_phase": 2})
         request = self._nuc_command("EXEC nuc FINISH HIGH")
         self.response(request, {"ok": True, "nuc_phase": 3})
-        pair = (b"\x80\0" * pixels) + (b"\x01\0\xff\xff" * (pixels // 2))
+        pair = (b"\x80\0" * pixels) + (b"\x04\0\xfc\xff" * (pixels // 2))
         crc = zlib.crc32(pair)
-        request = self._nuc_command(f"FILE BEGIN nuc_kb {len(pair)} {crc}")
+        request = self._nuc_command(f"FILE BEGIN nuc_kb_x8 {len(pair)} {crc}")
         path = "/mnt/userdata/thermal_op"
         self.response(request, dict(ok=True, upload_id=89, chunk=256, path=path))
         for sequence, offset in enumerate(range(0, len(pair), 256)):
@@ -1601,7 +1601,7 @@ class QtProtocolTests(unittest.TestCase):
             "key": "pseudo_color_mode", "group": "Display", "value": "0",
             "min": 0, "max": 3, "step": 1, "apply": "frame",
         }])
-        files.type_combo.setCurrentIndex(files.type_combo.findData("nuc_kb"))
+        files.type_combo.setCurrentIndex(files.type_combo.findData("nuc_kb_x8"))
         files.transfer_state("Receiving tables", 40, True, True)
         self.assertTrue(device.choice.isHidden())
         self.assertTrue(device.choice_label.isHidden())

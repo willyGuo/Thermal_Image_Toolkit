@@ -50,7 +50,13 @@ RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/
 
 開啟 **Calibration → Calibrate NUC**，在子視窗的 **NUC Parameters** 設定 **Average Frames per Point**（1～64，預設 4）。按 **Start Calibration** 時，Toolkit 保存畫面上的張數，低溫和高溫都用這個值。533 會確認 Liveview 與有效的 BPR 表。缺表時先做 **Calibrate BPR**，或用 **File Transfer** 還原有效 DPC 表。待黑體穩定後依序按 **Capture Low** 與 **Capture High**。533 逐張回傳原始 RAW，Toolkit 收齊張數後在記憶體中對每個溫點分別平均，再計算 Q7 K 與有號加法 B 並成對傳回 533。裝置確認已保存、載入並開啟 NUC 後，視窗顯示完成。
 
-NT533 的兩點校正會自動補償 Q7 量化誤差。Toolkit 先算出 Q7 的 K，再以每個像素的 RAW 中間值 `M = (Low + High) / 2` 計算 `B = round(mean(M) - (K / 128) × M)`。其中 `mean(M)` 是全畫面中間值的平均。計算 B 時保留小數到最後一步，遇到 ±0.5 時往遠離零的方向取整。533 仍沿用 `((RAW × K) >> 7) + B`。舊表需重新執行 **Calibrate NUC** 才會更新，直接上傳既有 K/B 檔案會保留原值。
+NT533 使用 Q7 增益與 1/8 DN 的有號加法偏移。以 Float64 計算每個像素的理想增益 `g = 128 × (mean(High) - mean(Low)) / (High - Low)`。用 PCG64 固定種子 533 依列產生均勻亂數，依照小數部分的機率選擇相鄰整數，產生固定 K 表。例如 g 為 128.3，大約 30% 的同類像素取 129，其他取 128。每幀不需重新抽取。
+
+令 `M = (Low + High) / 2`，製表時以 `B_x8 = round(8 × mean(M)) - floor(M × K / 16)` 對齊中點。533 先計算 `(RAW × K) >> 4`，再加上 B_x8。乘積位移後和加法後分別限制在 UINT16 範圍。輸出 18060 代表 2257.5 DN。
+
+升級時請使用支援 `nuc_kb_x8` 的配套韌體。舊版 `K.bin` 與 `B.bin` 無法直接使用。請重新執行兩點校正，或用原始低高溫 RAW 重算後上傳。之後重新執行 FFC。使用 FFC Shading 時請重新校正，新 profile 為 `0x05330003`。
+
+當 NUC 實際啟用時，Corrected 和 FFC Input 的 RAW 檔名含 `_x8_`，每 8 格代表 1 DN。Original 和 AGC Output 維持原單位。Image Algorithm Compare 會依新版檔名辨識 ×8，保留完整取樣值，使用 P1/P99 時不需先右移。
 
 開啟 **Calibration → Calibrate BPR**，在子視窗的 **BPR Parameters** 調整黑體低溫、高溫、DC σ、Responsivity 偏差百分比、NETD σ 與 DC 鄰域。高溫須高於低溫。按 **Default** 可恢復預設值。按 **Start Calibration** 或 **Cancel** 時會保存有效的參數。Serial Terminal 與離線 **Setting → Bad pixel calibration** 各使用一組參數。舊設定檔首次載入時，以既有離線設定初始化 Terminal 的參數。
 
@@ -94,7 +100,7 @@ LIST system modules
 
 選擇 CFG 或切換 **File Type** 時，Toolkit 會依檔案內容辨識類型。**Application CFG** 須包含至少一個可辨識的設定鍵（如 `fps`、`tdc_sensor_enable`），且不含區段標題。**ISP CFG** 須在 `[INFO]` 區段包含 `sensor`、`isp_version` 或 `iq_version` 其中一項。類型選反、格式混用或無法辨識時，**Send File** 會停用，仍可使用 **Receive File**。送出前會重新讀取並檢查檔案。
 
-選 **NUC K/B (K.bin + B.bin)** 時，分別選擇 NT533 的 Q7 K 表與 B offset 表。每份 614,400 bytes。兩份檔案一起傳送並在 SoC 成對保存。使用支援即時載入的韌體時，DPC 和 NUC 表存檔後會載入正在運行的 Liveview，並保留各自的校正開關狀態。**Loaded into Liveview** 表示裝置已回報載入成功。舊版韌體和載入失敗時，Toolkit 會顯示相應的重新載入方式。
+選 **NUC K/B (K_q7.bin + B_x8.bin)** 時，分別選擇 NT533 的 Q7 K 表與 B offset 表。每份 614,400 bytes。兩份檔案一起傳送並在 SoC 成對保存。使用支援即時載入的韌體時，DPC 和 NUC 表存檔後會載入正在運行的 Liveview，並保留各自的校正開關狀態。**Loaded into Liveview** 表示裝置已回報載入成功。舊版韌體和載入失敗時，Toolkit 會顯示相應的重新載入方式。
 
 在 Windows 開啟 **Maintenance → Firmware Update**。首次使用預設載入 Toolkit 目錄下的 `dfu_nt98533/dfu_image`。用 **Browse** 選定資料夾後，Toolkit 會保存路徑，重開程式後仍會載入該位置並驗證套件。Toolkit 讀取上一層的 `dfu.cfg` 和 `dfu-util-static.exe`，顯示版本及選取的分割區。**Update Mode** 預設為 **App Only (rootfs)**，只寫入包含主程式的 `rootfs.squash.bin.raw`；選 **Full Update (dfu.cfg)** 則更新套件 `dfu.cfg` 中啟用的全部分割區。切換模式會立即更新檔案清單，不會修改 `dfu.cfg`。按 **Update Firmware** 後，533 經 Virtual COM 接收重啟指令，切換成 USB DFU。Toolkit 確認 COM 消失及 DFU 出現後，用同一條 USB 線逐項寫入。完成後，533 重啟並可重新連線 Virtual COM。
 
@@ -121,7 +127,9 @@ python -m unittest discover -s tests -p test_virtual_com.py -v
 
 ## 程式結構
 
-`NUC Calculate` 的 `N (K fractional bits)` 可選 0～15，預設 8。
+`NUC Calculate` 和 `NUC_Analyze` 預設選用 **NT533 Q7 / B ×8**。使用 640×480 的原生低溫與高溫 RAW，輸出 `K_q7.bin`、`B_x8.bin` 和高溫校正結果。分析時選擇 K 會配對同目錄的 B，另選未校正的 RAW，按 Save 匯出 `corrected_nuc_x8.raw`。校正結果使用 UINT16，每格 1/8 DN。
+
+選擇 **Novatek QN** 時，`NUC Calculate` 的 `N (K fractional bits)` 可選 0～15，預設 8。
 K 以 uint16 little-endian 儲存，實際增益為 `K / 2^N`：N=8 產生 Q8（1 倍為 256），
 N=14 產生 Q14（1 倍為 16384）。B 為 signed int16 little-endian DN，計算、校正預覽與
 `high_nuc_corrected.raw` 都使用所選 N：`clip((K * (Input - B)) >> N, 0, Bit Depth Max)`。

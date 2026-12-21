@@ -19,7 +19,10 @@ from thermal_toolkit.features.nuc.definitions import (
 from thermal_toolkit.features.nuc.export import save_nuc_analysis_xlsx, save_nuc_statistics_xlsx
 from thermal_toolkit.io.export import save_png
 from thermal_toolkit.io.raw import load_raw
-from thermal_toolkit.ui.widgets.inputs import FocusWheelSpinBox, PathRow
+from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelSpinBox, PathRow
+from thermal_toolkit.features.nuc.calibration import (
+    NT533_K_NAME, NT533_B_NAME, NT533_SCALE, apply_nt533_nuc_x8, validate_nt533_names,
+)
 
 
 class NucAnalysisPageMixin:
@@ -28,6 +31,9 @@ class NucAnalysisPageMixin:
     def build_nuc_analysis_page(self):
         # NUC_Analyze
         p, f = self._form_page()
+        self.nuc_analysis_format = FocusWheelComboBox()
+        self.nuc_analysis_format.addItems(["NT533 Q7 / B ×8", "Novatek QN"])
+        f.addRow("Table format", self.nuc_analysis_format)
         self.k_bin_file = PathRow("file", "K Table (*.bin *.BIN)", "Select NUC K Table")
         self.b_bin_file = PathRow("file", "B Table (*.bin *.BIN)", "Select NUC B Table")
         self.apply_raw_file = PathRow("file", "RAW Files (*.raw *.RAW *.bin *.BIN)", "Select RAW for NUC_Analyze")
@@ -42,6 +48,10 @@ class NucAnalysisPageMixin:
         note = QLabel("Output = K * (Input - B) / 2^N\nInteger floor, then clip to Bit Depth range.\nSpatial Std uses all pixels (ddof=0). Reduction = (original - corrected) / original * 100%; negative means increase, N/A means original is zero.")
         note.setWordWrap(True)
         f.addRow(note)
+        self.nuc_legacy_widgets = [note, self.nuc_gain_shift, f.labelForField(self.nuc_gain_shift)]
+        self.nuc_x8_info = QLabel()
+        self.nuc_x8_info.setWordWrap(True)
+        f.addRow(self.nuc_x8_info)
         self.nuc_stats_group, stats_layout = self.create_quality_score_container("NUC Statistics")
         stats_layout.setHorizontalSpacing(10)
         stats_layout.setVerticalSpacing(7)
@@ -132,6 +142,7 @@ class NucAnalysisPageMixin:
             note.setWordWrap(True)
             grid.addWidget(note, len(NUC_ROI_METRICS) * 2 + 1, 0, 1, 3)
             f.addRow(group)
+            self.nuc_legacy_widgets.append(group)
         self.nuc_roi_comparison = QLabel("--")
         self.nuc_roi_comparison.setWordWrap(True)
         self.nuc_roi_comparison.setToolTip("左右參考平均＝（左側平均＋右側平均）÷2。方塊平均減左右參考平均，正值表示方塊較亮，負值表示較暗。")
@@ -146,11 +157,28 @@ class NucAnalysisPageMixin:
         self.nuc_gain_shift.valueChanged.connect(self.schedule_nuc_preview)
         self.resolution_combo.currentIndexChanged.connect(self.schedule_nuc_preview)
         self.bit_depth_combo.currentIndexChanged.connect(self.schedule_nuc_preview)
+        self.nuc_legacy_widgets.extend([self.nuc_stats_group, self.nuc_roi_comparison])
+        self.nuc_analysis_format.currentIndexChanged.connect(self._set_analysis_format)
+        self.nuc_analysis_format.currentIndexChanged.connect(self.schedule_nuc_preview)
+        self._set_analysis_format()
         self.stack.addWidget(p)
+
+    def _set_analysis_format(self):
+        nt533 = self.nuc_analysis_format.currentIndex() == 0
+        for widget in self.nuc_legacy_widgets:
+            widget.setVisible(not nt533)
+        self.nuc_x8_info.setVisible(nt533)
+        self.nuc_x8_info.setText("NT533 · Q7 · Output ×8 = ((RAW × K) >> 4) + B_x8.\n"
+                                 "Saved corrected RAW is uint16 LE in 1/8 DN.")
 
     def auto_pair_nuc_b_file(self, k_path):
         path = Path(k_path)
-        if path.name.lower().endswith("_k.bin"):
+        if path.name.lower().endswith(NT533_K_NAME.lower()):
+            self.nuc_analysis_format.setCurrentIndex(0)
+            candidate = path.with_name(path.name[:-len(NT533_K_NAME)] + NT533_B_NAME)
+            self.b_bin_file.setText(str(candidate) if candidate.is_file() else "")
+        elif path.name.lower().endswith("_k.bin"):
+            self.nuc_analysis_format.setCurrentIndex(1)
             candidate = path.with_name(f"{path.name[:-6]}_B.bin")
             if candidate.is_file():
                 self.b_bin_file.setText(str(candidate))
@@ -168,6 +196,8 @@ class NucAnalysisPageMixin:
         for label in self.nuc_change_labels.values():
             label.setText("--")
         self.nuc_statistics.setText(message)
+        if self.nuc_analysis_format.currentIndex() == 0:
+            self.nuc_x8_info.setText(message)
 
     def schedule_nuc_preview(self, *_args):
         if self.current_function_index() == 3:
@@ -197,6 +227,29 @@ class NucAnalysisPageMixin:
         raw = load_raw(self.apply_raw_file.text(), self.width, self.height)
         stored_k = load_novatek_nuc_bin(self.k_bin_file.text(), self.width, self.height, "<u2", "K")
         gfx_b = load_novatek_nuc_bin(self.b_bin_file.text(), self.width, self.height, "<i2", "B")
+        if self.nuc_analysis_format.currentIndex() == 0:
+            validate_nt533_names(Path(self.k_bin_file.text()), Path(self.b_bin_file.text()))
+            if raw.shape != (480, 640):
+                raise ValueError("NT533 requires 640 × 480 RAW.")
+            x8 = apply_nt533_nuc_x8(raw, stored_k, gfx_b)
+            self.current_original = raw
+            self.current_result = x8.astype(np.float64) / NT533_SCALE
+            original_preview = raw_to_display_u8(raw, self.raw_max)
+            result_preview = raw_to_display_u8(self.current_result, self.raw_max)
+            self.preview_original.set_array(original_preview)
+            self.preview_result.set_array(result_preview)
+            self.nuc_x8_info.setText("NT533 · ((RAW × K) >> 4) + B_x8 · corrected_nuc_x8.raw in 1/8 DN")
+            self.run_btn.setEnabled(True)
+            if save_output:
+                out = self.make_output("nuc_analyze")
+                raw.astype(RAW_DTYPE).tofile(out / "original.raw")
+                x8.tofile(out / "corrected_nuc_x8.raw")
+                save_png(out / "original.png", original_preview)
+                save_png(out / "corrected_nuc_x8.png", result_preview)
+                self.log.append(f"NT533 1/8 DN RAW saved to {out}")
+            return
+        if Path(self.b_bin_file.text()).name.lower().endswith(NT533_B_NAME.lower()):
+            raise ValueError("Select NT533 Q7 / B ×8 to use this table.")
         n = self.nuc_gain_shift.value()
         unbounded = (stored_k.astype(np.int64) * (raw.astype(np.int64) - gfx_b.astype(np.int64))) >> n
         corrected = apply_novatek_nuc(raw, stored_k, gfx_b, self.raw_max, n)

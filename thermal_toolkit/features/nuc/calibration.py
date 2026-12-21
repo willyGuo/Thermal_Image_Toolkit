@@ -5,42 +5,64 @@ import os
 from thermal_toolkit.core.constants import NOVATEK_NUC_GAIN_SHIFT
 
 
+NT533_K_NAME = "K_q7.bin"
+NT533_B_NAME = "B_x8.bin"
+NT533_SCALE = 8
+NT533_SEED = 533
+
+
+def validate_nt533_names(k_path, b_path):
+    if not (k_path.name.lower().endswith(NT533_K_NAME.lower())
+            and b_path.name.lower().endswith(NT533_B_NAME.lower())):
+        raise ValueError("Select NT533 K_q7.bin and B_x8.bin. Recalculate legacy tables before upload.")
+
+
 def build_nt533_nuc_pair(low_raw, high_raw):
-    """Return Q7 uint16 K followed by midpoint-compensated additive int16 B."""
+    """Generate fixed, spatially dithered Q7 gains and signed offsets in 1/8 DN."""
     frame_bytes = 640 * 480 * 2
     if len(low_raw) != frame_bytes or len(high_raw) != frame_bytes:
         raise ValueError("Both averaged RAW frames must be 640 × 480, 16-bit.")
-    low = np.frombuffer(low_raw, dtype="<u2").astype(np.int64)
-    high = np.frombuffer(high_raw, dtype="<u2").astype(np.int64)
-    low_sum = int(low.sum())
-    high_sum = int(high.sum())
-    delta_sum = high_sum - low_sum
-    if delta_sum == 0:
+    low = np.frombuffer(low_raw, dtype="<u2").astype(np.float64)
+    high = np.frombuffer(high_raw, dtype="<u2").astype(np.float64)
+    target_delta = high.mean() - low.mean()
+    if target_delta == 0:
         raise ValueError("Low and High have the same mean. Check the blackbody temperatures and coverage.")
     delta = high - low
-    if np.any((delta != 0) & ((delta < 0) != (delta_sum < 0))):
+    if np.any(delta * target_delta < 0):
         raise ValueError("Some pixels respond in the wrong direction. Check BPR and both blackbody samples.")
 
-    unity = 128
-    k = np.full(low.size, unity, dtype="<u2")
-    b = np.zeros(low.size, dtype="<i2")
-    pixels = np.flatnonzero(delta)
-    denominator = low.size * np.abs(delta[pixels])
-    # Retain the fractional whole-frame means through both rounding operations.
-    rounded_k = (abs(delta_sum) * unity + denominator // 2) // denominator
-    if np.any(rounded_k > 255):
+    # One draw per sensor coordinate, even for invalid pixels. Never re-dither live frames.
+    valid = delta != 0
+    ideal = np.divide(128.0 * target_delta, delta, out=np.zeros_like(delta), where=valid)
+    if np.any(ideal > 255):
         raise ValueError("Calculated gain exceeds the device Q7 range. Check BPR and both blackbody samples.")
-    # Preserve identity for zero deltas and gains that quantize to zero.
-    valid = rounded_k > 0
-    pixels, rounded_k = pixels[valid], rounded_k[valid]
-    k[pixels] = rounded_k
-    # B = frame midpoint - (K / 128) * pixel midpoint. Round only the final
-    # offset so fractional means and half-DN pixel midpoints are preserved.
-    numerator = (low_sum + high_sum) * unity - low.size * rounded_k * (low[pixels] + high[pixels])
-    denominator = 2 * low.size * unity
-    rounded_b = np.sign(numerator) * ((np.abs(numerator) + denominator // 2) // denominator)
-    b[pixels] = np.clip(rounded_b, -32768, 32767)
-    return k.tobytes() + b.tobytes()
+    valid &= ideal >= 1
+    lower = np.floor(ideal)
+    draws = np.random.Generator(np.random.PCG64(NT533_SEED)).random(low.size)
+    k = np.where(valid, lower + (draws < ideal - lower), 128).astype("<u2")
+
+    # Compute the offset AFTER the same product truncation as the SoC.
+    # Retain the half-DN input midpoint and the full precision frame mean.
+    if np.any(np.maximum(low, high) * k >= 65536 * 16):
+        raise ValueError("NT533 gain product overflows 16 bits. Use unscaled input RAW.")
+    midpoint = (low + high) * 0.5
+    target_x8 = round(midpoint.mean() * NT533_SCALE)
+    if max(low.mean(), high.mean()) * NT533_SCALE > 65535:
+        raise ValueError("NT533 reference overflows 16 bits. Use unscaled input RAW.")
+    b = np.where(valid, target_x8 - np.floor(midpoint * k / 16.0), 0)
+    if np.any((b < -32768) | (b > 32767)):
+        raise ValueError("NT533 B exceeds signed 16-bit range at 1/8 DN.")
+    return k.tobytes() + b.astype("<i2").tobytes()
+
+
+def apply_nt533_nuc_x8(raw, stored_k, b_x8):
+    """Mirror the two GFX stages, returning uint16 counts in 1/8 DN."""
+    if raw.shape != stored_k.shape or raw.shape != b_x8.shape:
+        raise ValueError("NT533 input and K/B dimensions must match.")
+    if np.any((stored_k < 1) | (stored_k > 255)):
+        raise ValueError("NT533 Q7 K must be in 1..255.")
+    product = (raw.astype(np.int32) * stored_k.astype(np.int32)) >> 4
+    return np.clip(np.minimum(product, 65535) + b_x8.astype(np.int32), 0, 65535).astype("<u2")
 
 
 def calculate_nuc(low, high, min_delta):

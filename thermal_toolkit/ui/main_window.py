@@ -147,8 +147,8 @@ class ThermalRawToolkit(
     FUNCTION_DESCRIPTIONS = [
         "選擇 RAW 檔後立即顯示影像、RAW DN 統計、Histogram／CDF 與單張品質評分；Run／Save Analysis 會保存完整分析結果。",
         "將資料夾內的 RAW 影像逐像素平均，並依 LOW／HIGH 後綴儲存平均結果。",
-        "使用 LOW 與 HIGH RAW 計算 NUC 參數，產生 Novatek pointN_K.bin 與 pointN_B.bin；右側以固定 Bit Depth 比例驗證校正後 HIGH。",
-        "Load K, B and RAW for live original/corrected statistics. Adjust N and press Save to export analysis.",
+        "使用 LOW 與 HIGH RAW 計算 NT533 Q7／B ×8 或 Novatek QN 表，右側預覽校正後 HIGH。",
+        "NT533 使用 K_q7.bin、B_x8.bin 與原始 RAW。儲存的 corrected_nuc_x8.raw 每 8 格代表 1 DN。",
         "逐像素比較 LOW 與 HIGH RAW，影像區顯示 HIGH - LOW Difference，並分析 DN 差異及異常像素。",
         "分析資料夾內多張 RAW 的時間變化，計算標準差與 Peak-to-Peak。",
         "讀取單張 RAW，選擇輸入映射，再依自訂數量與順序執行影像演算法 Pipeline。",

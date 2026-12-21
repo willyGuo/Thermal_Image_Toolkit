@@ -34,8 +34,8 @@ class FileDownloadClient:
             self.names, self.maximum, self.exact_size = (name,), min(maximum, MAX_CFG_BYTES), 0
         elif kind == "dpc":
             self.names, self.maximum, self.exact_size = ("dpc_table.bin",), DPC_TABLE_BYTES, DPC_TABLE_BYTES
-        elif kind == "nuc_kb":
-            self.names = ("K.bin", "B.bin")
+        elif kind == "nuc_kb_x8":
+            self.names = ("K_q7.bin", "B_x8.bin")
             self.maximum = self.exact_size = 2 * NUC_TABLE_BYTES
         elif kind in TDC_FILENAMES:
             self.names = (TDC_FILENAMES[kind],)

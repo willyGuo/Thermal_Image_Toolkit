@@ -10,23 +10,30 @@ import numpy as np
 
 from thermal_toolkit.core.qt import QApplication, QFormLayout, QStackedWidget, QWidget
 from thermal_toolkit.features.nuc.calibration import (
-    apply_novatek_nuc, build_novatek_nuc_tables, build_nt533_nuc_pair,
+    apply_novatek_nuc, build_novatek_nuc_tables, build_nt533_nuc_pair, apply_nt533_nuc_x8,
 )
 from thermal_toolkit.features.nuc.calculation_page import NucCalculationPageMixin
+from thermal_toolkit.io.raw import load_analysis_image
 
 
 class NucTablesTests(unittest.TestCase):
     def test_nt533_q7_compensates_at_each_pixel_midpoint(self):
         # Mean response is 501.5 DN. The first pixel's ideal gain is 1.003
-        # and offset is -6. Both gains round to unity in Q7.
+        # and offset is -6. Both adjacent integers must occur in each group.
         low = np.full(640 * 480, 2000, dtype="<u2")
         high = np.resize(np.array([2500, 2503], dtype="<u2"), low.size)
         payload = build_nt533_nuc_pair(low.tobytes(), high.tobytes())
         k = np.frombuffer(payload, dtype="<u2", count=low.size)
         b = np.frombuffer(payload, dtype="<i2", offset=low.nbytes)
-        self.assertTrue(np.all(k == 128))
-        # Pixel midpoints 2250 and 2251.5 target 2250.75 before rounding B.
-        np.testing.assert_array_equal(b, np.resize([1, -1], low.size))
+        self.assertEqual(set(k[::2]), {128, 129})
+        self.assertEqual(set(k[1::2]), {127, 128})
+        self.assertAlmostEqual(k[::2].mean(), 128 * 501.5 / 500, delta=0.005)
+        self.assertAlmostEqual(k[1::2].mean(), 128 * 501.5 / 503, delta=0.005)
+        # The frame midpoint 2250.75 is represented exactly in eighths.
+        midpoint_product = ((low.astype(np.int64) + high) * k) >> 5
+        np.testing.assert_array_equal(midpoint_product + b, 18006)
+        self.assertTrue(np.all(b[::2][k[::2] == 128] == 6))
+        self.assertEqual(build_nt533_nuc_pair(low.tobytes(), high.tobytes()), payload)
         self.assertEqual(build_nt533_nuc_pair(high.tobytes(), low.tobytes()), payload)
 
     def test_nt533_q7_ties_preserve_fractional_means(self):
@@ -35,13 +42,15 @@ class NucTablesTests(unittest.TestCase):
         k = np.frombuffer(payload, dtype="<u2", count=low.size)
         b = np.frombuffer(payload, dtype="<i2", offset=low.nbytes)
         self.assertTrue(np.all(k == 128))
-        np.testing.assert_array_equal(b, np.resize([1, -1], low.size))
+        np.testing.assert_array_equal(b, np.resize([4, -4], low.size))
 
         low.fill(1000)
         high = low + np.resize(np.array([128, 129], dtype="<u2"), low.size)
         payload = build_nt533_nuc_pair(low.tobytes(), high.astype("<u2").tobytes())
-        self.assertEqual(payload[:4], b"\x81\0\x80\0")
-        self.assertEqual(payload[low.nbytes:low.nbytes + 4], b"\xf8\xff\0\0")
+        k = np.frombuffer(payload, "<u2", count=low.size)
+        b = np.frombuffer(payload, "<i2", offset=low.nbytes)
+        self.assertAlmostEqual(k[::2].mean(), 128.5, delta=.005)
+        np.testing.assert_array_equal((((low.astype(int) + high) * k) >> 5) + b, 8514)
         # Reversing polarity preserves the pair even for a non-unity gain.
         self.assertEqual(build_nt533_nuc_pair(high.astype("<u2").tobytes(), low.tobytes()), payload)
 
@@ -55,6 +64,20 @@ class NucTablesTests(unittest.TestCase):
             with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, error):
                 high = (low + np.resize(delta, low.size)).astype("<u2")
                 build_nt533_nuc_pair(low.tobytes(), high.tobytes())
+
+    def test_cannot_calibrate_an_already_scaled_plane(self):
+        low = np.full(640 * 480, 18000, "<u2")
+        with self.assertRaisesRegex(ValueError, "unscaled input RAW"):
+            build_nt533_nuc_pair(low.tobytes(), (low + 80).tobytes())
+
+    def test_nt533_preserves_eighths_and_saturates(self):
+        raw = np.array([2240, 2240, 0, 4095, 1000], dtype="<u2")
+        k = np.array([129, 129, 128, 255, 128], dtype="<u2")
+        b = np.array([0, -1, -2, 32767, 0], dtype="<i2")
+        np.testing.assert_array_equal(apply_nt533_nuc_x8(raw, k, b), [18060, 18059, 0, 65535, 8000])
+        k[0] = 256
+        with self.assertRaises(ValueError):
+            apply_nt533_nuc_x8(raw, k, b)
 
     def test_q8_and_q14_known_gain_and_b(self):
         low = np.array([[100, 220]], dtype=np.uint16)
@@ -127,9 +150,42 @@ class NucExportTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_nt533_uses_the_same_pair_as_live_calibration(self):
+        widget = CalculationHarness()
+        self.addCleanup(widget.close)
+        low = np.resize(np.array([1999, 2000], "<u2"), (480, 640))
+        high = np.resize(np.array([2076, 2079], "<u2"), (480, 640))
+        widget._get_nuc_inputs = lambda: (low, high, [], [], [], [])
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            widget.make_output = lambda _: out
+            widget.run_nuc_calculate()
+            self.assertEqual((out / "K_q7.bin").read_bytes() + (out / "B_x8.bin").read_bytes(),
+                             build_nt533_nuc_pair(low.tobytes(), high.tobytes()))
+            counts = np.fromfile(out / "high_nuc_corrected_x8.raw", "<u2").reshape(low.shape)
+            np.testing.assert_array_equal(widget.current_result, counts / 8.)
+
+    def test_x8_analysis_keeps_all_low_bits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            samples = np.array([18400, 18401, 18402, 18403], "<u2")
+            for name in ("corrected_nuc_x8.raw", "high_nuc_corrected_x8.raw",
+                         "snapshot_0001_corrected_x8_raw16_640x480.raw",
+                         "frame_000123_t34ms_corrected_x8_raw16_640x480.raw",
+                         "snapshot_0004_ffc_input_x8_01_raw16_640x480.raw"):
+                file = Path(directory) / name
+                samples.tofile(file)
+                pixels, info = load_analysis_image(file, 2, 2, 12)
+                self.assertEqual(info["value_max"], 32767)
+                self.assertEqual(info["counts_per_dn"], 8)
+                np.testing.assert_array_equal(pixels.ravel(), samples)
+            normal = file.with_name("snapshot_0001_corrected_raw16_640x480.raw")
+            samples.tofile(normal)
+            self.assertEqual(load_analysis_image(normal, 2, 2, 12)[1]["value_max"], 4095)
+
     def test_selected_n_drives_export_and_preview(self):
         widget = CalculationHarness()
         self.addCleanup(widget.close)
+        widget.nuc_table_format.setCurrentIndex(1)
         self.assertEqual(widget.nuc_calculate_gain_shift.value(), 8)
         self.assertFalse(widget.nuc_calculate_gain_shift.keyboardTracking())
         low = np.array([[100, 220], [100, 220]], dtype=np.uint16)

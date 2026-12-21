@@ -112,7 +112,7 @@ class SerialTerminalTests(unittest.TestCase):
                      bpr_capture=True, nuc_raw_calibration=True, width=640, height=480,
                      sensor_bits=12, container_bits=16, table_upload=True,
                      table_targets={"dpc": "/mnt/userdata/thermal_op/dpc_table.bin",
-                                    "nuc_kb": "/mnt/userdata/thermal_op"})
+                                    "nuc_kb_x8": "/mnt/userdata/thermal_op"})
         hello.update(capabilities)
         for request, data in (
             (1, hello), (2, dict(ok=True, settings=[])), (3, dict(ok=True, liveview=True)), (4, dict(ok=True, commands=[])),
@@ -467,9 +467,9 @@ class SerialTerminalTests(unittest.TestCase):
     def test_nuc_pair_file_selection_size_checks_on_legacy_device(self):
         p = self.page
         panel = p.file_transfer
-        panel.type_combo.setCurrentIndex(panel.type_combo.findData("nuc_kb"))
+        panel.type_combo.setCurrentIndex(panel.type_combo.findData("nuc_kb_x8"))
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "point1_K.bin"
+            path = Path(directory) / "point1_K_q7.bin"
             path.write_bytes(bytes(640 * 480 * 2))
             with patch("thermal_toolkit.features.serial_terminal.file_transfer.QFileDialog.getOpenFileName",
                        return_value=(str(path), "Binary Tables (*.bin)")):
@@ -477,7 +477,7 @@ class SerialTerminalTests(unittest.TestCase):
             self.assertEqual(panel.file_edit.text(), path.name)
             self.assertEqual(panel.file_edit.toolTip(), str(path))
             self.assertFalse(panel.size_valid)
-            b_path = Path(directory) / "point1_B.bin"
+            b_path = Path(directory) / "point1_B_x8.bin"
             b_path.write_bytes(bytes(640 * 480 * 2))
             with patch("thermal_toolkit.features.serial_terminal.file_transfer.QFileDialog.getOpenFileName",
                        return_value=(str(b_path), "Binary Tables (*.bin)")):

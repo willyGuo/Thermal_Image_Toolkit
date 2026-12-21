@@ -25,7 +25,7 @@ SHADING_TARGET = f"{NUC_TARGET}/ffc_shading.bin"
 TDC_FILES = {"tdc_sensor": "DCC_value.bin", "tdc_lens": "LC_value.bin"}
 TDC_DEVICE_PATHS = {kind: f"{NUC_TARGET}/{name}" for kind, name in TDC_FILES.items()}
 SHADING_CHECKSUM = (2166136261 * pow(16777619, NUC_TABLE_BYTES, 2**32)) & 0xFFFFFFFF
-SHADING_DATA = struct.pack("<8I", 0x53434646, 1, 0x05330002, 640, 480, 7, 1,
+SHADING_DATA = struct.pack("<8I", 0x53434646, 1, 0x05330003, 640, 480, 7, 1,
                            SHADING_CHECKSUM ^ 1) + bytes(NUC_TABLE_BYTES)
 SCHEMA = [dict(key="fps", group="Liveview", value="30", min=1, max=30, step=1, apply="restart"),
           dict(key="agc_weighted_clip_limit", group="Weighted", value="2.0", min=0, max=100, step=0.1, apply="frame")]
@@ -123,7 +123,7 @@ class CfgQtTests(unittest.TestCase):
         if dpc_supported:
             tables["dpc"] = DPC_TARGET
         if nuc_supported:
-            tables["nuc_kb"] = NUC_TARGET
+            tables["nuc_kb_x8"] = NUC_TARGET
         if shading_supported:
             tables["ffc_shading"] = SHADING_TARGET
         self.response(1, dict(ok=True, protocol=1, raw_ack=True, link_session=5, device="NT533", cfg_upload=supported,
@@ -151,7 +151,7 @@ class CfgQtTests(unittest.TestCase):
     def begin(self, kind, payload):
         rid, command = self.pending_file()
         self.assertEqual(command, f"FILE BEGIN {kind} {len(payload)} {zlib.crc32(payload)}")
-        target = {**TARGETS, "dpc": DPC_TARGET, "nuc_kb": NUC_TARGET, "ffc_shading": SHADING_TARGET,
+        target = {**TARGETS, "dpc": DPC_TARGET, "nuc_kb_x8": NUC_TARGET, "ffc_shading": SHADING_TARGET,
                   **TDC_DEVICE_PATHS}[kind]
         self.response(rid, dict(ok=True, upload_id=89, chunk=256, path=target))
 
@@ -367,9 +367,9 @@ class CfgQtTests(unittest.TestCase):
     def test_nuc_sends_k_then_b_as_one_transaction(self):
         self.handshake(nuc_supported=True)
         panel = self.page.file_transfer
-        panel.type_combo.setCurrentIndex(panel.type_combo.findData("nuc_kb"))
-        k_path = Path(self.tmp.name) / "K.bin"
-        b_path = Path(self.tmp.name) / "B.bin"
+        panel.type_combo.setCurrentIndex(panel.type_combo.findData("nuc_kb_x8"))
+        k_path = Path(self.tmp.name) / "K_q7.bin"
+        b_path = Path(self.tmp.name) / "B_x8.bin"
         k = b"\x80\0" * (NUC_TABLE_BYTES // 2)
         b = b"\xff\xff" * (NUC_TABLE_BYTES // 2)
         k_path.write_bytes(k)
@@ -378,6 +378,11 @@ class CfgQtTests(unittest.TestCase):
         self.assertFalse(panel.send_btn.isEnabled())
         panel.select_b_file(k_path)
         self.assertFalse(panel.send_btn.isEnabled())
+        legacy = b_path.with_name("B.bin")
+        legacy.write_bytes(b)
+        panel.select_b_file(legacy)
+        self.assertFalse(panel.send_btn.isEnabled())
+        self.assertIn("B_x8.bin", panel.validation_label.text())
         panel.select_b_file(b_path)
         self.assertTrue(panel.send_btn.isEnabled())
         k_path.write_bytes(b"\x00\x40" + k[2:])
@@ -386,12 +391,12 @@ class CfgQtTests(unittest.TestCase):
         self.assertIn("NT533 Q7", panel.transfer_status.text())
         k_path.write_bytes(k)
         panel.send_btn.click()
-        self.begin("nuc_kb", k + b)
+        self.begin("nuc_kb_x8", k + b)
         rid = self.transfer_until_end(k + b)
         self.response(rid, dict(ok=True, completed="nuc_kb_upload", upload_id=89, path=NUC_TARGET,
                                 bytes=len(k + b), crc32=zlib.crc32(k + b), apply="loaded"))
         self.assertEqual(panel.progress.value(), 100)
-        self.assertIn("K.bin and B.bin", panel.transfer_status.text())
+        self.assertIn("K_q7.bin and B_x8.bin", panel.transfer_status.text())
         self.assertIn("Loaded into Liveview", panel.transfer_status.text())
         self.assertFalse(self.page._pending)
 
@@ -430,7 +435,7 @@ class CfgQtTests(unittest.TestCase):
             ("app_cfg", TARGETS["app_cfg"], {"tiffany_thermal.cfg": b"\xef\xbb\xbffps=25\r\n"}),
             ("isp_cfg", TARGETS["isp_cfg"], {"isp_atto640_0.cfg": b"[INFO]\r\nsensor=atto640\r\n"}),
             ("dpc", DPC_TARGET, {"dpc_table.bin": bytes(range(256)) * 64}),
-            ("nuc_kb", NUC_TARGET, {"K.bin": k, "B.bin": b}),
+            ("nuc_kb_x8", NUC_TARGET, {"K_q7.bin": k, "B_x8.bin": b}),
             ("ffc_shading", SHADING_TARGET, {"ffc_shading.bin": SHADING_DATA}),
             ("tdc_sensor", TDC_DEVICE_PATHS["tdc_sensor"],
              {"DCC_value.bin": struct.pack("<f", 2.5) * (TDC_TABLE_BYTES // 4)}),
@@ -498,7 +503,7 @@ class CfgQtTests(unittest.TestCase):
         directories = []
         self.page.result_saved.connect(directories.append)
         data = b"\x80\0" * NUC_TABLE_BYTES
-        rid = self.receive_until_done("nuc_kb", NUC_TARGET, data)
+        rid = self.receive_until_done("nuc_kb_x8", NUC_TARGET, data)
         with patch("thermal_toolkit.features.serial_terminal.file_download.os.fsync",
                    side_effect=(None, OSError("disk full"))):
             self.response(rid, dict(ok=True, completed="file_download", download_id=67,

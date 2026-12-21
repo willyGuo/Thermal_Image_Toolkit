@@ -86,7 +86,7 @@ class CommandVocabularyTests(unittest.TestCase):
             self.assertEqual(command.module, module)
         self.assertEqual(decode_command("GET tdc temperatures").kind, "other")
         self.assertEqual(decode_command("HELLO").kind, "hello")
-        self.assertEqual(decode_command("FILE BEGIN nuc_kb 1228800 1").kind, "file")
+        self.assertEqual(decode_command("FILE BEGIN nuc_kb_x8 1228800 1").kind, "file")
         self.assertEqual(decode_command("  EXEC   nuc  START ").text, "EXEC nuc START")
 
     def test_liveview_tone_curve_is_read_only(self):

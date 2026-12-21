@@ -34,6 +34,7 @@ IMAGE_INPUT_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 def load_analysis_image(path, width, height, bit_depth):
     """Decode image files to native-depth grayscale; preserve RAW loading rules."""
     is_image = Path(path).suffix.lower() in IMAGE_INPUT_EXTENSIONS
+    scaled_nuc = False
     if is_image:
         pixels = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if pixels is None or pixels.size == 0:
@@ -50,10 +51,20 @@ def load_analysis_image(path, width, height, bit_depth):
         bit_depth = pixels.dtype.itemsize * 8
     else:
         pixels = load_raw(path, width, height)
+        # NT533 corrected captures are native RAW12 with three fractional bits.
+        # Keep integer counts for histogram/P1/P99 instead of shifting them away.
+        name = Path(path).name.lower()
+        scaled_nuc = name in ("corrected_nuc_x8.raw", "high_nuc_corrected_x8.raw") or (
+            name.startswith(("snapshot_", "frame_")) and name.endswith(".raw")
+            and ("_corrected_x8_raw16_" in name or "_ffc_input_x8_" in name)
+        )
+        if scaled_nuc:
+            bit_depth = 16 if pixels.max() > 32767 else 15
     return pixels, {
         "width": int(pixels.shape[1]), "height": int(pixels.shape[0]),
         "bit_depth": int(bit_depth), "value_max": (1 << bit_depth) - 1,
-        "value_name": "Gray level" if is_image else "RAW DN",
+        "value_name": "Gray level" if is_image else ("RAW ×8 (1/8 DN)" if scaled_nuc else "RAW DN"),
+        **({"counts_per_dn": 8} if scaled_nuc else {}),
         "source_type": "image" if is_image else "raw",
     }
 

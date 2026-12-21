@@ -777,7 +777,7 @@ class SerialTerminalPage(QWidget):
             dimensions = (value.get("width"), value.get("height"), value.get("sensor_bits"))
             self.nuc_supported = (
                 value.get("nuc_raw_calibration") is True
-                and "nuc_kb" in self.file_transfer.targets and dimensions[:2] == (640, 480)
+                and "nuc_kb_x8" in self.file_transfer.targets and dimensions[:2] == (640, 480)
                 and value.get("container_bits") == 16 and 1 <= self.file_transfer.chunk <= 256
             )
             self.device.set_action_supported("NUC", self.nuc_supported)

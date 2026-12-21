@@ -9,6 +9,7 @@ from thermal_toolkit.core.qt import (
 )
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
+from thermal_toolkit.features.nuc.calibration import validate_nt533_names
 from .cfg_upload import (
     CFG_KINDS, DPC_TABLE_BYTES, FFC_SHADING_BYTES, MAX_CFG_BYTES, NUC_TABLE_BYTES, read_cfg,
 )
@@ -45,7 +46,7 @@ class TableTransferPanel(CollapsibleGroupBox):
         self.type_combo.setSizeAdjustPolicy(self.type_combo.AdjustToMinimumContentsLengthWithIcon)
         for label, kind in (("Application CFG (tiffany_thermal.cfg)", "app_cfg"),
                             ("ISP CFG (isp_atto640_0.cfg)", "isp_cfg"),
-                            ("NUC K/B (K.bin + B.bin)", "nuc_kb"),
+                            ("NUC K/B (K_q7.bin + B_x8.bin)", "nuc_kb_x8"),
                             ("DPC (dpc_table.bin)", "dpc"),
                             ("FFC Shading (ffc_shading.bin)", "ffc_shading")):
             self.type_combo.addItem(label, kind)
@@ -134,14 +135,14 @@ class TableTransferPanel(CollapsibleGroupBox):
         selected = self._selected_file(kind)
         start = str(selected.parent) if selected is not None else ""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select K Table" if kind == "nuc_kb" else "Select File", start,
+            self, "Select K Table" if kind == "nuc_kb_x8" else "Select File", start,
             "Configuration (*.cfg)" if kind in CFG_KINDS else "Binary Tables (*.bin)"
         )
         if path:
             self.select_file(path)
 
     def _selected_file(self, kind):
-        if kind == "nuc_kb":
+        if kind == "nuc_kb_x8":
             return self.nuc_k_path
         if kind in TDC_UPLOAD_KINDS:
             return self.tdc_paths.get(kind)
@@ -149,7 +150,7 @@ class TableTransferPanel(CollapsibleGroupBox):
 
     def select_file(self, path):
         kind = self.type_combo.currentData()
-        if kind == "nuc_kb":
+        if kind == "nuc_kb_x8":
             self.nuc_k_path = Path(path)
         elif kind in TDC_UPLOAD_KINDS:
             self.tdc_paths[kind] = Path(path)
@@ -172,7 +173,7 @@ class TableTransferPanel(CollapsibleGroupBox):
 
     def upload_source(self):
         kind = self.type_combo.currentData()
-        if kind == "nuc_kb":
+        if kind == "nuc_kb_x8":
             return self.nuc_k_path, self.nuc_b_path
         return self._selected_file(kind)
 
@@ -184,7 +185,7 @@ class TableTransferPanel(CollapsibleGroupBox):
         self.targets = dict(capabilities.get("cfg_targets", {}))
         table_targets = capabilities.get("table_targets")
         if capabilities.get("table_upload") is True and isinstance(table_targets, dict):
-            for kind in ("nuc_kb", *SINGLE_TABLE_LABELS):
+            for kind in ("nuc_kb_x8", *SINGLE_TABLE_LABELS):
                 path = table_targets.get(kind)
                 if isinstance(path, str) and path:
                     self.targets[kind] = path
@@ -231,7 +232,7 @@ class TableTransferPanel(CollapsibleGroupBox):
     def refresh_validation(self, _index=None):
         kind = self.type_combo.currentData()
         self.type_combo.setToolTip(self.type_combo.currentText())
-        is_nuc = kind == "nuc_kb"
+        is_nuc = kind == "nuc_kb_x8"
         self.file_label.setText("K File" if is_nuc else "File")
         self.set_body_widget_visible(self.b_row, is_nuc)
         self.set_body_widget_visible(self.b_label, is_nuc)
@@ -249,14 +250,14 @@ class TableTransferPanel(CollapsibleGroupBox):
             destination = self.targets.get(kind, f"{SINGLE_TABLE_LABELS[kind]} transfer unavailable")
         else:
             directory = self.targets.get(kind)
-            destination = f"{directory}/K.bin\n{directory}/B.bin" if directory else "NUC table upload unavailable"
+            destination = f"{directory}/K_q7.bin\n{directory}/B_x8.bin" if directory else "NUC table upload unavailable"
         self.destination_label.setText(destination)
         file_placeholder = "Select a .cfg file" if kind in CFG_KINDS else "Select .bin file"
         self.file_edit.setPlaceholderText("Select K table" if is_nuc else file_placeholder)
         self._controls()
         tooltips = {
             "dpc": "Novatek SIE DPC table. The device reports when the saved table is loaded.",
-            "nuc_kb": "NT533 Q7 K gains and signed B offsets. The device reports when the saved pair is loaded.",
+            "nuc_kb_x8": "NT533 dithered Q7 K and signed B in 1/8 DN. The device reports when the saved pair is loaded.",
             "ffc_shading": "NT533 shading table with its calibration header. FFC Shading uses the current device settings.",
         }
         if kind in TDC_UPLOAD_KINDS:
@@ -310,6 +311,7 @@ class TableTransferPanel(CollapsibleGroupBox):
         try:
             if self.nuc_k_path.resolve() == self.nuc_b_path.resolve():
                 raise ValueError("Select separate files for K and B.")
+            validate_nt533_names(self.nuc_k_path, self.nuc_b_path)
             sizes = []
             for label, path in (("K", self.nuc_k_path), ("B", self.nuc_b_path)):
                 if path.suffix.lower() != ".bin" or not path.is_file():
@@ -325,6 +327,6 @@ class TableTransferPanel(CollapsibleGroupBox):
             return
         self.size_valid = True
         self.validation_label.setStyleSheet("color: #9bd3a8;")
-        self.validation_label.setText("Ready to send the K/B pair." if "nuc_kb" in self.targets
+        self.validation_label.setText("Ready to send the K/B pair." if "nuc_kb_x8" in self.targets
                                       else "Size check passed. This firmware does not offer K/B upload.")
         self._controls()

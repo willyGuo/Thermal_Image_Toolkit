@@ -4,6 +4,7 @@ from struct import iter_unpack, unpack_from
 import zlib
 
 from thermal_toolkit.features.bpr.calibration import DPC_TABLE_BYTES
+from thermal_toolkit.features.nuc.calibration import validate_nt533_names
 
 from .commands import CFG_KEYS
 from .tdc_calibration import TDC_TABLE_BYTES, TDC_UPLOAD_KINDS, validate_tdc_table
@@ -13,7 +14,7 @@ CFG_KINDS = {"app_cfg": "Application CFG", "isp_cfg": "ISP CFG"}
 APP_CFG_KEYS = {key.encode("ascii") for key in CFG_KEYS} | {
     b"sensor_gsk", b"ffc_interval_sec", b"tdc_correction", b"tdc_reference_temperature_c",
 }
-CALIBRATION_RETRY_KINDS = {"dpc", "nuc_kb", *TDC_UPLOAD_KINDS}
+CALIBRATION_RETRY_KINDS = {"dpc", "nuc_kb_x8", *TDC_UPLOAD_KINDS}
 MAX_CFG_BYTES = 2 * 1024 * 1024
 NUC_TABLE_BYTES = 640 * 480 * 2
 FFC_SHADING_HEADER_BYTES = 32
@@ -82,7 +83,7 @@ def validate_ffc_shading(data):
     if len(data) != FFC_SHADING_BYTES:
         raise ValueError(f"FFC Shading must be {FFC_SHADING_BYTES:,} bytes.")
     header = unpack_from("<8I", data)
-    if header[:6] != (0x53434646, 1, 0x05330002, 640, 480, 7) or header[6] not in (0, 1):
+    if header[:6] != (0x53434646, 1, 0x05330003, 640, 480, 7) or header[6] not in (0, 1):
         raise ValueError("Invalid NT533 FFC Shading header.")
     checksum = 2166136261
     for value in memoryview(data)[FFC_SHADING_HEADER_BYTES:]:
@@ -119,6 +120,7 @@ def read_nuc_pair(paths):
     k_path, b_path = map(Path, paths)
     if k_path.resolve() == b_path.resolve():
         raise ValueError("Select separate files for K and B.")
+    validate_nt533_names(k_path, b_path)
     payload = bytearray()
     for label, path in (("K", k_path), ("B", b_path)):
         if path.suffix.lower() != ".bin" or not path.is_file():
@@ -158,7 +160,7 @@ class FileUploadClient:
         if self.active:
             return False
         try:
-            if kind == "nuc_kb":
+            if kind == "nuc_kb_x8":
                 payload = read_nuc_pair(path)
             elif kind == "dpc":
                 payload = read_dpc(path)
@@ -216,9 +218,9 @@ class FileUploadClient:
                 return True
             if self.failure == "DPC_FORMAT_REJECTED":
                 self.failure = "Invalid Novatek SIE DPC format. The saved table was preserved."
-            elif self.failure == "NUC_GAIN_OUT_OF_RANGE" and self.kind == "nuc_kb":
+            elif self.failure == "NUC_GAIN_OUT_OF_RANGE" and self.kind == "nuc_kb_x8":
                 self.failure = "K must contain NT533 Q7 gains from 1 to 255. The saved K/B pair was preserved."
-            elif self.failure == "NUC_ENABLE_FAILED" and self.kind == "nuc_kb":
+            elif self.failure == "NUC_ENABLE_FAILED" and self.kind == "nuc_kb_x8":
                 self.failure = "K/B tables were saved and loaded. The device could not enable NUC."
             elif self.failure == "NUC_DPC_REQUIRED":
                 self.failure = "BPR must be loaded and enabled. Run Calibrate BPR first."
@@ -248,7 +250,7 @@ class FileUploadClient:
                 self._status(f"Sending file to {self.destination}\n{self.offset:,} / {len(self.data):,} bytes")
                 self._abort() if self.cancelled else self._next()
             elif self.phase == "end":
-                completed = {"dpc": "dpc_upload", "nuc_kb": "nuc_kb_upload",
+                completed = {"dpc": "dpc_upload", "nuc_kb_x8": "nuc_kb_upload",
                              "ffc_shading": "ffc_shading_upload",
                              "tdc_sensor": "tdc_table_upload", "tdc_lens": "tdc_table_upload"}.get(self.kind, "cfg_upload")
                 if (value.get("completed") != completed
@@ -273,7 +275,7 @@ class FileUploadClient:
                     next_step = next_steps[apply]
                 self.active = False
                 self.data, self.pending, self.phase = b"", "", ""
-                saved = f"K.bin and B.bin in {self.destination}" if self.kind == "nuc_kb" else self.destination
+                saved = f"K_q7.bin and B_x8.bin in {self.destination}" if self.kind == "nuc_kb_x8" else self.destination
                 self.changed(f"Saved: {saved}\n{next_step}", 100, False, False)
             elif self.phase == "abort":
                 if self._restart_after_abort:

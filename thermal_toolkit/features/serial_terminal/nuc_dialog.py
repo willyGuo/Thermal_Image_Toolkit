@@ -316,14 +316,14 @@ class NucCalibrationDialog(QDialog):
             self.low_raw = average
             self.notice.setText(f"Toolkit averaged {self._collected} low-temperature RAW frames.")
             return
-        self.notice.setText("Calculating Q7 K and B in Toolkit…")
+        self.notice.setText("Calculating dithered Q7 gain and 1/8 DN offset…")
         try:
             payload = build_nt533_nuc_pair(self.low_raw, average)
         except (ValueError, MemoryError) as exc:
             self._cancel(str(exc) or "Toolkit could not allocate memory for the K/B calculation.")
             return
         self.low_raw = None
-        self.uploader.start_payload(payload, "nuc_kb", self.chunk, require_loaded=True)
+        self.uploader.start_payload(payload, "nuc_kb_x8", self.chunk, require_loaded=True)
 
     def _upload_changed(self, message, percent, busy, cancellable):
         self._transfer_cancellable = cancellable
