@@ -214,7 +214,7 @@ class FileUploadClient:
         if not value.get("ok"):
             self.failure = str(value.get("error", "Device rejected file upload"))
             if self.failure == "CFG_INVALID_SENSOR":
-                self.failure = "Check the sensor register values and the TINT range for the selected FPS."
+                self.failure = "Check the sensor register values against the ranges reported by the device."
             if ((self.phase == "end" and self.failure == "UPLOAD_LENGTH_OR_CRC"
                     or self.phase == "data" and self.failure in ("UPLOAD_SEQUENCE_OR_SIZE", "UPLOAD_BAD_HEX"))
                     and self._retry_upload()):

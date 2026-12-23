@@ -691,7 +691,7 @@ class SerialTerminalPage(QWidget):
                 label = cmd.parameter.upper()
                 action = "read" if cmd.kind.endswith("_get") else "write"
                 self.device.sensor_rows[cmd.parameter].notice({
-                    f"INVALID_{label}_VALUE": f"Invalid {label} value. Check the range and configured FPS.",
+                    f"INVALID_{label}_VALUE": f"Invalid {label} value. Check the range shown in the field tooltip.",
                     f"SENSOR_{label}_CFG_RESTART_REQUIRED": f"Restart Liveview to load the uploaded CFG before writing {label}.",
                     f"SENSOR_{label}_CFG_SAVE_FAILED": f"Could not save {label} to CFG. Previous {label} restored.",
                     f"SENSOR_{label}_RESTORE_FAILED": f"Could not restore {label}. Restart Liveview and read again.",
