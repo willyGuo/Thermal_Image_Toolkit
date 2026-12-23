@@ -34,7 +34,16 @@ python main.py
 
 **Device Settings → Liveview → FPS** 可選擇 30 或 60 FPS。使用支援雙模式的 NT533 韌體與 ATTO640 驅動時，寫入後用 **Maintenance → Restart Liveview** 套用感測器與 USB 預覽幀率。重新連線後再開啟預覽。
 
-**Sensor & Lens** 可讀取 Sensor Temp 與 Lens Temp。支援 ATTO640 GSK 的韌體會顯示 **GSK** 列，按 **Read** 取得目前值，或在固定的 `0x` 後輸入 `016D` 再按 **Write**。範圍為 `0x0000` 至 `0x03FF`。支援儲存的韌體會在寫入並回讀驗證後，將 `sensor_gsk` 保存至 `tiffany_thermal.cfg`，供下次啟動套用。Toolkit 會在收到韌體的存檔確認後顯示成功訊息。Console 也可使用 `GET sensor gsk` 與 `SET sensor gsk 0x016D`。
+**Sensor & Lens** 可讀取 Sensor Temp 與 Lens Temp。連線後，Toolkit 依 `LIST sensor commands` 顯示 ATTO640 支援的 GSK、GFID、TINT、CINT。按 **Read** 讀取目前值，在固定的 `0x` 後輸入十六進位數字，再按 **Write**。韌體寫入、回讀驗證並確認儲存至 `tiffany_thermal.cfg` 後，Toolkit 才顯示已存檔。下次開機或重啟 Liveview 時會套用。Application CFG 中的 `off` 表示略過該欄位。
+
+| 欄位 | 輸入範圍 | Console 寫入範例 | CFG key |
+|---|---|---|---|
+| GSK | `0000–03FF` | `SET sensor gsk 0x016D` | `sensor_gsk` |
+| GFID | `0018–00DD` | `SET sensor gfid 0x00AE` | `sensor_gfid` |
+| TINT | 30 FPS 為 `000A–02D6`，60 FPS 為 `000A–05D6` | `SET sensor tint 0x0273` | `sensor_tint` |
+| CINT | `0000–0005`，對應 1–6 pF | `SET sensor cint 0x0005` | `sensor_cint` |
+
+可用 `GET sensor tint` 等指令讀回。TINT 以 PSYNC 週期計，超過 `0273` 可能降低實際幀率。切換至 30 FPS 前，請先將 TINT 調至不超過 `02D6`。
 
 - **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
 - **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 為獨立群組，提供即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。

@@ -89,6 +89,15 @@ class CommandVocabularyTests(unittest.TestCase):
         self.assertEqual(decode_command("FILE BEGIN nuc_kb_x8 1228800 1").kind, "file")
         self.assertEqual(decode_command("  EXEC   nuc  START ").text, "EXEC nuc START")
 
+    def test_atto_registers_block_controls(self):
+        for field in ("gsk", "gfid", "tint", "cint"):
+            for operation, argument in (("GET", ""), ("SET", " 0x0001")):
+                command = decode_command(f"{operation} sensor {field}{argument}")
+                self.assertEqual(command.parameter, field)
+                self.assertTrue(command.is_sensor_register and command.blocks_controls)
+        for text in ("GET sensor gain", "GET sensor tint 1", "SET sensor gfid", "GET lens cint"):
+            self.assertFalse(decode_command(text).is_sensor_register)
+
     def test_liveview_tone_curve_is_read_only(self):
         command = decode_command("GET liveview tone_curve")
         self.assertEqual(command.kind, "tone_curve")

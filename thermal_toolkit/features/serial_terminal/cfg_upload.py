@@ -6,13 +6,14 @@ import zlib
 from thermal_toolkit.features.bpr.calibration import DPC_TABLE_BYTES
 from thermal_toolkit.features.nuc.calibration import validate_nt533_names
 
-from .commands import CFG_KEYS
+from .commands import CFG_KEYS, SENSOR_REGISTERS
 from .tdc_calibration import TDC_TABLE_BYTES, TDC_UPLOAD_KINDS, validate_tdc_table
 
 CFG_KINDS = {"app_cfg": "Application CFG", "isp_cfg": "ISP CFG"}
 # Include file-only settings and legacy keys still read by the firmware.
 APP_CFG_KEYS = {key.encode("ascii") for key in CFG_KEYS} | {
-    b"sensor_gsk", b"ffc_interval_sec", b"tdc_correction", b"tdc_reference_temperature_c",
+    *(f"sensor_{name}".encode("ascii") for name in SENSOR_REGISTERS),
+    b"ffc_interval_sec", b"tdc_correction", b"tdc_reference_temperature_c",
 }
 CALIBRATION_RETRY_KINDS = {"dpc", "nuc_kb_x8", *TDC_UPLOAD_KINDS}
 MAX_CFG_BYTES = 2 * 1024 * 1024
@@ -212,6 +213,8 @@ class FileUploadClient:
             return False
         if not value.get("ok"):
             self.failure = str(value.get("error", "Device rejected file upload"))
+            if self.failure == "CFG_INVALID_SENSOR":
+                self.failure = "Check the sensor register values and the TINT range for the selected FPS."
             if ((self.phase == "end" and self.failure == "UPLOAD_LENGTH_OR_CRC"
                     or self.phase == "data" and self.failure in ("UPLOAD_SEQUENCE_OR_SIZE", "UPLOAD_BAD_HEX"))
                     and self._retry_upload()):

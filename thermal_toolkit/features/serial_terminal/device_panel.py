@@ -12,7 +12,7 @@ from thermal_toolkit.core.qt import (
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 from .commands import (
-    CFG_KEYS, GROUP_LABELS, GSK_READ_COMMAND, GSK_WRITE_COMMAND, RAW_STAGE_LABELS,
+    CFG_KEYS, GROUP_LABELS, SENSOR_REGISTERS, RAW_STAGE_LABELS,
     LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, setting_command,
 )
 
@@ -58,6 +58,112 @@ def _setting_group(item):
 
 def _is_switch(item):
     return (item["min"], item["max"], item["step"]) == (0, 1, 1)
+
+
+class SensorRegisterRow:
+    def __init__(self, name, section, grid, row, send):
+        self.name = name
+        self.section = section
+        self.send = send
+        self.supported = False
+        self.minimum, self.maximum = SENSOR_REGISTERS[name]
+        self.input = QLineEdit()
+        self.input.setAccessibleName(f"{name.upper()} hexadecimal value")
+        self.input.setPlaceholderText("----")
+        self.input.setFixedWidth(88)
+        self.input.setValidator(QRegularExpressionValidator(
+            QRegularExpression("[0-9A-Fa-f]{1,4}"), self.input
+        ))
+        prefix = QLabel("0x", self.input)
+        prefix.setAttribute(Qt.WA_TransparentForMouseEvents)
+        prefix.setStyleSheet("color: #929aa3; background: transparent;")
+        prefix_layout = QHBoxLayout(self.input)
+        prefix_layout.setContentsMargins(8, 0, 0, 0)
+        prefix_layout.addWidget(prefix)
+        prefix_layout.addStretch()
+        self.input.setTextMargins(20, 0, 0, 0)
+
+        self.label = QLabel(name.upper())
+        self.label.setBuddy(self.input)
+        self.read = QPushButton("Read")
+        self.write = QPushButton("Write")
+        self.write.setObjectName("primaryButton")
+        self.write.setToolTip(f"Apply {name.upper()} now and save it to CFG on supported firmware.")
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        grid.addWidget(self.label, row, 0)
+        grid.addWidget(self.input, row, 1, Qt.AlignLeft)
+        grid.addWidget(self.read, row, 2)
+        grid.addWidget(self.write, row, 3)
+        grid.addWidget(self.status, row + 1, 1, 1, 3)
+        self.read.clicked.connect(lambda: self.send(f"GET sensor {self.name}"))
+        self.write.clicked.connect(self._write)
+        self.input.textChanged.connect(self._input_changed)
+
+    def configure(self, commands):
+        prefix = f"SET sensor {self.name} "
+        limits = next((item[len(prefix):] for item in commands
+                       if isinstance(item, str) and item.startswith(prefix)), "")
+        self.supported = bool(limits) and f"GET sensor {self.name}" in commands
+        self.minimum, self.maximum = SENSOR_REGISTERS[self.name]
+        match = re.fullmatch(r"<0x([0-9A-Fa-f]{1,4})-0x([0-9A-Fa-f]{1,4})>", limits)
+        if match:
+            self.minimum = max(self.minimum, int(match[1], 16))
+            self.maximum = min(self.maximum, int(match[2], 16))
+        hint = f"Enter a hexadecimal value from {self.minimum:04X} to {self.maximum:04X}."
+        if self.name == "cint":
+            hint += " Codes 0 to 5 select 1 to 6 pF."
+        elif self.name == "tint":
+            hint += " PSYNC clocks. Values above 0273 can reduce the frame rate."
+        self.input.setToolTip(hint)
+        self.label.setToolTip(hint)
+        for widget in (self.label, self.input, self.read, self.write):
+            self.section.set_body_widget_visible(widget, self.supported)
+        if not self.supported:
+            self.input.clear()
+        self._input_changed()
+
+    def notice(self, text, *, error=True):
+        self.status.setStyleSheet("color: #f0b5b5;" if error else "color: #c9e2f2;")
+        self.status.setText(text)
+        self.section.set_body_widget_visible(self.status, self.supported and bool(text))
+
+    def update_value(self, value, *, notice=""):
+        if not isinstance(value, str) or not re.fullmatch(r"0[xX][0-9A-Fa-f]{4}", value):
+            self.notice(f"Invalid {self.name.upper()} readback.")
+            return
+        # A hardware read can report a code outside the allowed write range.
+        self.input.setText(value[2:].upper())
+        if self._value() is None:
+            self._input_changed()
+        else:
+            self.notice(notice, error=False)
+
+    def _value(self):
+        if self.input.hasAcceptableInput():
+            value = int(self.input.text(), 16)
+            if self.minimum <= value <= self.maximum:
+                return value
+        return None
+
+    def set_available(self, available):
+        enabled = self.supported and available
+        self.input.setEnabled(enabled)
+        self.read.setEnabled(enabled)
+        self.write.setEnabled(enabled and self._value() is not None)
+
+    def _input_changed(self):
+        value = self._value()
+        if self.name == "cint":
+            self.label.setText("CINT" if value is None else f"CINT ({value + 1} pF)")
+        invalid = self.input.text() and value is None
+        self.notice(f"Enter a value from {self.minimum:04X} to {self.maximum:04X}." if invalid else "")
+        self.write.setEnabled(self.supported and self.input.isEnabled() and value is not None)
+
+    def _write(self):
+        value = self._value()
+        if value is not None:
+            self.send(f"SET sensor {self.name} 0x{value:04X}")
 
 
 class DevicePanel(QWidget):
@@ -200,45 +306,14 @@ class DevicePanel(QWidget):
             grid.addWidget(label, row, 1)
             grid.addWidget(self._action_button("Read", command), row, 2)
 
-        self.gsk_supported = False
-        divider = QFrame()
-        divider.setFixedHeight(1)
-        divider.setStyleSheet("background-color: #424850;")
-        self.gsk_input = QLineEdit()
-        self.gsk_input.setAccessibleName("GSK hexadecimal value")
-        self.gsk_input.setToolTip("Enter a hexadecimal value from 0000 to 03FF.")
-        self.gsk_input.setPlaceholderText("----")
-        self.gsk_input.setFixedWidth(88)
-        self.gsk_input.setValidator(QRegularExpressionValidator(
-            QRegularExpression("[0-9A-Fa-f]{1,4}"), self.gsk_input
-        ))
-        prefix = QLabel("0x", self.gsk_input)
-        prefix.setAttribute(Qt.WA_TransparentForMouseEvents)
-        prefix.setStyleSheet("color: #929aa3; background: transparent;")
-        prefix_layout = QHBoxLayout(self.gsk_input)
-        prefix_layout.setContentsMargins(8, 0, 0, 0)
-        prefix_layout.addWidget(prefix)
-        prefix_layout.addStretch()
-        self.gsk_input.setTextMargins(20, 0, 0, 0)
-
-        gsk_label = QLabel("GSK")
-        gsk_label.setBuddy(self.gsk_input)
-        self.gsk_read = QPushButton("Read")
-        self.gsk_write = QPushButton("Write")
-        self.gsk_write.setObjectName("primaryButton")
-        self.gsk_write.setToolTip("Apply GSK now and save it to CFG on supported firmware.")
-        self.gsk_status = QLabel()
-        self.gsk_status.setWordWrap(True)
-        grid.addWidget(divider, 2, 0, 1, 4)
-        grid.addWidget(gsk_label, 3, 0)
-        grid.addWidget(self.gsk_input, 3, 1, Qt.AlignLeft)
-        grid.addWidget(self.gsk_read, 3, 2)
-        grid.addWidget(self.gsk_write, 3, 3)
-        grid.addWidget(self.gsk_status, 4, 1, 1, 3)
-        self._gsk_row = (divider, gsk_label, self.gsk_input, self.gsk_read, self.gsk_write)
-        self.gsk_read.clicked.connect(lambda: self.command.emit(GSK_READ_COMMAND))
-        self.gsk_write.clicked.connect(self._write_gsk)
-        self.gsk_input.textChanged.connect(self._gsk_input_changed)
+        self.sensor_divider = QFrame()
+        self.sensor_divider.setFixedHeight(1)
+        self.sensor_divider.setStyleSheet("background-color: #424850;")
+        grid.addWidget(self.sensor_divider, 2, 0, 1, 4)
+        self.sensor_rows = {
+            name: SensorRegisterRow(name, self.sensors_section, grid, 3 + 2 * i, self.command.emit)
+            for i, name in enumerate(SENSOR_REGISTERS)
+        }
 
         sections = QVBoxLayout(self)
         sections.setContentsMargins(0, 0, 4, 0)
@@ -280,9 +355,7 @@ class DevicePanel(QWidget):
         self.ready = ready
         if not ready:
             self.temperature_notice("Not read")
-            self.set_gsk_supported(False)
-            self.gsk_input.clear()
-            self.gsk_notice("")
+            self.set_sensor_commands([])
             self.control_pending = False
             for key in RUNTIME_GROUPS:
                 self.schema.pop(key, None)
@@ -310,7 +383,7 @@ class DevicePanel(QWidget):
         for command, button in self.action_buttons.items():
             if button is not self.firmware_update:
                 button.setEnabled(self.ready and not blocked and command not in self.unsupported_actions)
-        self._update_gsk_controls()
+        self._update_sensor_controls()
 
     def load_schema(self, descriptors):
         schema = {}
@@ -389,47 +462,16 @@ class DevicePanel(QWidget):
         valid = type(temperature) in (int, float) and math.isfinite(temperature)
         self.temperature_notice(f"{temperature:.4f}" if valid else "Read failed", module)
 
-    def set_gsk_supported(self, supported):
-        self.gsk_supported = supported
-        for widget in self._gsk_row:
-            self.sensors_section.set_body_widget_visible(widget, supported)
-        self.sensors_section.set_body_widget_visible(self.gsk_status, supported and bool(self.gsk_status.text()))
-        self._update_gsk_controls()
+    def set_sensor_commands(self, commands):
+        for row in self.sensor_rows.values():
+            row.configure(commands if isinstance(commands, list) else [])
+        supported = any(row.supported for row in self.sensor_rows.values())
+        self.sensors_section.set_body_widget_visible(self.sensor_divider, supported)
+        self._update_sensor_controls()
 
-    def gsk_notice(self, text, *, error=True):
-        self.gsk_status.setStyleSheet("color: #f0b5b5;" if error else "color: #c9e2f2;")
-        self.gsk_status.setText(text)
-        self.sensors_section.set_body_widget_visible(self.gsk_status, self.gsk_supported and bool(text))
-
-    def update_gsk(self, value, *, notice=""):
-        if not isinstance(value, str) or not re.fullmatch(r"0[xX][0-3][0-9A-Fa-f]{3}", value):
-            self.gsk_notice("Invalid GSK readback.")
-            return
-        self.gsk_input.setText(value[2:].upper())
-        self.gsk_notice(notice, error=False)
-
-    def _gsk_value(self):
-        if self.gsk_input.hasAcceptableInput():
-            value = int(self.gsk_input.text(), 16)
-            if value <= 0x03FF:
-                return value
-        return None
-
-    def _update_gsk_controls(self):
-        available = self.gsk_supported and self.ready and not self.capture_active and not self.control_pending
-        self.gsk_input.setEnabled(available)
-        self.gsk_read.setEnabled(available)
-        self.gsk_write.setEnabled(available and self._gsk_value() is not None)
-
-    def _gsk_input_changed(self):
-        invalid = self.gsk_input.text() and self._gsk_value() is None
-        self.gsk_notice("Enter a value from 0000 to 03FF." if invalid else "")
-        self._update_gsk_controls()
-
-    def _write_gsk(self):
-        value = self._gsk_value()
-        if value is not None:
-            self.command.emit(f"{GSK_WRITE_COMMAND} 0x{value:04X}")
+    def _update_sensor_controls(self):
+        for row in self.sensor_rows.values():
+            row.set_available(self.ready and not self.capture_active and not self.control_pending)
 
     def update_shutter(self, state):
         if state in ("open", "closed", "unknown"):

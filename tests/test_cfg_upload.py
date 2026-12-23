@@ -38,6 +38,9 @@ class CfgFileTests(unittest.TestCase):
             for kind, other, data in (
                 ("app_cfg", "isp_cfg", b"# [INFO]\n# sensor=atto640\n tdc_sensor_enable = 0\n"),
                 ("app_cfg", "isp_cfg", b"sensor_gsk=off\n"),
+                ("app_cfg", "isp_cfg", b"sensor_gfid=0xAE\n"),
+                ("app_cfg", "isp_cfg", b"sensor_tint=0x0273\n"),
+                ("app_cfg", "isp_cfg", b"sensor_cint=0x0000\n"),
                 ("isp_cfg", "app_cfg", b"\xef\xbb\xbf[INFO]\r\nsensor=os04c10\r\n; fps=30\r\n"),
                 ("isp_cfg", "app_cfg", b"[INFO]\nisp_version=0x01000200\n[NR]\nenable=1\n"),
             ):

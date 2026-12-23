@@ -25,7 +25,7 @@ from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.features.serial_terminal.file_transfer import TableTransferPanel
 from .device_panel import DevicePanel, FFC_RAW_COMMAND
 from .commands import (
-    GSK_READ_COMMAND, GSK_WRITE_COMMAND, RAW_STAGES, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
+    RAW_STAGES, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
     decode_command,
 )
 from .nuc_dialog import NucCalibrationDialog
@@ -614,8 +614,8 @@ class SerialTerminalPage(QWidget):
         self._pending[self._request_id] = (command, sent, quiet)
         if command in TEMPERATURE_COMMANDS and not quiet:
             self.device.temperature_notice("Reading...", cmd.module)
-        elif cmd.kind in ("gsk_get", "gsk_set"):
-            self.device.gsk_notice("")
+        elif cmd.is_sensor_register:
+            self.device.sensor_rows[cmd.parameter].notice("")
         if cmd.kind == "status" and cmd.module in ("system", "raw"):
             self._last_status_sent = sent
         if cmd.kind == "ffc_raw":
@@ -687,14 +687,15 @@ class SerialTerminalPage(QWidget):
             self.append_record("ERROR", f"{command}: {error}")
             if cmd.kind in ("sensor_temperature", "lens_temperature"):
                 self.device.temperature_notice("Read failed", cmd.module)
-            elif cmd.kind == "gsk_get":
-                self.device.gsk_notice("GSK read failed.")
-            elif cmd.kind == "gsk_set":
-                self.device.gsk_notice({
-                    "SENSOR_GSK_CFG_RESTART_REQUIRED": "Restart Liveview to load the uploaded CFG before writing GSK.",
-                    "SENSOR_GSK_CFG_SAVE_FAILED": "Could not save GSK to CFG. Previous GSK restored.",
-                    "SENSOR_GSK_RESTORE_FAILED": "Could not restore the previous GSK. Read to verify the current value.",
-                }.get(str(error), "GSK write failed."))
+            elif cmd.is_sensor_register:
+                label = cmd.parameter.upper()
+                action = "read" if cmd.kind.endswith("_get") else "write"
+                self.device.sensor_rows[cmd.parameter].notice({
+                    f"INVALID_{label}_VALUE": f"Invalid {label} value. Check the range and configured FPS.",
+                    f"SENSOR_{label}_CFG_RESTART_REQUIRED": f"Restart Liveview to load the uploaded CFG before writing {label}.",
+                    f"SENSOR_{label}_CFG_SAVE_FAILED": f"Could not save {label} to CFG. Previous {label} restored.",
+                    f"SENSOR_{label}_RESTORE_FAILED": f"Could not restore {label}. Restart Liveview and read again.",
+                }.get(str(error), f"{label} {action} failed."))
             if cmd.kind == "ffc_raw":
                 self._ffc_raw_request = None
                 self.device.capture_status.setText(f"FFC RAW capture failed. {error}")
@@ -807,12 +808,7 @@ class SerialTerminalPage(QWidget):
             self.send_command("GET system status", quiet=True)
             self.send_command(SENSOR_COMMAND_LIST, quiet=True)
         elif command == SENSOR_COMMAND_LIST:
-            commands = value.get("commands")
-            self.device.set_gsk_supported(
-                isinstance(commands, list) and GSK_READ_COMMAND in commands and any(
-                    isinstance(item, str) and item.startswith(GSK_WRITE_COMMAND + " ") for item in commands
-                )
-            )
+            self.device.set_sensor_commands(value.get("commands"))
         elif cmd.kind == "list_settings" and cmd.module == "system":
             self.device.load_schema(value["settings"])
             self.device.set_ready(True)
@@ -833,12 +829,13 @@ class SerialTerminalPage(QWidget):
             self.send_command("GET system status", quiet=True)
         elif cmd.kind in ("sensor_temperature", "lens_temperature"):
             self.device.update_temperature(cmd.module, value)
-        elif cmd.kind == "gsk_get":
-            self.device.update_gsk(value.get("value"))
-        elif cmd.kind == "gsk_set":
-            notice = ("GSK applied and saved to CFG." if value.get("persistent") is True
-                      else "GSK applied. CFG save was not confirmed.")
-            self.device.update_gsk(value.get("value"), notice=notice)
+        elif cmd.is_sensor_register:
+            label = cmd.parameter.upper()
+            notice = ""
+            if cmd.kind.endswith("_set"):
+                notice = (f"{label} applied and saved to CFG." if value.get("persistent") is True
+                          else f"{label} applied. CFG save was not confirmed.")
+            self.device.sensor_rows[cmd.parameter].update_value(value.get("value"), notice=notice)
         elif cmd.kind == "gamma_get":
             self.device.update_gamma(str(value.get("value")) == "1")
         elif cmd.kind == "shutter_get":
@@ -1133,8 +1130,11 @@ class SerialTerminalPage(QWidget):
                     self.send_command("GET system status", quiet=True)
                 elif cmd.kind in ("sensor_temperature", "lens_temperature"):
                     self.device.temperature_notice("Read timed out", cmd.module)
-                elif cmd.kind in ("gsk_get", "gsk_set"):
-                    self.device.gsk_notice("GSK read timed out." if cmd.kind == "gsk_get" else "GSK write timed out. Read to verify.")
+                elif cmd.is_sensor_register:
+                    label = cmd.parameter.upper()
+                    self.device.sensor_rows[cmd.parameter].notice(
+                        f"{label} read timed out." if cmd.kind.endswith("_get") else f"{label} write timed out. Read to verify."
+                    )
         self._sync_control_pending()
         capture_pending = self.device.capture_active or self.bpr_dialog.capture_request is not None
         if self._protocol_ready and capture_pending and now - self._last_capture_rx > 20:

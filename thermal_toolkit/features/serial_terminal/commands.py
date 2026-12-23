@@ -54,8 +54,13 @@ SENSOR_TEMPERATURE_COMMAND = "GET sensor temperature"
 LENS_TEMPERATURE_COMMAND = "GET lens temperature"
 TEMPERATURE_COMMANDS = (SENSOR_TEMPERATURE_COMMAND, LENS_TEMPERATURE_COMMAND)
 SENSOR_COMMAND_LIST = "LIST sensor commands"
-GSK_READ_COMMAND = "GET sensor gsk"
-GSK_WRITE_COMMAND = "SET sensor gsk"
+# Writable limits for ATTO640D-04. LIST sensor commands narrows TINT by mode.
+SENSOR_REGISTERS = {
+    "gsk": (0, 0x03FF),
+    "gfid": (0x18, 0xDD),
+    "tint": (10, 0x05D6),
+    "cint": (0, 5),
+}
 
 # Module operation, semantic kind, argument count.
 EXEC_OPERATIONS = (
@@ -95,8 +100,12 @@ class Command:
         return 10
 
     @property
+    def is_sensor_register(self):
+        return self.module == "sensor" and self.parameter in SENSOR_REGISTERS
+
+    @property
     def blocks_controls(self):
-        return self.kind in {"cfg_set", "gamma_set", "shutter_set", "gsk_get", "gsk_set", "sensor_temperature",
+        return self.is_sensor_register or self.kind in {"cfg_set", "gamma_set", "shutter_set", "sensor_temperature",
                              "lens_temperature", "ffc", "ffc_raw", "restart", "dfu", "file", "tdc_capture", "tdc_reload"} or self.kind.startswith("nuc_")
 
 
@@ -136,8 +145,8 @@ def decode_command(text):
                 return Command(clean, "status", module, parameter)
             if action == "GET" and module in ("sensor", "lens") and parameter == "temperature":
                 return Command(clean, f"{module}_temperature", module, parameter)
-            if (module, parameter) == ("sensor", "gsk"):
-                return Command(clean, f"gsk_{action.lower()}", module, parameter)
+            if module == "sensor" and parameter in SENSOR_REGISTERS:
+                return Command(clean, f"{parameter}_{action.lower()}", module, parameter)
     if words and words[0] == "EXEC":
         for operation, kind, minimum, maximum in EXEC_OPERATIONS:
             prefix = ["EXEC", *operation.split()]

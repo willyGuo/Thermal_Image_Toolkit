@@ -1119,63 +1119,114 @@ class QtProtocolTests(unittest.TestCase):
         self.handshake()
         for command in ("GET sensor temperature", "GET lens temperature"):
             self.assertFalse(self.page.device.action_buttons[command].isEnabled())
-        self.assertTrue(self.page.device.gsk_input.isHidden())
+        self.assertTrue(self.page.device.sensor_rows["gsk"].input.isHidden())
 
     def test_gsk_row_reads_writes_and_preserves_input_on_failure(self):
         self.handshake(sensor_commands=("GET sensor gsk", "SET sensor gsk <0x0000-0x03FF>"))
         p = self.page
         device = p.device
         self.assertIn("Sensor & Lens", device.sensors_section.title().replace("&&", "&"))
-        self.assertFalse(device.gsk_input.isHidden())
-        self.assertFalse(device.gsk_write.isEnabled())
+        row = device.sensor_rows["gsk"]
+        self.assertTrue(all(device.sensor_rows[name].input.isHidden() for name in ("gfid", "tint", "cint")))
+        self.assertFalse(row.input.isHidden())
+        self.assertFalse(row.write.isEnabled())
 
-        device.gsk_read.click()
+        row.read.click()
         self.assertEqual(p.port.writes[-1], b"@5 GET sensor gsk\r\n")
-        self.assertFalse(device.gsk_input.isEnabled())
+        self.assertFalse(row.input.isEnabled())
         self.response(5, dict(ok=True, value="0x016d"))
-        self.assertEqual(device.gsk_input.text(), "016D")
+        self.assertEqual(row.input.text(), "016D")
 
-        device.gsk_input.setText("0400")
-        self.assertFalse(device.gsk_write.isEnabled())
-        self.assertIn("03FF", device.gsk_status.text())
-        device.gsk_input.setText("2ab")
-        device.gsk_write.click()
+        row.input.setText("0400")
+        self.assertFalse(row.write.isEnabled())
+        self.assertIn("03FF", row.status.text())
+        row.input.setText("2ab")
+        row.write.click()
         self.assertEqual(p.port.writes[-1], b"@6 SET sensor gsk 0x02AB\r\n")
         self.response(6, dict(ok=False, error="SENSOR_GSK_WRITE_FAILED"))
-        self.assertEqual(device.gsk_input.text(), "2ab")
-        self.assertIn("write failed", device.gsk_status.text())
+        self.assertEqual(row.input.text(), "2ab")
+        self.assertIn("write failed", row.status.text())
 
-        device.gsk_write.click()
+        row.write.click()
         self.response(7, dict(ok=False, error="SENSOR_GSK_CFG_SAVE_FAILED"))
-        self.assertEqual(device.gsk_input.text(), "2ab")
-        self.assertIn("Previous GSK restored", device.gsk_status.text())
+        self.assertEqual(row.input.text(), "2ab")
+        self.assertIn("Previous GSK restored", row.status.text())
 
-        device.gsk_write.click()
+        row.write.click()
         self.response(8, dict(ok=True, value="0x02AB", apply="immediate", persistent=True))
-        self.assertEqual(device.gsk_input.text(), "02AB")
-        self.assertIn("saved to CFG", device.gsk_status.text())
+        self.assertEqual(row.input.text(), "02AB")
+        self.assertIn("saved to CFG", row.status.text())
 
-        device.gsk_write.click()
+        row.write.click()
         self.response(9, dict(ok=True, value="0x02AB", apply="runtime_only", persistent=False))
-        self.assertIn("CFG save was not confirmed", device.gsk_status.text())
+        self.assertIn("CFG save was not confirmed", row.status.text())
 
-        device.gsk_read.click()
+        row.read.click()
         command, sent, quiet = p._pending[10]
         p._pending[10] = (command, sent - 11, quiet)
         p._check_timeouts()
-        self.assertIn("timed out", device.gsk_status.text())
-        self.assertTrue(device.gsk_read.isEnabled())
+        self.assertIn("timed out", row.status.text())
+        self.assertTrue(row.read.isEnabled())
 
         device.sensors_section.set_expanded(False)
         p.disconnect_port()
         device.sensors_section.set_expanded(True)
-        self.assertTrue(device.gsk_input.isHidden())
-        self.assertEqual(device.gsk_input.text(), "")
+        self.assertTrue(row.input.isHidden())
+        self.assertEqual(row.input.text(), "")
+
+    def test_atto_registers_use_independent_values_and_report_persistence(self):
+        fields = (("gfid", "0018", "00DD", "00AE", "00DE"),
+                  ("tint", "000A", "02D6", "0273", "02D7"),
+                  ("cint", "0000", "0005", "0005", "0006"))
+        commands = [command for name, low, high, *_ in fields
+                    for command in (f"GET sensor {name}", f"SET sensor {name} <0x{low}-0x{high}>")]
+        self.handshake(sensor_commands=commands)
+        device = self.page.device
+        rows = device.sensor_rows
+        self.assertTrue(rows["gsk"].input.isHidden())
+        request = 5
+        for name, low, high, hardware, invalid in fields:
+            row = rows[name]
+            self.assertFalse(row.input.isHidden())
+            row.read.click()
+            self.assertTrue(all(not item.read.isEnabled() for item in rows.values()))
+            self.assertEqual(self.page.port.writes[-1], f"@{request} GET sensor {name}\r\n".encode())
+            self.response(request, dict(ok=True, value="0x" + hardware, persistent=False))
+            request += 1
+            self.assertEqual(row.input.text(), hardware)
+            row.input.setText(invalid)
+            self.assertFalse(row.write.isEnabled())
+            self.assertIn(high, row.status.text())
+            row.input.setText(low)
+            self.assertTrue(row.write.isEnabled())
+            row.write.click()
+            self.assertEqual(self.page.port.writes[-1], f"@{request} SET sensor {name} 0x{low}\r\n".encode())
+            self.response(request, dict(ok=False, error=f"SENSOR_{name.upper()}_CFG_SAVE_FAILED"))
+            request += 1
+            self.assertIn(f"Previous {name.upper()} restored", row.status.text())
+            self.assertEqual(row.input.text(), low)
+            row.write.click()
+            self.response(request, dict(ok=True, value="0x" + low, persistent=True))
+            self.assertIn("saved to CFG", row.status.text())
+            request += 1
+        self.assertEqual(rows["cint"].label.text(), "CINT (1 pF)")
+        self.assertEqual([rows[name].input.text() for name, *_ in fields], ["0018", "000A", "0000"])
+        device.set_capture_active(True)
+        self.assertTrue(all(not row.write.isEnabled() for row in rows.values()))
+        device.set_capture_active(False)
+        device.set_sensor_commands(["GET sensor tint", "SET sensor tint <0x000A-0x05D6>", "GET sensor cint"])
+        self.assertTrue(rows["cint"].input.isHidden())
+        rows["tint"].input.setText("05D6")
+        self.assertTrue(rows["tint"].write.isEnabled())
+        rows["tint"].input.setText("0009")
+        self.assertFalse(rows["tint"].write.isEnabled())
+        self.page.disconnect_port()
+        self.assertTrue(all(row.input.isHidden() and not row.input.text() for row in rows.values()))
 
     def test_console_settings_runtime_reads_and_filtered_lists(self):
         self.handshake(initial_status={"gamma": False, "shutter": "open"})
         p = self.page
-        self.assertTrue(p.device.gsk_input.isHidden())
+        self.assertTrue(p.device.sensor_rows["gsk"].input.isHidden())
         self.assertEqual(p.port.writes[:3], [b"@1 HELLO\r\n", b"@2 LIST system settings\r\n", b"@3 GET system status\r\n"])
         p.message_edit.setText("GET weighted_mapping clip_limit")
         p.send_message()
