@@ -6,24 +6,22 @@ from threading import Thread
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QLayout, QPushButton, QVBoxLayout
 
-from thermal_toolkit.core.constants import BPR_BLACKBODY_TEMPERATURE_RANGE
+from thermal_toolkit.core.constants import BPR_AVERAGE_FRAME_RANGE, BPR_BLACKBODY_TEMPERATURE_RANGE
 from thermal_toolkit.core.paths import unique_result_dir
 from thermal_toolkit.core.settings import default_toolkit_settings, validated_terminal_bpr_calibration
-from thermal_toolkit.features.bpr.calibration_run import run_calibration
-from thermal_toolkit.ui.widgets.inputs import FocusWheelDoubleSpinBox, bad_pixel_parameter_fields
+from thermal_toolkit.features.bpr.calibration_run import run_static_calibration
+from thermal_toolkit.ui.widgets.inputs import FocusWheelDoubleSpinBox, FocusWheelSpinBox, static_bpr_parameter_fields
 from thermal_toolkit.ui.widgets.operation_result import OperationResultBanner
 from .calibration_parameters import CalibrationParameters
 
-BPR_FRAME_COUNT = 12
 
-
-def capture_inputs(directory, request_id, session_id, width, height):
+def capture_inputs(directory, request_id, session_id, width, height, count):
     """Return exactly the frames committed by the RAW writer for this point."""
     directory = Path(directory)
     records = [json.loads(line) for line in
                (directory / "frames.jsonl").read_text(encoding="utf-8").splitlines()]
     records.sort(key=lambda record: record["frame_index"])
-    if len(records) != BPR_FRAME_COUNT or any(
+    if len(records) != count or any(
         record.get("frame_index") != index or record.get("request_id") != request_id or
         record.get("session_id") != session_id or record.get("stage") != "original" or
         record.get("kind") != "recording" or
@@ -86,8 +84,11 @@ class BprCalibrationDialog(QDialog):
             field = FocusWheelDoubleSpinBox()
             field.setRange(*BPR_BLACKBODY_TEMPERATURE_RANGE)
             temperature_fields.append((key, label, field))
+        frames = FocusWheelSpinBox()
+        frames.setRange(*BPR_AVERAGE_FRAME_RANGE)
         self.parameters = CalibrationParameters(
-            "BPR", [*temperature_fields, *bad_pixel_parameter_fields()],
+            "BPR", [("average_frames", "Average Frames per Point", frames),
+                    *temperature_fields, *static_bpr_parameter_fields()],
             validated_terminal_bpr_calibration(params), save_params, validate=self.validate_parameters,
         )
         layout.addWidget(self.parameters)
@@ -122,8 +123,8 @@ class BprCalibrationDialog(QDialog):
 
     @staticmethod
     def validate_parameters(values):
-        if values["window"] % 2 == 0:
-            return "DC neighbourhood width must be odd."
+        if values["dead_dn"] >= values["saturated_dn"]:
+            return "Saturated threshold must be greater than the dead threshold."
         if values["temperature_a"] >= values["temperature_b"]:
             return "Blackbody High must be greater than Blackbody Low."
         return ""
@@ -137,7 +138,8 @@ class BprCalibrationDialog(QDialog):
         self.parameters.setEnabled(self.phase in ("", "confirm"))
         if self.phase == "confirm":
             self.instruction.setText(
-                "Start Liveview, open the shutter, and enter the blackbody temperatures below."
+                "Start Liveview with the shutter open. This updates only the BPR table. "
+                "When switching from the old method, run Calibrate NUC + BPR first."
             )
             self.capture_button.setText("Start Calibration")
         elif ready:
@@ -145,12 +147,12 @@ class BprCalibrationDialog(QDialog):
             temperature = self._capture_params[temperature_key]
             self.instruction.setText(
                 f"Fill the image with the {self.phase.upper()} blackbody at {temperature:g} °C. "
-                f"Wait until stable, then capture {BPR_FRAME_COUNT} RAW frames."
+                f"Wait until stable, then capture {self._frame_count} RAW frames."
             )
             self.capture_button.setText(f"Capture {self.phase.title()}")
         else:
             self.instruction.setText({
-                "processing": "Running DC Level, Responsivity and NETD on the PC.",
+                "processing": "Calculating the static mask and comparing the previous method…",
                 "upload": "Sending dpc_table.bin to the device.",
             }.get(self.phase, ""))
         self.instruction.setVisible(bool(self.instruction.text()))
@@ -171,14 +173,15 @@ class BprCalibrationDialog(QDialog):
             if parameters is None:
                 return
             self._capture_params = parameters
+            self._frame_count = parameters["average_frames"]
             self.phase = "low"
             self.state_changed.emit()
             return
-        self.capture_request = self.start_capture(BPR_FRAME_COUNT)
+        self.capture_request = self.start_capture(self._frame_count)
         if self.capture_request is None:
             self.notice.setText("Could not queue RAW capture. Check the COM connection.")
         else:
-            self.notice.setText(f"Receiving {self.phase.upper()} RAW: 0 / {BPR_FRAME_COUNT}")
+            self.notice.setText(f"Receiving {self.phase.upper()} RAW: 0 / {self._frame_count}")
         self.state_changed.emit()
 
     def capture_failed(self, request_id, error):
@@ -196,14 +199,13 @@ class BprCalibrationDialog(QDialog):
             return
         if value.get("active"):
             if not self.cancelling:
-                self.notice.setText(f"Receiving {self.phase.upper()} RAW: {value.get('saved', 0)} / {BPR_FRAME_COUNT}")
+                self.notice.setText(f"Receiving {self.phase.upper()} RAW: {value.get('saved', 0)} / {self._frame_count}")
         elif self.cancelling or not self.recording_complete(value):
             self.capture_failed(request_id, value.get("pc_error") or value.get("reason") or "RAW capture incomplete.")
 
-    @staticmethod
-    def recording_complete(value):
+    def recording_complete(self, value):
         return (
-            value.get("target") == value.get("saved") == BPR_FRAME_COUNT
+            value.get("target") == value.get("saved") == self._frame_count
             and not value.get("pc_error")
             and value.get("reason") == "requested image count reached"
         )
@@ -222,13 +224,13 @@ class BprCalibrationDialog(QDialog):
         if self.phase == "low":
             self.low = point
             self.phase = "high"
-            self.notice.setText(f"LOW saved: {BPR_FRAME_COUNT} / {BPR_FRAME_COUNT}.")
+            self.notice.setText(f"LOW saved: {self._frame_count} / {self._frame_count}.")
             self.state_changed.emit()
             return
         self.phase = "processing"
-        self.notice.setText(f"HIGH saved: {BPR_FRAME_COUNT} / {BPR_FRAME_COUNT}.")
+        self.notice.setText(f"HIGH saved: {self._frame_count} / {self._frame_count}.")
         self.state_changed.emit()
-        params = dict(self._capture_params, dc=True, response=True, netd=True)
+        params = self._capture_params
         self.worker = Thread(
             target=self.process, args=(self.low, point, self.dimensions, params, self.output_root()),
             name="Virtual COM BPR calibration", daemon=True,
@@ -238,10 +240,10 @@ class BprCalibrationDialog(QDialog):
     def process(self, low, high, dimensions, params, output_root):
         try:
             width, height, sensor_bits = dimensions
-            low_files = capture_inputs(*low, width, height)
-            high_files = capture_inputs(*high, width, height)
-            out, _, _, metadata, _, _ = run_calibration(
-                low_files[0], high_files[0], low_files, width, height,
+            low_files = capture_inputs(*low, width, height, params["average_frames"])
+            high_files = capture_inputs(*high, width, height, params["average_frames"])
+            out, _, _, metadata, _, _ = run_static_calibration(
+                low_files, high_files, width, height,
                 (1 << sensor_bits) - 1, params,
                 lambda: unique_result_dir(output_root, "bad_pixel_calibration"),
             )
@@ -256,7 +258,8 @@ class BprCalibrationDialog(QDialog):
             return
         out, metadata = result
         self.parent().result_saved.emit(str(out))
-        self.parent().append_record("BPR", f"{metadata['union_count']:,} bad pixels. Results saved to {out}")
+        self._result_summary = f"{metadata['union_count']:,} static bad pixels. "
+        self.parent().append_record("BPR", self._result_summary + f"Results saved to {out}")
         if not metadata["dpc_table_generated"]:
             self.finish(metadata["dpc_table_skip_reason"])
             return
@@ -279,7 +282,7 @@ class BprCalibrationDialog(QDialog):
         else:
             self.finish(message)
             if percent == 100:
-                self.result_banner.show_success("BPR Calibration Successful", message)
+                self.result_banner.show_success("BPR Calibration Successful", self._result_summary + message)
 
     def finish(self, message):
         self.phase = ""

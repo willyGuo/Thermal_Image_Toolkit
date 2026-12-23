@@ -5,16 +5,29 @@
     "netd_sigma": 5.0,
     "window": 9
   },
+  "static_bad_pixel_calibration": {
+    "dead_dn": 25,
+    "saturated_dn": 4070,
+    "response_low_percent": 70.0,
+    "response_high_percent": 140.0,
+    "noise_factor": 4.5
+  },
   "terminal_bpr_calibration": {
     "dc_sigma": 5.0,
     "response_percent": 5.0,
     "netd_sigma": 5.0,
     "window": 9,
+    "dead_dn": 25,
+    "saturated_dn": 4070,
+    "response_low_percent": 70.0,
+    "response_high_percent": 140.0,
+    "noise_factor": 4.5,
+    "average_frames": 32,
     "temperature_a": 25.0,
     "temperature_b": 50.0
   },
   "terminal_nuc_calibration": {
-    "average_frames": 4
+    "average_frames": 32
   },
   "terminal_firmware_folder": "D:\\01_Project\\02_Loewe\\03_Novatek\\04_Develop\\03_VM\\ShareFolder\\Novatek_533\\dfu_nt98533 燒錄程式\\dfu_image",
   "weighted_mapping": {

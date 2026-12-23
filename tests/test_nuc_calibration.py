@@ -11,12 +11,55 @@ import numpy as np
 from thermal_toolkit.core.qt import QApplication, QFormLayout, QStackedWidget, QWidget
 from thermal_toolkit.features.nuc.calibration import (
     apply_novatek_nuc, build_novatek_nuc_tables, build_nt533_nuc_pair, apply_nt533_nuc_x8,
+    build_masked_nt533_nuc_pair,
 )
 from thermal_toolkit.features.nuc.calculation_page import NucCalculationPageMixin
 from thermal_toolkit.io.raw import load_analysis_image
 
 
 class NucTablesTests(unittest.TestCase):
+    def test_nt533_mask_excludes_bad_pixels_from_gain_and_midpoint(self):
+        mask = np.ones((480, 640), dtype=bool)
+        mask.flat[:2] = False
+        low = np.full(mask.shape, 65535, dtype="<u2")
+        high = np.zeros_like(low)
+        low.flat[:2] = [1000, 1200]
+        high.flat[:2] = [1150, 1450]
+        pair = build_nt533_nuc_pair(low.tobytes(), high.tobytes(), bad_pixel_mask=mask)
+        k = np.frombuffer(pair, "<u2", count=low.size)
+        b = np.frombuffer(pair, "<i2", offset=low.nbytes)
+        self.assertIn(k[0], (170, 171))
+        self.assertIn(k[1], (102, 103))
+        np.testing.assert_array_equal((np.array([1075, 1325]) * k[:2] >> 4) + b[:2], 1200 * 8)
+        self.assertTrue(np.all(k[2:] == 128))
+        self.assertTrue(np.all(b[2:] == 0))
+        mask[:] = True
+        with self.assertRaisesRegex(ValueError, "No usable pixels"):
+            build_nt533_nuc_pair(low.tobytes(), high.tobytes(), bad_pixel_mask=mask)
+
+    def test_nt533_single_frame_mask_preserves_correctable_dc_and_excludes_invalid_slopes(self):
+        low = np.full((480, 640), 1000, dtype="<u2")
+        high = low + 100
+        low[0, 0], high[0, 0] = 1900, 2000  # DC only
+        high[0, 20] = 1010  # would overflow Q7
+        high[0, 40] = 1000
+        high[0, 60] = 900
+        pair, count = build_masked_nt533_nuc_pair(low.tobytes(), high.tobytes(), None, {})
+        self.assertEqual(count, 3)
+        offsets = np.frombuffer(pair, "<i2", offset=low.nbytes)
+        self.assertEqual(offsets[0], -7200)  # correct the stable offset with NUC
+        np.testing.assert_array_equal(offsets[[20, 40, 60]], 0)
+        np.testing.assert_array_equal(np.frombuffer(pair, "<u2", count=low.size)[[20, 40, 60]], 128)
+        with self.assertRaisesRegex(ValueError, "Median response is zero"):
+            build_masked_nt533_nuc_pair(low.tobytes(), low.tobytes(), None, {})
+
+    def test_joint_calibration_rejects_dpc_overflow_without_truncating(self):
+        low = np.full((480, 640), 1000, dtype="<u2")
+        high = low + 100
+        high[::8, ::8] = 1000  # 4,800 zero-response points
+        with self.assertRaisesRegex(ValueError, "4,095"):
+            build_masked_nt533_nuc_pair(low, high, np.ones_like(low), {}, include_bpr=True)
+
     def test_nt533_q7_compensates_at_each_pixel_midpoint(self):
         # Mean response is 501.5 DN. The first pixel's ideal gain is 1.003
         # and offset is -6. Both adjacent integers must occur in each group.

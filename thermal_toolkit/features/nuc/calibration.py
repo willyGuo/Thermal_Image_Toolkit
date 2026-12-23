@@ -3,6 +3,8 @@
 import numpy as np
 import os
 from thermal_toolkit.core.constants import NOVATEK_NUC_GAIN_SHIFT
+from thermal_toolkit.features.bpr.calibration import encode_dpc_table
+from thermal_toolkit.features.bpr.static_calibration import static_bad_pixels
 
 
 NT533_K_NAME = "K_q7.bin"
@@ -17,22 +19,54 @@ def validate_nt533_names(k_path, b_path):
         raise ValueError("Select NT533 K_q7.bin and B_x8.bin. Recalculate legacy tables before upload.")
 
 
-def build_nt533_nuc_pair(low_raw, high_raw):
-    """Generate fixed, spatially dithered Q7 gains and signed offsets in 1/8 DN."""
-    frame_bytes = 640 * 480 * 2
-    if len(low_raw) != frame_bytes or len(high_raw) != frame_bytes:
-        raise ValueError("Both averaged RAW frames must be 640 × 480, 16-bit.")
-    low = np.frombuffer(low_raw, dtype="<u2").astype(np.float64)
-    high = np.frombuffer(high_raw, dtype="<u2").astype(np.float64)
-    target_delta = high.mean() - low.mean()
+def _nt533_mean(raw):
+    # Live calibration keeps fractional means. Offline callers supply packed UINT16.
+    if isinstance(raw, np.ndarray):
+        image = np.asarray(raw, dtype=np.float64)
+    else:
+        image = np.frombuffer(raw, dtype="<u2").astype(np.float64)
+    if image.size != 640 * 480 or not np.isfinite(image).all():
+        raise ValueError("Both averaged RAW frames must be 640 × 480.")
+    return image.reshape(480, 640)
+
+
+def build_masked_nt533_nuc_pair(low_raw, high_raw, low_std, bpr_params, *, include_bpr=False, raw_max=4095):
+    """Build K/B and optionally append a DPC table from the exact same static mask."""
+    low, high = _nt533_mean(low_raw), _nt533_mean(high_raw)
+    if include_bpr and low_std is None:
+        raise ValueError("NUC + BPR requires at least two frames per point for temporal noise.")
+    std = None if low_std is None else np.asarray(low_std).reshape(low.shape)
+    mask = static_bad_pixels(low, high, std, bpr_params, raw_max=raw_max)["mask"]
+    payload = build_nt533_nuc_pair(low, high, bad_pixel_mask=mask)
+    if include_bpr:
+        y, x = np.nonzero(mask)
+        payload += encode_dpc_table(zip(x.tolist(), y.tolist()))
+    return payload, int(mask.sum())
+
+
+def build_nt533_nuc_pair(low_raw, high_raw, *, bad_pixel_mask=None):
+    """Dither Q7 gains and compensate at the midpoint. Masked pixels use unity K and zero B."""
+    low_image, high_image = _nt533_mean(low_raw), _nt533_mean(high_raw)
+    low, high = low_image.ravel(), high_image.ravel()
+    if bad_pixel_mask is None:
+        good = np.ones(low.size, dtype=bool)
+    else:
+        mask = np.asarray(bad_pixel_mask)
+        if mask.shape != low_image.shape or mask.dtype != np.bool_:
+            raise ValueError("NT533 bad pixel mask must be a 640 × 480 boolean image.")
+        good = ~mask.ravel()
+        if not good.any():
+            raise ValueError("No usable pixels remain after masking. Check both blackbody samples.")
+    low_mean, high_mean = low[good].mean(), high[good].mean()
+    target_delta = high_mean - low_mean
     if target_delta == 0:
         raise ValueError("Low and High have the same mean. Check the blackbody temperatures and coverage.")
     delta = high - low
-    if np.any(delta * target_delta < 0):
+    if np.any(good & (delta * target_delta < 0)):
         raise ValueError("Some pixels respond in the wrong direction. Check BPR and both blackbody samples.")
 
     # One draw per sensor coordinate, even for invalid pixels. Never re-dither live frames.
-    valid = delta != 0
+    valid = good & (delta != 0)
     ideal = np.divide(128.0 * target_delta, delta, out=np.zeros_like(delta), where=valid)
     if np.any(ideal > 255):
         raise ValueError("Calculated gain exceeds the device Q7 range. Check BPR and both blackbody samples.")
@@ -43,11 +77,11 @@ def build_nt533_nuc_pair(low_raw, high_raw):
 
     # Compute the offset AFTER the same product truncation as the SoC.
     # Retain the half-DN input midpoint and the full precision frame mean.
-    if np.any(np.maximum(low, high) * k >= 65536 * 16):
+    if np.any(good & (np.maximum(low, high) * k >= 65536 * 16)):
         raise ValueError("NT533 gain product overflows 16 bits. Use unscaled input RAW.")
     midpoint = (low + high) * 0.5
-    target_x8 = round(midpoint.mean() * NT533_SCALE)
-    if max(low.mean(), high.mean()) * NT533_SCALE > 65535:
+    target_x8 = round(midpoint[good].mean() * NT533_SCALE)
+    if max(low_mean, high_mean) * NT533_SCALE > 65535:
         raise ValueError("NT533 reference overflows 16 bits. Use unscaled input RAW.")
     b = np.where(valid, target_x8 - np.floor(midpoint * k / 16.0), 0)
     if np.any((b < -32768) | (b > 32767)):

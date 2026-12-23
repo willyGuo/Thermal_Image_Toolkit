@@ -109,7 +109,7 @@ class SerialTerminalTests(unittest.TestCase):
     def connect_calibration(self, page, **capabilities):
         page.connect_btn.click()
         hello = dict(ok=True, protocol=1, raw_ack=True, link_session=5, device="NT533",
-                     bpr_capture=True, nuc_raw_calibration=True, width=640, height=480,
+                     bpr_capture=True, nuc_raw_calibration=True, nuc_unpatched_raw=True, width=640, height=480,
                      sensor_bits=12, container_bits=16, table_upload=True,
                      table_targets={"dpc": "/mnt/userdata/thermal_op/dpc_table.bin",
                                     "nuc_kb_x8": "/mnt/userdata/thermal_op"})
@@ -155,10 +155,11 @@ class SerialTerminalTests(unittest.TestCase):
     def test_calibration_button_order_and_distinct_styles(self):
         buttons = self.page.device.action_buttons
         grid = buttons["BPR"].parentWidget().layout()
-        for row, command in enumerate(("BPR", "TDC", "NUC")):
+        commands = ("BPR", "TDC", "NUC", "NUC_BPR")
+        for row, command in enumerate(commands):
             self.assertIs(grid.itemAtPosition(row, 0).widget(), buttons[command])
-        self.assertEqual(tuple(buttons[key].objectName() for key in ("BPR", "TDC", "NUC")),
-                         ("captureButton", "tdcCalibrationButton", "startButton"))
+        self.assertEqual(tuple(buttons[key].objectName() for key in commands),
+                         ("captureButton", "tdcCalibrationButton", "startButton", "nucBprCalibrationButton"))
         for command in ("EXEC ffc RUN", "EXEC ffc SHADING", terminal.FFC_RAW_COMMAND):
             self.assertEqual(buttons[command].objectName(), self.page.device.snapshot.objectName())
         self.assertEqual(self.page.tdc_dialog.objectName(), self.page.nuc_dialog.objectName())
@@ -552,16 +553,19 @@ class SerialTerminalTests(unittest.TestCase):
                     self.assertIs(section.parentWidget(), dialog)
                     self.assertFalse(section.findChildren(QPushButton))
                     self.assertTrue(all(field.isVisible() for field in fields.values()))
-                    migrated = dict(legacy, temperature_a=25.0, temperature_b=50.0)
+                    migrated = dict(temperature_a=25.0, temperature_b=50.0, average_frames=32,
+                                    dead_dn=25, saturated_dn=4070, response_low_percent=70.,
+                                    response_high_percent=140., noise_factor=4.5)
                     self.assertEqual({key: field.value() for key, field in fields.items()}, migrated)
                     offline = ToolkitSettingsDialog(window.app_settings, window)
-                    fields["window"].setValue(10)
+                    fields["dead_dn"].setValue(4070)
                     dialog.capture_button.click()
-                    self.assertIn("must be odd", section.status.text())
+                    self.assertIn("greater than the dead", section.status.text())
                     self.assertEqual(dialog.phase, "confirm")
                     self.assertNotIn("terminal_bpr_calibration", json.loads(path.read_text(encoding="utf-8")))
-                    fields["window"].setValue(11)
-                    fields["dc_sigma"].setValue(4.5)
+                    fields["dead_dn"].setValue(26)
+                    fields["noise_factor"].setValue(4.25)
+                    fields["average_frames"].setValue(24)
                     fields["temperature_a"].setValue(31.25)
                     fields["temperature_b"].setValue(31.25)
                     dialog.capture_button.click()
@@ -573,7 +577,8 @@ class SerialTerminalTests(unittest.TestCase):
                     self.assertEqual(dialog.phase, "low")
 
                     saved = load_toolkit_settings()
-                    terminal_params = dict(migrated, window=11, dc_sigma=4.5, temperature_a=31.25, temperature_b=55.5)
+                    terminal_params = dict(migrated, **legacy, dead_dn=26, noise_factor=4.25, average_frames=24,
+                                           temperature_a=31.25, temperature_b=55.5)
                     self.assertEqual(saved["bad_pixel_calibration"], legacy)
                     self.assertEqual(saved["terminal_bpr_calibration"], terminal_params)
 
@@ -585,20 +590,22 @@ class SerialTerminalTests(unittest.TestCase):
                     self.assertEqual(saved["terminal_bpr_calibration"], terminal_params)
                     dialog.reject()
                     dialog.open_calibration((640, 480, 12))
-                    self.assertEqual({key: field.value() for key, field in fields.items()}, terminal_params)
-                    fields["window"].setValue(10)
+                    self.assertEqual(dialog.parameters.saved, terminal_params)
+                    self.assertEqual({key: field.value() for key, field in fields.items()},
+                                     {key: terminal_params[key] for key in fields})
+                    fields["dead_dn"].setValue(4070)
                     dialog.cancel_button.click()
                     self.assertFalse(dialog.isVisible())
                     self.assertEqual(load_toolkit_settings()["terminal_bpr_calibration"], terminal_params)
                     dialog.open_calibration((640, 480, 12))
-                    fields["dc_sigma"].setValue(6.5)
+                    fields["noise_factor"].setValue(5.)
                     fields["temperature_b"].setValue(57.5)
                     dialog.cancel_button.click()
                     dialog.open_calibration((640, 480, 12))
-                    self.assertEqual(fields["dc_sigma"].value(), 6.5)
+                    self.assertEqual(fields["noise_factor"].value(), 5.)
                     self.assertEqual(fields["temperature_b"].value(), 57.5)
                     self.assertEqual(load_toolkit_settings()["terminal_bpr_calibration"],
-                                     dict(terminal_params, dc_sigma=6.5, temperature_b=57.5))
+                                     dict(terminal_params, noise_factor=5., temperature_b=57.5))
                     dialog.default_button.click()
                     self.assertEqual(fields["temperature_a"].value(), 25.0)
                     self.assertEqual(fields["temperature_b"].value(), 50.0)
@@ -630,7 +637,7 @@ class SerialTerminalTests(unittest.TestCase):
                     self.assertIs(type(section), type(terminal_page.bpr_dialog.parameters))
                     self.assertFalse(section.findChildren(QPushButton))
                     self.assertTrue(field.isVisible())
-                    self.assertEqual((field.minimum(), field.value(), field.maximum()), (1, 4, 64))
+                    self.assertEqual((field.minimum(), field.value(), field.maximum()), (1, 32, 64))
 
                     general_settings = ToolkitSettingsDialog(window.app_settings, window)
                     field.lineEdit().setText("7")
@@ -643,7 +650,7 @@ class SerialTerminalTests(unittest.TestCase):
                     window.apply_toolkit_settings(general_settings.current_settings(), announce=False)
                     self.assertEqual(load_toolkit_settings()["terminal_nuc_calibration"], {"average_frames": 7})
                     self.assertEqual(field.value(), 7)
-                    denied = json.dumps({"ok": False, "error": "NUC_DPC_REQUIRED"}).encode()
+                    denied = json.dumps({"ok": False, "error": "NUC_LIVEVIEW_REQUIRED"}).encode()
                     terminal_page.port.feed(encode_frame(RESPONSE, dialog.request_id, 0, 0, denied))
 
                     field.setValue(9)

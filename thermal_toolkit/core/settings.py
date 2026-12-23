@@ -7,6 +7,9 @@ from thermal_toolkit.core.constants import (
     ACTIVE_UVC_TEMPORAL_WEIGHTS,
     BIT_DEPTH_OPTIONS,
     BPR_BLACKBODY_TEMPERATURE_RANGE,
+    BPR_AVERAGE_FRAME_RANGE,
+    DEFAULT_BPR_AVERAGE_FRAMES,
+    STATIC_BPR_DEFAULTS,
     DEFAULT_BIT_DEPTH,
     DEFAULT_BPR_BLACKBODY_TEMPERATURES,
     DEFAULT_HEIGHT,
@@ -29,7 +32,9 @@ _BPR_TEMPERATURE_DEFAULTS = dict(zip(("temperature_a", "temperature_b"), DEFAULT
 def default_toolkit_settings():
     return {
         "bad_pixel_calibration": dict(_BAD_PIXEL_DEFAULTS),
-        "terminal_bpr_calibration": dict(_BAD_PIXEL_DEFAULTS, **_BPR_TEMPERATURE_DEFAULTS),
+        "static_bad_pixel_calibration": dict(STATIC_BPR_DEFAULTS),
+        "terminal_bpr_calibration": dict(_BAD_PIXEL_DEFAULTS, **_BPR_TEMPERATURE_DEFAULTS,
+                                         **STATIC_BPR_DEFAULTS, average_frames=DEFAULT_BPR_AVERAGE_FRAMES),
         "terminal_nuc_calibration": {"average_frames": DEFAULT_NUC_AVERAGE_FRAMES},
         "terminal_firmware_folder": "",
         "weighted_mapping": default_weighted_aci_settings(),
@@ -78,10 +83,35 @@ def _validated_bad_pixel_calibration(bad_pixel):
     return result
 
 
+def _validated_static_bpr(parameters):
+    if not isinstance(parameters, dict):
+        parameters = {}
+    result = dict(STATIC_BPR_DEFAULTS)
+    for key, (low, high) in {
+        "dead_dn": (0, 4094), "saturated_dn": (1, 4095),
+        "response_low_percent": (0.01, 100), "response_high_percent": (100, 1000),
+        "noise_factor": (0.01, 100),
+    }.items():
+        value = parameters.get(key)
+        if type(value) in (int, float) and low <= value <= high:
+            result[key] = int(value) if key.endswith("_dn") else round(value, 2)
+    if result["dead_dn"] >= result["saturated_dn"]:
+        for key in ("dead_dn", "saturated_dn"):
+            result[key] = STATIC_BPR_DEFAULTS[key]
+    return result
+
+
 def validated_terminal_bpr_calibration(parameters):
     if not isinstance(parameters, dict):
         parameters = {}
+    # Old local detector thresholds only affect the comparison in the report.
     result = _validated_bad_pixel_calibration(parameters)
+    result.update(_validated_static_bpr(parameters))
+    frames = parameters.get("average_frames")
+    result["average_frames"] = (
+        frames if type(frames) is int and BPR_AVERAGE_FRAME_RANGE[0] <= frames <= BPR_AVERAGE_FRAME_RANGE[1]
+        else DEFAULT_BPR_AVERAGE_FRAMES
+    )
     for key, default in _BPR_TEMPERATURE_DEFAULTS.items():
         try:
             value = float(parameters.get(key, default))
@@ -102,6 +132,7 @@ def validated_toolkit_settings(settings):
     result = default_toolkit_settings()
     bad_pixel = _validated_bad_pixel_calibration(settings.get("bad_pixel_calibration"))
     result["bad_pixel_calibration"] = bad_pixel
+    result["static_bad_pixel_calibration"] = _validated_static_bpr(settings.get("static_bad_pixel_calibration"))
     result["terminal_bpr_calibration"] = validated_terminal_bpr_calibration(
         settings.get("terminal_bpr_calibration", bad_pixel)
     )

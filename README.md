@@ -57,7 +57,31 @@ python main.py
 
 RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/<timestamp>/`，包含 RAW、`manifest.json` 與每檔 metadata 的 `frames.jsonl`。底部的 **Open Last Result Folder** 會開啟最近成功收到 RAW 的資料夾；只連線或讀設定不會建立結果資料夾。
 
-開啟 **Calibration → Calibrate NUC**，在子視窗的 **NUC Parameters** 設定 **Average Frames per Point**（1～64，預設 4）。按 **Start Calibration** 時，Toolkit 保存畫面上的張數，低溫和高溫都用這個值。533 會確認 Liveview 與有效的 BPR 表。缺表時先做 **Calibrate BPR**，或用 **File Transfer** 還原有效 DPC 表。待黑體穩定後依序按 **Capture Low** 與 **Capture High**。533 逐張回傳原始 RAW，Toolkit 收齊張數後在記憶體中對每個溫點分別平均，再計算 Q7 K 與有號加法 B 並成對傳回 533。裝置確認已保存、載入並開啟 NUC 後，視窗顯示完成。
+**Serial Terminal → Calibration** 的三種校正方式如下。
+
+| 按鈕 | 黑體取樣 | 更新裝置上的檔案 |
+|---|---|---|
+| **Calibrate NUC + BPR** | 每個溫點各取指定張數，兩點平均圖共用同一份遮罩 | `K_q7.bin`、`B_x8.bin`、`dpc_table.bin` |
+| **Calibrate NUC** | 與聯合校正相同，遮罩只用於計算 K/B | `K_q7.bin`、`B_x8.bin` |
+| **Calibrate BPR** | 每點 2～64 張，使用兩點平均圖與 Low 逐像素時間雜訊 | `dpc_table.bin` |
+
+**第一次從舊判定切換時，建議先執行 Calibrate NUC + BPR**，同步重算 K/B 和補點表。單獨更新 BPR 可能使舊表中設為 K=128、B=0 的像素不再補點，卻仍缺少校正。日後可依需要分開更新。
+
+啟動 Liveview，開啟 **Calibrate NUC + BPR** 或 **Calibrate NUC**，在 **NUC Parameters** 設定 **Average Frames per Point**。預設每點 32 張，保留已儲存的張數。聯合校正限 2～64 張，單獨 NUC 可選 1～64 張。只取 1 張時無法估算時間雜訊，視窗會提示略過該項。不需先做 BPR。請搭配在 `HELLO` 宣告 `nuc_unpatched_raw:true` 的韌體。按 **Start Calibration** 時，Toolkit 保存張數並固定本次使用的 **Calibrate BPR** 門檻。黑體穩定後依序按 **Capture Low** 與 **Capture High**。
+
+三種流程共用靜態 BPR。使用未補點、未經 NUC 的 Original RAW 計算 Low 和 High 平均圖，保留浮點精度。下表列出預設門檻，各項取聯集，重疊座標只算一次。
+
+| 項目 | 判定 |
+|---|---|
+| Dead / Saturated | RAW12 的 Low 平均值 ≤ 25 DN，或 High 平均值 ≥ 4070 DN。其他位深依上下限距離等比例換算。 |
+| Temporal Noise | 每個像素在全部 Low 影格的母體標準差，大於全圖這些標準差的中位數 × 4.5。 |
+| Responsivity | 每個像素的 `Δ = High − Low` 除以全圖有效反應平均值，低於 70% 或高於 140%。剛好 70% 或 140% 仍視為正常。 |
+
+全圖反應基準先排除 Dead / Saturated 與 Temporal Noise，依剩餘 Δ 的中位數判斷正負方向，再取同向、非零 Δ 的平均。中位數為零或沒有可用像素時停止校正，請檢查黑體溫差與覆蓋範圍。
+
+遮罩包含各項異常、零反應與反向反應的聯集。下列公式的 `mean` 只統計未遮罩像素，遮罩位置直接使用 `K_q7=128`、`B_x8=0`。裝置確認 K/B 已保存、載入並開啟 NUC 後，視窗顯示遮罩數量。**Calibrate NUC** 只上傳 K/B，保留 BPR 開關及 `dpc_table.bin`。若要同步更新補點座標，請選 **Calibrate NUC + BPR**。
+
+**Calibrate NUC + BPR** 需配套韌體宣告 `nuc_bpr_calibration:true`。同一次 Low／High 取樣完成後，Toolkit 將用於 K/B 的遮罩直接編成 DPC 表，以一次傳輸更新三個檔案。這會取代舊補點表，偵測到 0 點時也會寫入空表。超過 4,095 點會中止整次校正。裝置啟用 NUC 並保留 BPR 開關，若 BPR 原先關閉，需開啟後 Liveview 才會補點。
 
 NT533 使用 Q7 增益與 1/8 DN 的有號加法偏移。以 Float64 計算每個像素的理想增益 `g = 128 × (mean(High) - mean(Low)) / (High - Low)`。用 PCG64 固定種子 533 依列產生均勻亂數，依照小數部分的機率選擇相鄰整數，產生固定 K 表。例如 g 為 128.3，大約 30% 的同類像素取 129，其他取 128。每幀不需重新抽取。
 
@@ -67,9 +91,11 @@ NT533 使用 Q7 增益與 1/8 DN 的有號加法偏移。以 Float64 計算每�
 
 當 NUC 實際啟用時，Corrected 和 FFC Input 的 RAW 檔名含 `_x8_`，每 8 格代表 1 DN。Original 和 AGC Output 維持原單位。Image Algorithm Compare 會依新版檔名辨識 ×8，保留完整取樣值，使用 P1/P99 時不需先右移。
 
-開啟 **Calibration → Calibrate BPR**，在子視窗的 **BPR Parameters** 調整黑體低溫、高溫、DC σ、Responsivity 偏差百分比、NETD σ 與 DC 鄰域。高溫須高於低溫。按 **Default** 可恢復預設值。按 **Start Calibration** 或 **Cancel** 時會保存有效的參數。Serial Terminal 與離線 **Setting → Bad pixel calibration** 各使用一組參數。舊設定檔首次載入時，以既有離線設定初始化 Terminal 的參數。
+開啟 **Calibration → Calibrate BPR**，在 **BPR Parameters** 調整張數、低溫（預設 25 °C）、高溫（預設 50 °C）、RAW12 上下限、反應度下限／上限與時間雜訊倍數。按 **Default** 恢復預設值。單獨 BPR 的張數預設為每點 32 張，和 NUC 的張數分開保存。三種流程共用此處的溫度及門檻，離線 **Setting → Bad pixel calibration** 另存一組。
 
-連上支援 BPR 擷取的 533 韌體後，可在 **Calibration** 按 **Calibrate BPR**。先按 **Start Calibration** 確認，再於黑體穩定後依設定的黑體溫度依序擷取 Low（預設 25 °C）及 High（預設 50 °C），各保存 12 張 Original RAW 至輸出目錄。Toolkit 用 Low 第一張、High 第一張及 Low 全部 12 張執行 DC Level、Responsivity 和 NETD，保存校正報告，再自動上傳 `dpc_table.bin`。支援即時載入的韌體會在存檔後重新載入 DPC。
+連上支援擷取的 533 韌體後，按 **Start Calibration**，待黑體穩定再依序擷取 Low 與 High。Toolkit 保存兩組 Original RAW 和報告後自動上傳 `dpc_table.bin`。0 點會取代現有表，超過 4,095 點只留報告，不上傳。支援即時載入的韌體會在存檔後重新載入 DPC。
+
+BPR 報告的 `Static mask` 工作表列出正式座標與觸發條件。`Legacy comparison` 以 Low／High 第一張和整組 Low 的標準差重算舊法 DC、局部反應度、NETD，僅供比對，結果不併入靜態遮罩。`calibration_summary.json` 記錄來源、門檻、各項數量及新舊重疊數。匯出的 `temperature_a.raw` 與 `temperature_b.raw` 是四捨五入後的 UINT16 平均圖，重算應使用原始影格。
 
 開啟 **Calibration → Calibrate TDC**，選擇 **Sensor** 或 **Lens**。固定黑體溫度，調整所選元件至低溫後按 **Capture Low**。低溫取樣完成後同一按鈕會切換為 **Capture High**，待高溫時再按第二次。每個溫點擷取 4 張 Original RAW，並顯示 Sensor／Lens 的平均溫度。Toolkit 算出所選元件的逐像素溫漂係數並自動上傳。Liveview 套用各自已啟用且有有效表的元件。
 
@@ -147,7 +173,13 @@ Q14 最大增益約 3.99994。無效像素使用 K=`2^N`、B=0。
 載入產生的 `pointN_K.bin`／`pointN_B.bin` 至 `NUC_Analyze` 時，須設定相同 N；
 BIN 本身不含 Q 格式資訊。板端也須使用對應的 shift 與 K 格式。
 
-`Calibration > Bad pixel calibration` uses DC Level, Responsivity and optional NETD.
+`Calibration > Bad pixel calibration` defaults to **Static BPR**. Select separate Low and High
+folders of uncorrected RAW/BIN frames with the same resolution, bit depth and frame count
+(2–64 per folder, 32 recommended). Set the two temperatures and run. This uses the same
+static detector and reports as Serial Terminal. Match the thresholds in **Setting > Bad pixel
+calibration** when comparing online and offline results. Keep the source folders for replay.
+
+Choose **Legacy** for the previous DC Level, local Responsivity and optional NETD workflow.
 DC-only needs RAW A; B and temperatures are not required. Responsivity needs A/B;
 NETD additionally needs temperatures and a temporal folder. Unused inputs are disabled.
 Input A/B: uniform blackbody captures at different temperatures, headerless little-endian

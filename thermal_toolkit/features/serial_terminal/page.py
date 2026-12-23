@@ -36,7 +36,7 @@ from .firmware_dialog import FirmwareUpdateDialog
 from .firmware_update import DFU_ENTER_COMMAND
 from .protocol import FrameParser, ProtocolFault, RESPONSE, EVENT, RAW_BEGIN, RAW_DATA, RAW_END
 from .raw_receiver import RawWriter
-from .cfg_upload import CFG_KINDS, FileUploadClient
+from .cfg_upload import CFG_KINDS, NUC_BPR_BYTES, FileUploadClient
 from .file_download import FileDownloadClient
 
 LINE_ENDING = b"\r\n"
@@ -200,10 +200,6 @@ class SerialTerminalPage(QWidget):
             bpr_params = defaults["terminal_bpr_calibration"]
         if nuc_params is None:
             nuc_params = defaults["terminal_nuc_calibration"]
-        self.nuc_dialog = NucCalibrationDialog(
-            self._send_calibration_request, self._send_raw_ack, nuc_params, save_nuc_params, self,
-        )
-        self.nuc_supported = False
         self.tdc_supported = False
         self.tdc_dialog = TdcCalibrationDialog(self._send_calibration_request, self._send_raw_status, self)
         self.uploader = FileUploadClient(self.send_command, self._file_transfer_changed)
@@ -215,6 +211,11 @@ class SerialTerminalPage(QWidget):
             self._upload_bpr_table, self.uploader.cancel, self.output_root_provider,
             bpr_params, save_bpr_params, self,
         )
+        self.nuc_dialog = NucCalibrationDialog(
+            self._send_calibration_request, self._send_raw_ack, nuc_params, save_nuc_params, self,
+            bpr_parameters=self.bpr_dialog.parameters,
+        )
+        self.nuc_supported = False
         self.dfu_supported = False
         self.firmware_dialog = FirmwareUpdateDialog(
             self._request_firmware_dfu, self._firmware_runtime_gone, self.disconnect_port, self,
@@ -409,6 +410,7 @@ class SerialTerminalPage(QWidget):
         self.device.set_ready(False)
         self.nuc_supported = False
         self.device.set_action_supported("NUC", False)
+        self.device.set_action_supported("NUC_BPR", False)
         self.nuc_dialog.disconnected()
         self.tdc_supported = False
         self.device.set_action_supported("TDC", False)
@@ -777,13 +779,18 @@ class SerialTerminalPage(QWidget):
             self.file_transfer.configure(value)
             dimensions = (value.get("width"), value.get("height"), value.get("sensor_bits"))
             self.nuc_supported = (
-                value.get("nuc_raw_calibration") is True
+                value.get("nuc_raw_calibration") is True and value.get("nuc_unpatched_raw") is True
                 and "nuc_kb_x8" in self.file_transfer.targets and dimensions[:2] == (640, 480)
                 and value.get("container_bits") == 16 and 1 <= self.file_transfer.chunk <= 256
             )
             self.device.set_action_supported("NUC", self.nuc_supported)
+            joint = (self.nuc_supported and value.get("nuc_bpr_calibration") is True
+                     and self.file_transfer.maximum >= NUC_BPR_BYTES)
+            self.device.set_action_supported("NUC_BPR", joint)
             if self.nuc_supported:
-                self.nuc_dialog.connected(self.file_transfer.chunk)
+                self.nuc_dialog.connected(self.file_transfer.chunk, joint, dimensions[2])
+            elif value.get("nuc_raw_calibration") is True and value.get("nuc_unpatched_raw") is not True:
+                self.append_record("NUC", "Update device firmware to capture unpatched RAW for Calibrate NUC.")
             self.tdc_supported = (
                 value.get("tdc_raw_calibration") is True
                 and TDC_UPLOAD_KINDS.issubset(self.file_transfer.targets)
@@ -1274,8 +1281,8 @@ class SerialTerminalPage(QWidget):
         self.port_refresh_timer.stop()
         self.disconnect_port()
         writer_stopped = self.writer.shutdown()
-        worker = self.bpr_dialog.worker
-        return writer_stopped and (worker is None or not worker.is_alive())
+        workers = (self.bpr_dialog.worker, self.nuc_dialog.worker)
+        return writer_stopped and all(worker is None or not worker.is_alive() for worker in workers)
 
     @staticmethod
     def record_prefix(direction):

@@ -1,6 +1,7 @@
 """Runtime Excel export for bad-pixel calibration (existing openpyxl dependency)."""
 import numpy as np
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 from thermal_toolkit.features.bpr.calibration import pixel_threshold_details, OVERLAP_ROWS, overlap_statistics
@@ -116,3 +117,60 @@ def save_bad_pixel_workbook(path, result, params, a, b, metadata):
         book.save(path)
     finally:
         book.close()
+
+def save_static_workbook(path, result, low, high, std, metadata, legacy):
+    """Keep static decisions separate from the old, diagnostic-only detector."""
+    book = Workbook(write_only=True)
+
+    def sheet(title, columns, widths):
+        tab = book.create_sheet(title)
+        tab.freeze_panes = "A2"
+        tab.sheet_view.showGridLines = False
+        header = []
+        for i, (text, width) in enumerate(zip(columns, widths), 1):
+            tab.column_dimensions[get_column_letter(i)].width = width
+            cell = WriteOnlyCell(tab, value=text)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="24465A")
+            header.append(cell)
+        tab.append(header)
+        return tab
+
+    summary = sheet("Summary", ["Static BPR", "Value", "Interpretation"], [30, 24, 76])
+    params = metadata["parameters"]
+    summary.append(["Frames per point", metadata["temporal_count"], "Mean of every Low / High RAW frame"])
+    summary.append(["Dead / Saturated", metadata["method_counts"]["Dead / Saturated"],
+                    f"Low ≤ {result['dead_dn']:g} or High ≥ {result['saturated_dn']:g} DN"])
+    summary.append(["Responsivity", metadata["method_counts"]["Responsivity"],
+                    f"Outside {params['response_low_percent']:g}–{params['response_high_percent']:g}% of global response"])
+    summary.append(["Temporal Noise", metadata["method_counts"]["Temporal Noise"],
+                    f"Low population standard deviation > {params['noise_factor']:g} × median"])
+    summary.append(["Union (unique)", metadata["union_count"], "Only these points enter the DPC table"])
+    summary.append(["Global response (DN)", result["response_reference_dn"], metadata["response_reference_note"]])
+    summary.append(["Median noise (DN)", result["median_std_dn"]])
+    summary.append(["Noise threshold (DN)", result["noise_limit_dn"]])
+    summary.append(["DPC table", "Generated" if metadata["dpc_table_generated"] else "Not generated",
+                    metadata["dpc_table_skip_reason"] or metadata["coordinate_convention"]])
+    tab = sheet("Static mask", ["x", "y", "Low mean (DN)", "High mean (DN)", "Delta (DN)",
+                                "Response (%)", "Low STD (DN)", "Matched criteria"],
+                [9, 9, 21, 21, 19, 20, 19, 54])
+    for y, x in zip(*np.where(result["mask"])):
+        hits = ", ".join(k for k, v in result["masks"].items() if v[y, x])
+        tab.append([int(x), int(y), float(low[y, x]), float(high[y, x]), float(result["response_dn"][y, x]),
+                    float(100 * result["response_ratio"][y, x]), float(std[y, x]), hits])
+    old = metadata["legacy_comparison"]
+    if legacy is None:
+        summary.append(["Previous method", "Unavailable", old["error"]])
+    else:
+        summary.append(["Previous method", old["union_count"], "First Low / High frame and all Low frames, comparison only"])
+        for key, value in old["method_counts"].items():
+            summary.append([key, value, "Previous method only"])
+        summary.append(["Common pixels", old["common"]])
+        tab = sheet("Legacy comparison", ["x", "y", "DC difference (DN)", "Local delta deviation (%)",
+                                        "NETD (mK)", "Previous criteria", "In static mask"],
+                    [9, 9, 23, 30, 20, 42, 19])
+        for x, y in legacy["coordinates"]:
+            hits = ", ".join(k for k, v in legacy["masks"].items() if v[y, x])
+            values = [float(legacy[k][y, x]) for k in ("dc_difference", "response_deviation_percent", "netd_mk")]
+            tab.append([x, y, *(n if np.isfinite(n) else None for n in values), hits, bool(result["mask"][y, x])])
+    book.save(path)

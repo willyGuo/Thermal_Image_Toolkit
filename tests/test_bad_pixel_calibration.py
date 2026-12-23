@@ -143,6 +143,41 @@ class BadPixelCalibrationGuiTests(unittest.TestCase):
         from thermal_toolkit.core.qt import QApplication
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_static_folder_inputs_empty_table_and_method_switch(self):
+        from thermal_toolkit.ui.main_window import ThermalRawToolkit
+        with patch.object(ThermalRawToolkit, "refresh_camera_devices"), tempfile.TemporaryDirectory() as folder:
+            window = ThermalRawToolkit()
+            try:
+                window.change_page(window.FUNCTIONS.index("Bad pixel calibration"))
+                self.assertFalse(window.bad_pixel_low_folder.isHidden())
+                self.assertTrue(window.bad_pixel_raw_a.isHidden())
+                self.assertTrue(window.bad_pixel_dc.isHidden())
+                self.assertIn("4.5", window.bad_pixel_static_note.text())
+                index = next(i for i in range(window.resolution_combo.count())
+                             if tuple(window.resolution_combo.itemData(i)) == (256, 192))
+                window.resolution_combo.setCurrentIndex(index)
+                window.output_root.setText(str(Path(folder) / "output"))
+                for temp, field, value in (("low", window.bad_pixel_low_folder, 400),
+                                           ("high", window.bad_pixel_high_folder, 800)):
+                    path = Path(folder) / temp
+                    path.mkdir()
+                    field.setText(str(path))
+                    for i in range(2):
+                        np.full((192, 256), value + i, dtype="<u2").tofile(path / f"{i}.raw")
+                window.run_bad_pixel_calibration()
+                out = Path(window.last_output_dir)
+                self.assertEqual(load_bpr_sie_coordinates(out / "dpc_table.bin")[0], [])
+                self.assertIn("Total: 0 /", window.bad_pixel_calibration_status.text())
+                self.assertIsNotNone(window.current_result)
+                self.assertEqual(window._method_captions[2].text(), "Temporal Noise")
+                window.bad_pixel_mode.setCurrentIndex(window.bad_pixel_mode.findData("legacy"))
+                self.assertIsNone(window.current_result)
+                self.assertTrue(window.bad_pixel_low_folder.isHidden())
+                self.assertFalse(window.bad_pixel_raw_a.isHidden())
+                self.assertEqual(window._method_captions[2].text(), "NETD")
+            finally:
+                window.close()
+
     def test_run_exports_and_invalid_input_creates_no_folder(self):
         from thermal_toolkit.ui.main_window import ThermalRawToolkit
         with patch.object(ThermalRawToolkit, "refresh_camera_devices"), tempfile.TemporaryDirectory() as folder:
@@ -150,6 +185,8 @@ class BadPixelCalibrationGuiTests(unittest.TestCase):
             try:
                 index = window.FUNCTIONS.index("Bad pixel calibration")
                 window.change_page(index)
+                self.assertEqual(window.bad_pixel_mode.currentData(), "static")
+                window.bad_pixel_mode.setCurrentIndex(window.bad_pixel_mode.findData("legacy"))
                 self.assertTrue(window.bad_pixel_dc.isChecked())
                 self.assertTrue(window.bad_pixel_response.isChecked())
                 self.assertTrue(window.bad_pixel_netd.isChecked())

@@ -55,9 +55,10 @@ class SettingsMixin:
         settings = validated_toolkit_settings(settings)
         for key in ("terminal_bpr_calibration", "terminal_nuc_calibration", "terminal_firmware_folder"):
             settings[key] = self.app_settings.get(key, settings[key])
-        previous_bad_pixel = self.app_settings.get('bad_pixel_calibration')
+        bpr_changed = any(self.app_settings.get(key) != settings[key]
+                          for key in ("bad_pixel_calibration", "static_bad_pixel_calibration"))
         self.app_settings = settings
-        if previous_bad_pixel != settings['bad_pixel_calibration'] and hasattr(self, 'bad_pixel_calibration_status'):
+        if bpr_changed and hasattr(self, 'bad_pixel_calibration_status'):
             self.invalidate_bad_pixel_calibration()
         configure_weighted_aci(settings["weighted_mapping"])
         self.sync_image_input_mapping()

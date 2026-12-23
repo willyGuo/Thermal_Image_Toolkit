@@ -15,9 +15,11 @@ APP_CFG_KEYS = {key.encode("ascii") for key in CFG_KEYS} | {
     *(f"sensor_{name}".encode("ascii") for name in SENSOR_REGISTERS),
     b"ffc_interval_sec", b"tdc_correction", b"tdc_reference_temperature_c",
 }
-CALIBRATION_RETRY_KINDS = {"dpc", "nuc_kb_x8", *TDC_UPLOAD_KINDS}
+NUC_UPLOAD_KINDS = {"nuc_kb_x8", "nuc_kb_bpr"}
+CALIBRATION_RETRY_KINDS = {"dpc", *NUC_UPLOAD_KINDS, *TDC_UPLOAD_KINDS}
 MAX_CFG_BYTES = 2 * 1024 * 1024
 NUC_TABLE_BYTES = 640 * 480 * 2
+NUC_BPR_BYTES = 2 * NUC_TABLE_BYTES + DPC_TABLE_BYTES
 FFC_SHADING_HEADER_BYTES = 32
 FFC_SHADING_BYTES = FFC_SHADING_HEADER_BYTES + NUC_TABLE_BYTES
 
@@ -221,12 +223,12 @@ class FileUploadClient:
                 return True
             if self.failure == "DPC_FORMAT_REJECTED":
                 self.failure = "Invalid Novatek SIE DPC format. The saved table was preserved."
-            elif self.failure == "NUC_GAIN_OUT_OF_RANGE" and self.kind == "nuc_kb_x8":
+            elif self.failure == "NUC_GAIN_OUT_OF_RANGE" and self.kind in NUC_UPLOAD_KINDS:
                 self.failure = "K must contain NT533 Q7 gains from 1 to 255. The saved K/B pair was preserved."
-            elif self.failure == "NUC_ENABLE_FAILED" and self.kind == "nuc_kb_x8":
-                self.failure = "K/B tables were saved and loaded. The device could not enable NUC."
-            elif self.failure == "NUC_DPC_REQUIRED":
-                self.failure = "BPR must be loaded and enabled. Run Calibrate BPR first."
+            elif self.failure == "NUC_DPC_MISMATCH":
+                self.failure = "DPC coordinates do not match the neutral K/B entries. No tables changed."
+            elif self.failure == "NUC_ENABLE_FAILED" and self.kind in NUC_UPLOAD_KINDS:
+                self.failure = "Tables were saved and loaded. The device could not enable NUC."
             elif self.failure == "FFC_SHADING_FORMAT_REJECTED":
                 self.failure = "Invalid NT533 FFC Shading file. The saved table was preserved."
             if self.upload_id and self.phase != "abort":
@@ -254,6 +256,7 @@ class FileUploadClient:
                 self._abort() if self.cancelled else self._next()
             elif self.phase == "end":
                 completed = {"dpc": "dpc_upload", "nuc_kb_x8": "nuc_kb_upload",
+                             "nuc_kb_bpr": "nuc_kb_bpr_upload",
                              "ffc_shading": "ffc_shading_upload",
                              "tdc_sensor": "tdc_table_upload", "tdc_lens": "tdc_table_upload"}.get(self.kind, "cfg_upload")
                 if (value.get("completed") != completed

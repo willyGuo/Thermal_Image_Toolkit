@@ -44,7 +44,8 @@ class CalibrationParameters(QGroupBox):
         self._save_values(for_calibration=False)
 
     def _save_values(self, *, for_calibration):
-        parameters = {}
+        # Preserve the migrated comparison settings that have no editable field here.
+        parameters = dict(self.saved)
         for key, field in self.fields.items():
             field.interpretText()
             parameters[key] = field.value()

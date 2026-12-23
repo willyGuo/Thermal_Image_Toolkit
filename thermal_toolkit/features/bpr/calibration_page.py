@@ -1,19 +1,35 @@
-"""Three-method bad pixel calibration and SIE export."""
+"""Static and legacy bad pixel calibration with SIE export."""
 from pathlib import Path
 
 from thermal_toolkit.core.constants import BPR_BLACKBODY_TEMPERATURE_RANGE
 from thermal_toolkit.core.qt import QLabel, Qt
 from thermal_toolkit.features.bpr.calibration import OVERLAP_ROWS
 from thermal_toolkit.features.bpr.calibration_run import (
-    DEFAULT_TEMPERATURE_A, DEFAULT_TEMPERATURE_B, run_calibration,
+    DEFAULT_TEMPERATURE_A, DEFAULT_TEMPERATURE_B, run_calibration, run_static_calibration,
 )
-from thermal_toolkit.ui.widgets.inputs import PathRow, FocusWheelDoubleSpinBox, FocusWheelSpinBox
+from thermal_toolkit.ui.widgets.inputs import PathRow, FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 from thermal_toolkit.ui.widgets.groups import QualityScoreCheckBox
 
 
 class BadPixelCalibrationPageMixin:
     def build_bad_pixel_calibration_page(self):
         page, form = self._form_page()
+        self.bad_pixel_mode = FocusWheelComboBox()
+        self.bad_pixel_mode.addItem("Static BPR • frame averages", "static")
+        self.bad_pixel_mode.addItem("Legacy • DC / Responsivity / NETD", "legacy")
+        form.addRow("Detection method", self.bad_pixel_mode)
+        self.bad_pixel_low_folder = PathRow("folder", dialog_title="Low blackbody RAW frames")
+        self.bad_pixel_high_folder = PathRow("folder", dialog_title="High blackbody RAW frames")
+        self.bad_pixel_static_note = QLabel()
+        self.bad_pixel_static_note.setWordWrap(True)
+        self._static_inputs = [self.bad_pixel_static_note]
+        self._legacy_inputs = []
+        form.addRow(self.bad_pixel_static_note)
+        for label, field in (("Low RAW folder", self.bad_pixel_low_folder),
+                             ("High RAW folder", self.bad_pixel_high_folder)):
+            form.addRow(label, field)
+            self._static_inputs.extend((form.labelForField(field), field))
+            field.edit.textChanged.connect(self.invalidate_bad_pixel_calibration)
         filt = "RAW Files (*.raw *.RAW *.bin *.BIN)"
         self.bad_pixel_raw_a = PathRow("file", filt, "Uniform blackbody RAW at temperature A")
         self.bad_pixel_raw_b = PathRow("file", filt, "Uniform blackbody RAW at temperature B")
@@ -22,6 +38,7 @@ class BadPixelCalibrationPageMixin:
                            ("Temperature B RAW (response)", self.bad_pixel_raw_b),
                            ("NETD temporal RAW folder", self.bad_pixel_temporal)):
             form.addRow(title, row)
+            self._legacy_inputs.extend((form.labelForField(row), row))
             row.edit.textChanged.connect(self.invalidate_bad_pixel_calibration)
         def number(name, title, value, low, high, integer=False):
             widget = FocusWheelSpinBox() if integer else FocusWheelDoubleSpinBox()
@@ -38,6 +55,7 @@ class BadPixelCalibrationPageMixin:
             check.setChecked(True)
             setattr(self, 'bad_pixel_' + name, check)
             form.addRow(check)
+            self._legacy_inputs.append(check)
             check.toggled.connect(self.invalidate_bad_pixel_calibration)
         self.bad_pixel_statistics, stats_layout = self.create_quality_score_container(
             'Bad Pixel Statistics')
@@ -49,8 +67,11 @@ class BadPixelCalibrationPageMixin:
             header.setAlignment(Qt.AlignLeft if column == 0 else Qt.AlignRight)
             stats_layout.addWidget(header, 0, column)
         self.bad_pixel_statistics_labels = {}
+        self._method_captions = []
         for row, title in enumerate(('DC Level', 'Responsivity', 'NETD', 'Union (unique)'), 1):
-            stats_layout.addWidget(QLabel(title), row, 0)
+            caption = QLabel(title)
+            self._method_captions.append(caption)
+            stats_layout.addWidget(caption, row, 0)
             values = []
             for column in range(1, 4):
                 value = QLabel('--')
@@ -89,6 +110,8 @@ class BadPixelCalibrationPageMixin:
         note.setWordWrap(True)
         overlap_layout.addWidget(note, 11, 0, 1, 3)
         form.addRow(overlap_group)
+        self._legacy_inputs.append(overlap_group)
+        self.bad_pixel_mode.currentIndexChanged.connect(self.invalidate_bad_pixel_calibration)
 
         self.bad_pixel_calibration_status = QLabel('Select inputs and methods, then press Run.')
         self.bad_pixel_calibration_status.setWordWrap(True)
@@ -100,6 +123,17 @@ class BadPixelCalibrationPageMixin:
         self.update_bad_pixel_statistics()
 
     def update_bad_pixel_statistics(self, counts=None, total=None, union=None, overlaps=None):
+        if self.bad_pixel_mode.currentData() == "static":
+            titles = ("Dead / Saturated", "Responsivity", "Temporal Noise", "Union (unique)")
+            for caption, values, title in zip(self._method_captions, self.bad_pixel_statistics_labels.values(), titles):
+                caption.setText(title)
+                count = None if counts is None else union if title == titles[-1] else counts[title]
+                for widget, value in zip(values, ("Pending", "--", "--") if count is None else
+                                         ("Done", f"{count:,}", f"{100 * count / total:.3f}%")):
+                    widget.setText(value)
+            return
+        for caption, title in zip(self._method_captions, self.bad_pixel_statistics_labels):
+            caption.setText(title)
         rows = []
         for name, title in (("dc", "DC Level"), ("response", "Responsivity"), ("netd", "NETD")):
             enabled = getattr(self, "bad_pixel_" + name).isChecked()
@@ -122,6 +156,21 @@ class BadPixelCalibrationPageMixin:
                 label.setText(text)
 
     def update_bad_pixel_inputs(self):
+        static = self.bad_pixel_mode.currentData() == "static"
+        for widget in self._static_inputs:
+            widget.setVisible(static)
+        for widget in self._legacy_inputs:
+            widget.setVisible(not static)
+        if static:
+            p = self.app_settings["static_bad_pixel_calibration"]
+            self.bad_pixel_static_note.setText(
+                "Select two folders with the same number of uncorrected RAW frames (2–64 each, 32 recommended). "
+                f"Low ≤ {p['dead_dn']} or High ≥ {p['saturated_dn']} RAW12 DN, response outside "
+                f"{p['response_low_percent']:g}–{p['response_high_percent']:g}%, "
+                f"noise > {p['noise_factor']:g} × median. Adjust in Setting → Bad pixel calibration.")
+            self.bad_pixel_temperature_a.setEnabled(True)
+            self.bad_pixel_temperature_b.setEnabled(True)
+            return
         needs_b = self.bad_pixel_response.isChecked() or self.bad_pixel_netd.isChecked()
         self.bad_pixel_raw_b.setEnabled(needs_b)
         self.bad_pixel_temporal.setEnabled(self.bad_pixel_netd.isChecked())
@@ -142,6 +191,9 @@ class BadPixelCalibrationPageMixin:
 
     def run_bad_pixel_calibration(self):
         self.invalidate_bad_pixel_calibration()
+        if self.bad_pixel_mode.currentData() == "static":
+            self._run_static_bpr()
+            return
         path_a, path_b = self.bad_pixel_raw_a.text(), self.bad_pixel_raw_b.text()
         needs_b = self.bad_pixel_response.isChecked() or self.bad_pixel_netd.isChecked()
         if not path_a:
@@ -164,10 +216,33 @@ class BadPixelCalibrationPageMixin:
             path_a, path_b, paths, self.width, self.height, self.raw_max, params,
             lambda: self.make_output('bad_pixel_calibration'),
         )
+        self._show_bad_pixel_result(out, metadata, summary, table_status)
+
+    def _run_static_bpr(self):
+        def inputs(field, point):
+            folder = Path(field.text())
+            if not field.text() or not folder.is_dir():
+                raise ValueError(f"Select the {point} RAW folder.")
+            return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in (".raw", ".bin"))
+
+        low = inputs(self.bad_pixel_low_folder, "Low")
+        high = inputs(self.bad_pixel_high_folder, "High")
+        params = dict(self.app_settings["bad_pixel_calibration"], **self.app_settings["static_bad_pixel_calibration"],
+                      temperature_a=self.bad_pixel_temperature_a.value(),
+                      temperature_b=self.bad_pixel_temperature_b.value())
+        if params["temperature_a"] >= params["temperature_b"]:
+            raise ValueError("Blackbody High must be greater than Blackbody Low.")
+        out, self.current_original, self.current_result, metadata, summary, table_status = run_static_calibration(
+            low, high, self.width, self.height, self.raw_max, params,
+            lambda: self.make_output("bad_pixel_calibration"),
+        )
+        self._show_bad_pixel_result(out, metadata, summary, table_status)
+
+    def _show_bad_pixel_result(self, out, metadata, summary, table_status):
         self.preview_original.set_array(self.current_original)
         self.preview_result.set_array(self.current_result)
         total, union = metadata['total_pixels'], metadata['union_count']
-        self.update_bad_pixel_statistics(metadata['method_counts'], total, union, metadata['overlap_statistics'])
+        self.update_bad_pixel_statistics(metadata['method_counts'], total, union, metadata.get('overlap_statistics'))
         self.bad_pixel_calibration_status.setText(f'Total: {union:,} / {total:,}\n{table_status}')
         self.bad_pixel_calibration_status.setToolTip(f'Saved results: {out}')
         self.log.append(summary)

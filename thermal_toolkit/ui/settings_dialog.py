@@ -18,7 +18,7 @@ from thermal_toolkit.core.qt import (
 from thermal_toolkit.core.settings import default_toolkit_settings, validated_toolkit_settings
 from thermal_toolkit.ui.widgets.inputs import (
     FocusWheelComboBox, FocusWheelSpinBox, FocusWheelDoubleSpinBox, PathRow,
-    bad_pixel_parameter_fields,
+    bad_pixel_parameter_fields, static_bpr_parameter_fields,
 )
 
 
@@ -140,7 +140,14 @@ class ToolkitSettingsDialog(QDialog):
         calibration_page = QWidget()
         calibration_form = QFormLayout(calibration_page)
         calibration_form.setContentsMargins(18, 18, 18, 18)
-        calibration_form.setVerticalSpacing(14)
+        calibration_form.setVerticalSpacing(7)
+        calibration_form.addRow(QLabel("Static BPR • Low and High frame averages"))
+        self.static_bpr_spins = {}
+        for key, label, spin in static_bpr_parameter_fields():
+            calibration_form.addRow(label, spin)
+            self.static_bpr_spins[key] = spin
+            spin.valueChanged.connect(self.clear_apply_status)
+        calibration_form.addRow(QLabel("Legacy method • comparison and single-image inputs"))
         self.bad_pixel_spins = {}
         for key, label, spin in bad_pixel_parameter_fields():
             calibration_form.addRow(label, spin)
@@ -232,12 +239,15 @@ class ToolkitSettingsDialog(QDialog):
         for key, spin in self.weighted_threshold_spins.items():
             spin.setValue(weighted[key])
         self.update_weighted_parameter_mode()
+        for key, spin in self.static_bpr_spins.items():
+            spin.setValue(settings["static_bad_pixel_calibration"][key])
         for key, spin in self.bad_pixel_spins.items():
             spin.setValue(settings["bad_pixel_calibration"][key])
         self._settings = settings
 
     def current_settings(self):
         return dict(self._settings, **{
+            "static_bad_pixel_calibration": {key: spin.value() for key, spin in self.static_bpr_spins.items()},
             "bad_pixel_calibration": {key: spin.value() for key, spin in self.bad_pixel_spins.items()},
             "weighted_mapping": dict(
                 enabled=self.weighted_auto_clip_check.isChecked(),
@@ -287,6 +297,9 @@ class ToolkitSettingsDialog(QDialog):
 
     def apply_settings(self):
         if not self.apply_button.isEnabled():
+            return
+        if self.static_bpr_spins["dead_dn"].value() >= self.static_bpr_spins["saturated_dn"].value():
+            self.show_apply_status("Saturated threshold must be greater than the dead threshold.", success=False)
             return
         if self.bad_pixel_spins["window"].value() % 2 == 0:
             self.show_apply_status("DC neighbourhood width must be odd.", success=False)

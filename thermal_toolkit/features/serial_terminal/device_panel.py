@@ -168,7 +168,7 @@ class SensorRegisterRow:
 
 class DevicePanel(QWidget):
     command = pyqtSignal(str)
-    nuc_calibration_requested = pyqtSignal()
+    nuc_calibration_requested = pyqtSignal(bool)
     tdc_calibration_requested = pyqtSignal()
     bpr_calibration_requested = pyqtSignal()
     firmware_update_requested = pyqtSignal()
@@ -182,7 +182,7 @@ class DevicePanel(QWidget):
         self.ready = False
         self.capture_active = False
         self.control_pending = False
-        self.unsupported_actions = {"NUC", "BPR", "TDC", "FIRMWARE", FFC_RAW_COMMAND, *TEMPERATURE_COMMANDS}
+        self.unsupported_actions = {"NUC", "NUC_BPR", "BPR", "TDC", "FIRMWARE", FFC_RAW_COMMAND, *TEMPERATURE_COMMANDS}
         self.action_buttons = {}
         self.read_status = self._action_button("Read Status", "GET system status")
 
@@ -285,9 +285,10 @@ class DevicePanel(QWidget):
         layout.addWidget(self._action_button("Calibrate BPR", "BPR", "captureButton"), 0, 0, 1, 2)
         layout.addWidget(self._action_button("Calibrate TDC", "TDC", "tdcCalibrationButton"), 1, 0, 1, 2)
         layout.addWidget(self._action_button("Calibrate NUC", "NUC", "startButton"), 2, 0, 1, 2)
-        layout.addWidget(self._action_button("Run FFC", "EXEC ffc RUN", "snapshotButton"), 3, 0)
-        layout.addWidget(self._action_button("FFC Shading", "EXEC ffc SHADING", "snapshotButton"), 3, 1)
-        layout.addWidget(self._action_button("Run FFC + Save RAW", FFC_RAW_COMMAND, "snapshotButton"), 4, 0, 1, 2)
+        layout.addWidget(self._action_button("Calibrate NUC + BPR", "NUC_BPR", "nucBprCalibrationButton"), 3, 0, 1, 2)
+        layout.addWidget(self._action_button("Run FFC", "EXEC ffc RUN", "snapshotButton"), 4, 0)
+        layout.addWidget(self._action_button("FFC Shading", "EXEC ffc SHADING", "snapshotButton"), 4, 1)
+        layout.addWidget(self._action_button("Run FFC + Save RAW", FFC_RAW_COMMAND, "snapshotButton"), 5, 0, 1, 2)
         layout.setColumnStretch(0, 1)
         layout.setColumnStretch(1, 1)
 
@@ -590,8 +591,8 @@ class DevicePanel(QWidget):
         self.command.emit(command)
 
     def action(self, command):
-        if command == "NUC":
-            self.nuc_calibration_requested.emit()
+        if command in ("NUC", "NUC_BPR"):
+            self.nuc_calibration_requested.emit(command == "NUC_BPR")
             return
         elif command == "TDC":
             self.tdc_calibration_requested.emit()

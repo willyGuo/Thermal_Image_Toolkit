@@ -420,6 +420,17 @@ class ThemeMixin:
             QPushButton#startButton:hover, QPushButton#saveButton:hover {
                 background-color: #458c60;
             }
+            QPushButton#nucBprCalibrationButton {
+                background-color: #975414;
+                border-color: #d5964e;
+                color: #fff8ef;
+            }
+            QPushButton#nucBprCalibrationButton:hover {
+                background-color: #a66019;
+            }
+            QPushButton#nucBprCalibrationButton:pressed {
+                background-color: #7c420f;
+            }
             QPushButton#stopButton {
                 background-color: #984646;
                 border-color: #c66a6a;
@@ -468,6 +479,11 @@ class ThemeMixin:
             QGroupBox#terminalCalibration QPushButton#startButton:disabled {
                 background-color: #2c4133;
                 border-color: #3c5545;
+            }
+            QGroupBox#terminalCalibration QPushButton#nucBprCalibrationButton:disabled {
+                background-color: #443524;
+                border-color: #5f4931;
+                color: #a18c74;
             }
             QPushButton[buttonRole="browse"] {
                 background-color: #376f8d;

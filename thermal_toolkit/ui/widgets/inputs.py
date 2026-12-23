@@ -72,6 +72,21 @@ class FocusWheelDoubleSpinBox(FocusWheelGuard, QDoubleSpinBox):
         self._initialize_wheel_guard()
 
 
+def static_bpr_parameter_fields():
+    for key, label, low, high in (
+        ("dead_dn", "Dead ≤ (RAW12 DN)", 0, 4094),
+        ("saturated_dn", "Saturated ≥ (RAW12 DN)", 1, 4095),
+        ("response_low_percent", "Response low limit (%)", .01, 100),
+        ("response_high_percent", "Response high limit (%)", 100, 1000),
+        ("noise_factor", "Low noise factor (× median)", .01, 100),
+    ):
+        field = FocusWheelSpinBox() if key.endswith("_dn") else FocusWheelDoubleSpinBox()
+        field.setRange(low, high)
+        if key == "noise_factor":
+            field.setSingleStep(.1)
+        yield key, label, field
+
+
 def bad_pixel_parameter_fields():
     for key, label in (
         ("dc_sigma", "DC threshold (local sigma)"),

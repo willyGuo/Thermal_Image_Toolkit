@@ -236,7 +236,7 @@ class QtProtocolTests(unittest.TestCase):
 
     def handshake(self, *, nuc_calibration=False, bpr_capture=False, firmware=None, initial_status=None,
                   record_crc_retry=False, ffc_raw_capture=False, snapshot_crc_retry=False, tdc_temperature=False,
-                  bpr_crc_retry=False, nuc_crc_retry=False, sensor_commands=()):
+                  bpr_crc_retry=False, nuc_crc_retry=False, sensor_commands=(), nuc_unpatched=True, joint=False):
         hello = {"ok": True, "protocol": 1, "raw_ack": True, "link_session": 5, "device": "NT533"}
         if tdc_temperature:
             hello.update(sensor_temperature=True, lens_temperature=True)
@@ -257,6 +257,10 @@ class QtProtocolTests(unittest.TestCase):
                          table_upload=True, table_targets={"dpc": "/mnt/userdata/thermal_op/dpc_table.bin"})
         if nuc_calibration:
             hello.update(nuc_raw_calibration=True, width=640, height=480, container_bits=16, table_upload=True)
+            if nuc_unpatched:
+                hello["nuc_unpatched_raw"] = True
+            if joint:
+                hello["nuc_bpr_calibration"] = True
             hello.setdefault("table_targets", {})["nuc_kb_x8"] = "/mnt/userdata/thermal_op"
         self.response(1, hello)
         schema = [{"key": "agc_weighted_clip_limit", "group": "Weighted", "value": "2.0",
@@ -1271,7 +1275,9 @@ class QtProtocolTests(unittest.TestCase):
         for index in range(12):
             transfer = session * 100 + index
             image = np.full((480, 640), dn + index, dtype="<u2")
-            image[13, 11] += 100
+            image[13, 11] += 100  # stable DC offset, comparison only
+            if dn == 2000:
+                image[14, 12] -= 450  # low response, included in DPC
             data = image.tobytes()
             metadata = {"kind": "recording", "stage": "original", "frame_index": index,
                         "filename": f"frame_{index:06}_original.raw", "session_id": session,
@@ -1301,8 +1307,10 @@ class QtProtocolTests(unittest.TestCase):
         self.assertTrue(dialog.parameters.isVisible())
         self.assertTrue(dialog.result_banner.isHidden())
         fields = dialog.parameters.fields
-        parameters = {"dc_sigma": 4.75, "response_percent": 6.0, "netd_sigma": 4.5, "window": 11,
-                      "temperature_a": 28.25, "temperature_b": 53.5}
+        self.assertEqual(fields["average_frames"].value(), 32)
+        parameters = {"dead_dn": 24, "saturated_dn": 4072, "noise_factor": 4.25,
+                      "response_low_percent": 68., "response_high_percent": 135.,
+                      "average_frames": 12, "temperature_a": 28.25, "temperature_b": 53.5}
         for key, value in parameters.items():
             fields[key].setValue(value)
         self.assertEqual(dialog.capture_button.text(), "Start Calibration")
@@ -1310,7 +1318,7 @@ class QtProtocolTests(unittest.TestCase):
         dialog.capture_button.click()
         self.assertEqual(p.port.writes, writes)
         self.assertFalse(dialog.parameters.isEnabled())
-        self.assertEqual(fields["dc_sigma"].value(), parameters["dc_sigma"])
+        self.assertEqual(fields["noise_factor"].value(), parameters["noise_factor"])
         self.assertEqual(dialog.capture_button.text(), "Capture Low")
         self.assertIn("28.25 °C", dialog.instruction.text())
         dialog.capture_button.click()
@@ -1334,8 +1342,12 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(report["source_a"], report["temporal_sources"][0])
         self.assertEqual(Path(report["source_a"]).name, "frame_000000_original.raw")
         self.assertEqual(Path(report["source_b"]).name, "frame_000000_original.raw")
-        self.assertEqual(np.fromfile(out / "temperature_a.raw", dtype="<u2")[0], 1000)
-        self.assertEqual(np.fromfile(out / "temperature_b.raw", dtype="<u2")[0], 2000)
+        self.assertEqual(np.fromfile(out / "temperature_a.raw", dtype="<u2")[0], 1006)
+        self.assertEqual(np.fromfile(out / "temperature_b.raw", dtype="<u2")[0], 2006)
+        self.assertEqual(len(report["high_sources"]), 12)
+        self.assertEqual(report["method_counts"], {"Dead / Saturated": 0, "Responsivity": 1, "Temporal Noise": 0})
+        self.assertEqual(report["legacy_comparison"]["method_counts"]["DC Level"], 1)
+        np.testing.assert_array_equal(np.frombuffer(table, "<u2")[:4], [0x8000 | 14, 12, 0xffff, 0])
         self.assertEqual({key: report["parameters"][key] for key in parameters}, parameters)
         self.assertEqual(report["union_count"], 1)
         self.assertEqual(len(table), 16384)
@@ -1384,7 +1396,7 @@ class QtProtocolTests(unittest.TestCase):
         self.assertIn("timed out", dialog.notice.text())
         self.assertTrue(dialog.result_banner.isHidden())
         dialog.capture_button.click()
-        self.assert_last_command(6, "EXEC raw RECORD original 12 BPR")
+        self.assert_last_command(6, "EXEC raw RECORD original 32 BPR")
         self.response(6, {"ok": True, "accepted": "recording"})
         dialog.cancel_button.click()
         self.assertEqual(p.port.writes[-1], b"@7 EXEC raw STOP\r\n")
@@ -1420,9 +1432,20 @@ class QtProtocolTests(unittest.TestCase):
         return request
 
     def test_two_point_nuc_dialog_averages_raw_calculates_and_uploads_pair(self):
-        self.handshake(nuc_calibration=True)
+        self._exercise_nuc_upload(joint=False)
+
+    def test_joint_nuc_bpr_uses_one_capture_one_mask_and_one_commit(self):
+        self._exercise_nuc_upload(joint=True)
+
+    def _exercise_nuc_upload(self, joint):
+        self.handshake(nuc_calibration=True, joint=joint)
         p = self.page
-        p.device.action_buttons["NUC"].click()
+        self.assertEqual(p.device.action_buttons["NUC_BPR"].isEnabled(), joint)
+        p.device.action_buttons["NUC_BPR" if joint else "NUC"].click()
+        self.assertEqual(p.nuc_dialog.include_bpr, joint)
+        if joint:
+            self.assertIn("NUC + BPR", p.nuc_dialog.windowTitle())
+            self.assertIn("replace K/B", p.nuc_dialog.instruction.text())
         dialog = p.nuc_dialog
         self.assertTrue(dialog.isVisible())
         self.assertTrue(dialog.result_banner.isHidden())
@@ -1430,7 +1453,12 @@ class QtProtocolTests(unittest.TestCase):
         self.assertFalse(dialog.high.isEnabled())
         self.assertTrue(dialog.parameters.isVisible())
         field = dialog.parameters.fields["average_frames"]
-        self.assertEqual((field.minimum(), field.value(), field.maximum()), (1, 4, 64))
+        self.assertEqual((field.minimum(), field.value(), field.maximum()), (1, 32, 64))
+        if joint:
+            field.lineEdit().setText("1")
+            dialog.start.click()
+            self.assertIn("at least 2 frames", dialog.parameters.status.text())
+            self.assertTrue(dialog.start.isEnabled())
         field.lineEdit().setText("2")
         dialog.start.click()
         request = self._nuc_command("EXEC nuc START")
@@ -1440,30 +1468,45 @@ class QtProtocolTests(unittest.TestCase):
         self.assertTrue(dialog.low.isEnabled())
         self.assertFalse(p.device.start.isEnabled())
         dialog.low.click()
-        request = self._send_nuc_raw("LOW", 45, [2998, 3001])
+        # Pixel 0 has normal average but excessive temporal noise. Pixel 1 has zero response.
+        pixels = 640 * 480
+        low_a = np.resize([2998, 3001], pixels)
+        low_b = np.resize([3001, 3000], pixels)
+        low_a[0], low_b[0] = 2950, 3050
+        request = self._send_nuc_raw("LOW", 45, low_a)
         self.response(request, {"ok": True, "nuc_phase": 1})
         self.assertFalse(dialog.high.isEnabled())
         self.assertIn("2 / 2", dialog.notice.text())
-        request = self._send_nuc_raw("LOW", 46, [3001, 3000])
+        request = self._send_nuc_raw("LOW", 46, low_b)
         self.response(request, {"ok": True, "nuc_phase": 1})
         request = self._nuc_command("EXEC nuc FINISH LOW")
         self.response(request, {"ok": True, "nuc_phase": 2})
-        pixels = 640 * 480
-        np.testing.assert_array_equal(np.frombuffer(dialog.low_raw, dtype="<u2"), np.resize([3000, 3001], pixels))
+        np.testing.assert_array_equal(dialog._low_std[:4], [50, .5, 1.5, .5])
+        expected = np.resize([2999.5, 3000.5], pixels)
+        expected[0] = 3000
+        np.testing.assert_array_equal(dialog.low_raw, expected)
         self.assertIn("Toolkit averaged 2 low-temperature RAW frames", dialog.notice.text())
         self.assertTrue(dialog.result_banner.isHidden())
         self.assertTrue(dialog.high.isEnabled())
         self.assertFalse(field.isEnabled())
         dialog.high.click()
-        request = self._send_nuc_raw("HIGH", 47, [3126, 3132])
+        high_a = np.resize([3126, 3132], pixels)
+        high_b = np.resize([3129, 3125], pixels)
+        high_a[1] = high_b[1] = 3001
+        request = self._send_nuc_raw("HIGH", 47, high_a)
         self.response(request, {"ok": True, "nuc_phase": 2})
-        request = self._send_nuc_raw("HIGH", 48, [3129, 3125])
+        request = self._send_nuc_raw("HIGH", 48, high_b)
         self.response(request, {"ok": True, "nuc_phase": 2})
         request = self._nuc_command("EXEC nuc FINISH HIGH")
         self.response(request, {"ok": True, "nuc_phase": 3})
-        pair = (b"\x80\0" * pixels) + (b"\x04\0\xfc\xff" * (pixels // 2))
+        self.pump_until(lambda: dialog.uploader.active or dialog.pending, timeout=20)
+        pair = b"\x80\0" * pixels + bytes(4) + b"\x04\0\xfc\xff" * (pixels // 2 - 1)
+        if joint:
+            # Same coordinates as the two neutralized B entries. Row zero, x=0 and x=1.
+            pair += b"\0\x80\0\0\1\0\xff\xff" + bytes(16384 - 8)
+        kind = "nuc_kb_bpr" if joint else "nuc_kb_x8"
         crc = zlib.crc32(pair)
-        request = self._nuc_command(f"FILE BEGIN nuc_kb_x8 {len(pair)} {crc}")
+        request = self._nuc_command(f"FILE BEGIN {kind} {len(pair)} {crc}")
         path = "/mnt/userdata/thermal_op"
         self.response(request, dict(ok=True, upload_id=89, chunk=256, path=path))
         for sequence, offset in enumerate(range(0, len(pair), 256)):
@@ -1474,12 +1517,18 @@ class QtProtocolTests(unittest.TestCase):
         request = self._nuc_command("FILE END 89")
         self.assertFalse(dialog.cancel.isEnabled())
         self.assertTrue(dialog.result_banner.isHidden())
-        self.response(request, dict(ok=True, completed="nuc_kb_upload", upload_id=89, path=path,
+        completed = "nuc_kb_bpr_upload" if joint else "nuc_kb_upload"
+        self.response(request, dict(ok=True, completed=completed, upload_id=89, path=path,
                                     bytes=len(pair), crc32=crc, apply="loaded"))
         self.assert_last_command(request + 2, "LIST system settings")
         self.assertIn("K/B saved and NUC active", dialog.notice.text())
+        self.assertIn("Masked 2 pixels (K=128, B=0).", dialog.notice.text())
+        self.assertIn("BPR table updated" if joint else "BPR table unchanged", dialog.notice.text())
+        self.assertEqual(sum(b"FILE BEGIN" in command for command in p.port.writes), 1)
+        self.assertFalse(any(b"FILE BEGIN dpc" in command for command in p.port.writes))
         self.assertTrue(dialog.result_banner.isVisible())
-        self.assertEqual(dialog.result_banner.title.text(), "NUC Calibration Successful")
+        self.assertEqual(dialog.result_banner.title.text(),
+                         "NUC + BPR Calibration Successful" if joint else "NUC Calibration Successful")
         self.response(request + 1, {"ok": True, "nuc_phase": 0, "nuc_active": True, "nuc_table_loaded": True})
         self.response(request + 2, {"ok": True, "settings": []})
         self.assertIn("NUC: On", dialog.table_status.text())
@@ -1489,19 +1538,21 @@ class QtProtocolTests(unittest.TestCase):
         dialog.cancel.click()
         self.assertFalse(dialog.isVisible())
         p.device.action_buttons["NUC"].click()
+        self.assertFalse(dialog.include_bpr)
+        self.assertIn("only K/B", dialog.instruction.text())
         dialog.start.click()
         self.assertTrue(dialog.result_banner.isHidden())
         request = self._nuc_command("EXEC nuc START")
-        self.response(request, {"ok": False, "error": "NUC_DPC_REQUIRED"})
+        self.response(request, {"ok": False, "error": "NUC_LIVEVIEW_REQUIRED"})
         self.assertTrue(dialog.result_banner.isHidden())
 
-    def test_two_point_nuc_dialog_reports_missing_dpc_and_cancels(self):
+    def test_two_point_nuc_dialog_reports_missing_liveview_and_cancels(self):
         self.handshake(nuc_calibration=True)
         p = self.page
         dialog = p.nuc_dialog
         dialog.start.click()
-        self.response(5, {"ok": False, "error": "NUC_DPC_REQUIRED"})
-        self.assertIn("Run Calibrate BPR first", dialog.notice.text())
+        self.response(5, {"ok": False, "error": "NUC_LIVEVIEW_REQUIRED"})
+        self.assertIn("Start Liveview", dialog.notice.text())
         self.assertTrue(dialog.result_banner.isHidden())
         self.assertEqual(p.port.writes[-1], b"@6 GET system status\r\n")
         self.response(6, {"ok": True, "nuc_phase": 0, "nuc_active": False, "nuc_table_loaded": False})
@@ -1514,6 +1565,53 @@ class QtProtocolTests(unittest.TestCase):
         self.assertTrue(dialog.result_banner.isHidden())
         self.assertIn("NUC: On", dialog.table_status.text())
         self.assertTrue(p.device.snapshot.isEnabled())
+
+    def test_nuc_requires_unpatched_raw_capability(self):
+        self.handshake(nuc_calibration=True, nuc_unpatched=False)
+        self.assertFalse(self.page.nuc_supported)
+        self.assertFalse(self.page.nuc_dialog.available)
+        self.assertIn("unpatched RAW", self.page.console.toPlainText())
+
+    def test_nuc_cancel_ignores_late_mask_result(self):
+        self.handshake(nuc_calibration=True)
+        dialog = self.page.nuc_dialog
+        self.page.bpr_dialog.parameters.saved["response_high_percent"] = 138.
+        dialog.parameters.fields["average_frames"].setValue(1)
+        self.assertIn("Noise skipped", dialog.mask_info.text())
+        self.assertIn("138%", dialog.mask_info.text())
+        dialog.start.click()
+        self.response(5, dict(ok=True, nuc_phase=1))
+        self.page.bpr_dialog.parameters.saved["response_high_percent"] = 150.
+        dialog.low.click()
+        request = self._send_nuc_raw("LOW", 51, [1000])
+        self.response(request, dict(ok=True, nuc_phase=1))
+        self.response(self._nuc_command("EXEC nuc FINISH LOW"), dict(ok=True, nuc_phase=2))
+        dialog.high.click()
+        request = self._send_nuc_raw("HIGH", 52, [1100])
+        self.response(request, dict(ok=True, nuc_phase=2))
+        with patch("thermal_toolkit.features.serial_terminal.nuc_dialog.build_masked_nt533_nuc_pair",
+                   return_value=(b"invalid late result", 0)) as build:
+            self.response(self._nuc_command("EXEC nuc FINISH HIGH"), dict(ok=True, nuc_phase=3))
+            dialog.worker.join(2)
+            self.assertIsNone(build.call_args.args[2])
+            self.assertEqual(build.call_args.args[3]["response_high_percent"], 138.)
+            dialog.cancel.click()
+            self.app.processEvents()
+            self.response(self._nuc_command("EXEC nuc CANCEL"), dict(ok=True, nuc_phase=0))
+        self.assertFalse(any(b"FILE BEGIN" in command for command in self.page.port.writes))
+
+    def test_nuc_rejects_out_of_range_frame_before_averaging(self):
+        self.handshake(nuc_calibration=True)
+        dialog = self.page.nuc_dialog
+        dialog.start.click()
+        self.response(self._nuc_command("EXEC nuc START"), dict(ok=True, nuc_phase=1))
+        dialog.low.click()
+        request = self._send_nuc_raw("LOW", 45, [1000, 4096])
+        self.response(request, dict(ok=True, nuc_phase=1))
+        self.response(self._nuc_command("EXEC nuc CANCEL"), dict(ok=True, nuc_phase=0))
+        self.assertIn("sensor bit depth", dialog.notice.text())
+        self.assertFalse(dialog.active)
+        self.assertFalse(any(b"FILE BEGIN" in command for command in self.page.port.writes))
 
     def test_nuc_bad_frame_crc_cancels_without_uploading_pair(self):
         self.handshake(nuc_calibration=True)
