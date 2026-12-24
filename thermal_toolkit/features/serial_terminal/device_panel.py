@@ -31,6 +31,8 @@ SETTING_LABELS = {
     "agc_weighted_adaptive_gain_min": "Adaptive Gain Min (Gray/DN)",
     "agc_weighted_adaptive_gain_max": "Adaptive Gain Max (Gray/DN)",
     "agc_weighted_adaptive_gain_target_span": "Adaptive Gain Target Span (Gray)",
+    "bpr_correction": "Static BPR",
+    "runtime_bpr_enable": "Runtime BPR",
     "fps": "FPS",
     "gamma": "Gamma",
     "shutter": "Position",
@@ -395,6 +397,7 @@ class DevicePanel(QWidget):
             if key in (
                 "output_mode",
                 "runtime_skip_frames",
+                "bpr_threshold",
                 "agc_weighted_band_weight",
                 "agc_weighted_band_low_percentile",
                 "agc_weighted_band_high_percentile",
@@ -481,6 +484,10 @@ class DevicePanel(QWidget):
     def saved_cfg_settings(self):
         return {key: item["value"] for key, item in self.schema.items() if item["apply"] != "runtime_only"}
 
+    def _independent_bpr(self):
+        # Earlier devices used the same two keys with a master repair switch.
+        return self.schema.get("bpr_correction", {}).get("scope") == "static"
+
     def _group_changed(self):
         self.key.blockSignals(True)
         self.key.clear()
@@ -489,7 +496,10 @@ class DevicePanel(QWidget):
         for item in sorted(settings, key=lambda item: not _is_switch(item)):
             key = item["key"]
             label = key.removeprefix("agc_histogram_p1_p99_").removeprefix("agc_weighted_").replace("_", " ").title()
-            self.key.addItem(SETTING_LABELS.get(key, label), key)
+            label = SETTING_LABELS.get(key, label)
+            if key == "bpr_correction" and not self._independent_bpr():
+                label = "BPR Correction"
+            self.key.addItem(label, key)
         self.key.blockSignals(False)
         self._key_changed()
 
@@ -542,6 +552,16 @@ class DevicePanel(QWidget):
                 "tdc_sensor_reference_temperature_c", "tdc_lens_reference_temperature_c",
             ):
                 hint = "Saved to CFG. Applies when the background TDC update completes."
+            if key == "runtime_bpr_enable":
+                if self._independent_bpr():
+                    hint = ("Saved to CFG. On repairs dynamic points after the next successful FFC, "
+                            "even with Static BPR off. Off clears the dynamic table.")
+                else:
+                    hint = ("Saved to CFG. On detects points at the next FFC. "
+                            "Enable BPR Correction to repair them. Off clears dynamic points.")
+            if key == "bpr_correction":
+                hint += (" Repairs points from dpc_table.bin. Runtime BPR works independently."
+                         if self._independent_bpr() else " Controls all repairs.")
             if key == "fps" and self.choice.currentIndex() < 0:
                 hint = f"The saved value is {item['value']} FPS. {hint}"
             if key == "agc_weighted_adaptive_gain_target_span":

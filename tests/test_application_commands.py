@@ -11,6 +11,12 @@ from thermal_toolkit.features.serial_terminal.commands import (
 class CommandVocabularyTests(unittest.TestCase):
     def test_cfg_parameters_use_only_module_paths(self):
         self.assertEqual(len(CFG_KEYS), 32)
+        self.assertEqual(CFG_PATHS["bpr"], {"enable": "bpr_correction", "runtime_enable": "runtime_bpr_enable"})
+        self.assertEqual(decode_command("GET bpr threshold").kind, "other")
+        self.assertEqual(decode_command("SET bpr threshold 15").kind, "other")
+        with self.assertRaises(ValueError):
+            setting_command("GET", "bpr_threshold")
+        self.assertEqual(CFG_KEYS["runtime_bpr_enable"], ("bpr", "runtime_enable"))
         self.assertNotIn("runtime_skip_frames", CFG_KEYS)
         self.assertEqual(sum(map(len, CFG_PATHS.values())), len(CFG_KEYS))
         for key, (module, parameter) in CFG_KEYS.items():

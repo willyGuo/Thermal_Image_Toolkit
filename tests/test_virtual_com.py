@@ -555,7 +555,7 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(device.choice.currentText(), "Unknown")
         self.assertFalse(device.apply.isEnabled())
 
-    def test_device_settings_accept_current_bpr_keys_and_reject_unknown_schema_keys(self):
+    def test_legacy_bpr_threshold_is_ignored_and_unknown_schema_keys_are_rejected(self):
         self.handshake()
         device = self.page.device
         settings = [
@@ -569,15 +569,77 @@ class QtProtocolTests(unittest.TestCase):
         device.refresh.click()
         self.response(5, {"ok": True, "settings": settings})
         device.group.setCurrentText("BPR")
-        self.assertEqual(list(device.saved_cfg_settings()), ["bpr_correction", "bpr_threshold"])
-        for key in ("sensor_fps", "runtime_bpr_enable", "runtime_bpr_threshold", "unknown_parameter",
+        self.assertEqual(device.saved_cfg_settings(), {"bpr_correction": "1"})
+        self.assertEqual(device.key.currentText(), "BPR Correction")
+        self.assertEqual(device.key.findData("bpr_threshold"), -1)
+        self.assertEqual(device.key.findData("runtime_bpr_enable"), -1)
+        for key in ("sensor_fps", "runtime_bpr_threshold", "unknown_parameter",
                     "raw_temporal_denoise_spatial_enable", "raw_temporal_denoise_legacy_enable",
                     "raw_temporal_denoise_motion_protection_enable"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Unknown device setting"):
                 device.load_schema([*settings, {**settings[0], "key": key}])
-            self.assertEqual(list(device.schema), ["bpr_correction", "bpr_threshold"])
+            self.assertEqual(list(device.schema), ["bpr_correction"])
         device.read.click()
         self.assertEqual(self.page.port.writes[-1], b"@6 GET bpr enable\r\n")
+
+    def test_independent_static_bpr_off_preserves_runtime_and_refreshes(self):
+        self.handshake()
+        device = self.page.device
+        static = dict(key="bpr_correction", group="BPR", value="1", min=0, max=1,
+                      step=1, apply="immediate", scope="static")
+        dynamic = dict(key="runtime_bpr_enable", group="BPR", value="1", min=0, max=1,
+                       step=1, apply="immediate")
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": [static, dynamic]})
+        device.group.setCurrentText("BPR")
+        self.assertEqual(device.key.currentText(), "Static BPR")
+        self.assertIn("dpc_table.bin", device.apply_hint.text())
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.assert_last_command(6, "SET bpr enable 0")
+        self.response(6, {"ok": True, "key": "bpr_correction", "value": "0", "apply": "immediate"})
+        self.assert_last_command(7, "LIST system settings")
+        self.response(7, {"ok": True, "settings": [dict(static, value="0"), dynamic]})
+        self.assertEqual(device.saved_cfg_settings(), {"bpr_correction": "0", "runtime_bpr_enable": "1"})
+        device.key.setCurrentIndex(device.key.findData("runtime_bpr_enable"))
+        self.assertEqual(device.choice.currentText(), "On")
+        self.assertIn("repairs dynamic points", device.apply_hint.text())
+        self.assertNotIn("Enable BPR Correction", device.apply_hint.text())
+        self.assertTrue(device.apply.isEnabled())
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.assert_last_command(8, "SET bpr runtime_enable 0")
+        self.response(8, {"ok": True, "key": "runtime_bpr_enable", "value": "0", "apply": "immediate"})
+        self.response(9, {"ok": True, "settings": [dict(static, value="0"), dict(dynamic, value="0")]})
+        self.assertEqual(device.saved_cfg_settings(), {"bpr_correction": "0", "runtime_bpr_enable": "0"})
+
+    def test_runtime_bpr_toggle_read_save_and_refresh(self):
+        self.handshake()
+        device = self.page.device
+        key = "runtime_bpr_enable"
+        settings = [dict(key=k, group="BPR", value="1", min=0, max=1, step=1, apply="immediate")
+                    for k in ("bpr_correction", key)]
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": settings})
+        device.group.setCurrentText("BPR")
+        self.assertEqual(device.key.currentText(), "BPR Correction")  # Legacy master switch.
+        device.key.setCurrentIndex(device.key.findData(key))
+        self.assertEqual(device.key.currentText(), "Runtime BPR")
+        self.assertIn("next FFC", device.apply_hint.text())
+        self.assertEqual(device.choice.currentText(), "On")
+        device.read.click()
+        self.assert_last_command(6, "GET bpr runtime_enable")
+        self.response(6, {"ok": True, "key": key, "value": "1", "apply": "immediate"})
+        device.choice.setCurrentIndex(device.choice.findData("0"))
+        device.apply.click()
+        self.assert_last_command(7, "SET bpr runtime_enable 0")
+        self.response(7, {"ok": True, "key": key, "value": "0", "apply": "immediate"})
+        self.response(8, {"ok": True, "settings": [settings[0], dict(settings[1], value="0")]})
+        self.assertEqual(device.choice.currentText(), "Off")
+        self.assertEqual(device.saved_cfg_settings(), {"bpr_correction": "1", key: "0"})
+        device.choice.setCurrentIndex(device.choice.findData("1"))
+        device.apply.click()
+        self.assert_last_command(9, "SET bpr runtime_enable 1")
 
     def test_schema_refresh_does_not_recreate_omitted_runtime_settings(self):
         self.handshake()

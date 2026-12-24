@@ -28,7 +28,7 @@ CFG_PATHS = {
         "temporal_previous_percent": "agc_histogram_p1_p99_temporal_previous_percent",
         "minimum_span_dn": "agc_histogram_p1_p99_minimum_span_dn",
     },
-    "bpr": {"enable": "bpr_correction", "threshold": "bpr_threshold"},
+    "bpr": {"enable": "bpr_correction", "runtime_enable": "runtime_bpr_enable"},
     "nuc": {"enable": "nuc_correction"},
     "ffc": {"enable": "ffc_correction", "startup_enable": "ffc_startup_enable",
             "shading_enable": "ffc_shading_enable", "interval_sec": "shutter_interval_sec",

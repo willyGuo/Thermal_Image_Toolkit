@@ -47,6 +47,10 @@ python main.py
 
 - **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
 - **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 為獨立群組，提供即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
+- **Serial Terminal → Device Settings → BPR** 提供 **Static BPR** 與 **Runtime BPR**。選好一項後按 **Read** 讀取，選擇 **On** 或 **Off** 後按 **Write** 即時套用並保存至裝置 CFG。每個開關分別寫入。
+  - **Static BPR** 只切換 `dpc_table.bin` 的補點，保留已建立的動態表。
+  - **Runtime BPR** 開啟後，下一次成功的 FFC 或 FFC Shading 會建立動態表並開始修補，即使 Static BPR 關閉也有效。關閉 Runtime BPR 會立即清除動態表，單獨關閉 FFC 補償則保留動態表。
+  - 兩者皆開時，重疊座標只補一次。要完全停止補點，請將兩者都設為 **Off**。舊韌體的 `bpr_correction` 未標示 `"scope":"static"` 時，仍顯示 **BPR Correction** 總開關。若韌體未提供 `runtime_bpr_enable`，則隱藏 **Runtime BPR**。
 - **Serial Terminal → Device Settings → Weighted Mapping → Adaptive Gain Target Span (Gray)** 設定輸出目標跨度（1～255，預設 160）。支援新版韌體時按 Read All 讀取，調整後按 Write 保存。開啟 Adaptive Gain 才生效。舊版韌體未回報此欄位時會隱藏。
 - **Device Settings → Contrast (AGC)** 提供 **Weighted Mapping** 與 **Percentile Linear**。兩者的預覽均固定使用 ISP Tone Curve。Weighted Mapping 固定採用相鄰區間加權，開啟 Adaptive Gain 時一律執行 LUT Redistribution。連線舊版韌體時會略過已移除的兩個 LUT Apply Mode、Gray Distribution 與 LUT Redistribution 開關，其餘設定仍可讀寫。按 **Write** 將設定儲存至裝置 CFG。
 - **Weighted Mapping → Hot Memory** 由支援的韌體提供。On 會記住實際高溫區，離開後維持 3 秒，再用 10 秒衰減。熱源回來會抵消補償。Off 清除記憶並使用原本曲線計算。按 **Write** 保存，按 **Read** 確認。
