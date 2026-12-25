@@ -32,6 +32,10 @@ python main.py
 
 在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
 
+**Device Settings → Display → Temporal NR** 控制 NT533 預覽時間降噪。勾選 **Enable Temporal NR** 或直接選擇 **Strength**。**Off** 關閉，**Low** 適合移動，**Medium** 兼顧移動與靜態，**High** 適合固定場景。勾選框與選單連動，同一次連線重新勾選會帶回上次選擇的強度，沒有紀錄時帶入 High。按 **Write** 保存，下一幀生效。按 **Read** 讀回。舊韌體未提供此設定時隱藏。
+
+只有 `temporal_nr_strength` 一個儲存值，依序為 0、1、2、3。可在 Console 執行 `GET liveview temporal_nr_strength` 或 `SET liveview temporal_nr_strength 2`。此設定不改動 ISP 3DNR、AGC 統計與匯出 RAW，請在 UVC 預覽比較效果。
+
 **Device Settings → Liveview → FPS** 可選擇 30 或 60 FPS。使用 APP 抽幀的 NT533 韌體時，ATTO640 固定以 60 FPS 模式取像。選擇 30 FPS 時，APP 依時間戳抽幀，60 FPS 時逐張處理。寫入後用 **Maintenance → Restart Liveview** 套用輸出幀率。重新連線後再開啟預覽。
 
 **Sensor & Lens** 可分別讀取 Sensor ADC、VTEMP_D 與 Lens Temp。連線後，Toolkit 依 `LIST sensor commands` 顯示 ATTO640 支援的 GSK、GFID、TINT、CINT。按 **Read** 讀取目前值，在固定的 `0x` 後輸入十六進位數字，再按 **Write**。韌體寫入、回讀驗證並確認儲存至 `tiffany_thermal.cfg` 後，Toolkit 才顯示已存檔。下次開機或重啟 Liveview 時會套用。Application CFG 中的 `off` 表示略過該欄位。

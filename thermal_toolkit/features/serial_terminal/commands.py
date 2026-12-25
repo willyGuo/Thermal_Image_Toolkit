@@ -9,6 +9,7 @@ CFG_PATHS = {
     "liveview": {
         "fps": "fps",
         "mirror": "liveview_mirror",
+        "temporal_nr_strength": "temporal_nr_strength",
         "pseudo_color_mode": "pseudo_color_mode", "startup_skip_frames": "startup_skip_frames",
     },
     "weighted_mapping": {
