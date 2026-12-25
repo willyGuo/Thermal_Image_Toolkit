@@ -32,7 +32,14 @@ python main.py
 
 在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
 
-**Device Settings → Display → Temporal NR** 控制 NT533 預覽時間降噪。勾選 **Enable Temporal NR** 或直接選擇 **Strength**。**Off** 關閉，**Low** 適合移動，**Medium** 兼顧移動與靜態，**High** 適合固定場景。勾選框與選單連動，同一次連線重新勾選會帶回上次選擇的強度，沒有紀錄時帶入 High。按 **Write** 保存，下一幀生效。按 **Read** 讀回。舊韌體未提供此設定時隱藏。
+在 **Device Settings → Group** 下拉選單中，找到 **Noise** 分類，選取下方的 **Temporal NR**。再用 **Setting** 切換要調整的項目。
+
+| Setting | Choice | 用途 |
+|---|---|---|
+| Enable | Off / On | 關閉或恢復同一次連線中上次選擇的強度，沒有紀錄時使用 High |
+| Strength | Off / Low / Medium / High | Off 關閉，Low 適合移動，Medium 兼顧動態與靜態，High 適合固定場景 |
+
+選擇強度會同步更新開關。按 **Write** 保存，下一幀生效。按 **Read** 讀回裝置設定。NT533 v4.4.16 可直接使用此介面，舊韌體未回報時間降噪時不顯示此項。
 
 只有 `temporal_nr_strength` 一個儲存值，依序為 0、1、2、3。可在 Console 執行 `GET liveview temporal_nr_strength` 或 `SET liveview temporal_nr_strength 2`。此設定不改動 ISP 3DNR、AGC 統計與匯出 RAW，請在 UVC 預覽比較效果。
 

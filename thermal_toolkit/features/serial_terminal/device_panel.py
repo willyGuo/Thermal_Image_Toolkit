@@ -6,7 +6,7 @@ from PyQt5.QtGui import QRegularExpressionValidator
 from PyQt5.QtWidgets import QMessageBox, QProgressBar
 from thermal_toolkit.core.constants import UVC_FPS_OPTIONS
 from thermal_toolkit.core.qt import (
-    QCheckBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget, Qt,
 )
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
@@ -33,7 +33,7 @@ SETTING_LABELS = {
     "agc_weighted_adaptive_gain_target_span": "Adaptive Gain Target Span (Gray)",
     "bpr_correction": "Static BPR",
     "runtime_bpr_enable": "Runtime BPR",
-    "temporal_nr_strength": "Temporal NR",
+    "temporal_nr_strength": "Strength",
     "fps": "FPS",
     "gamma": "Gamma",
     "shutter": "Position",
@@ -45,15 +45,20 @@ SETTING_LABELS = {
 }
 
 RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter"}
+NR_LEVELS = ("Off", "Low", "Medium", "High")
 GROUP_SECTIONS = (
     ("Liveview & Display", ("Liveview", "Display", "Gamma")),
     ("Contrast (AGC)", ("Weighted Mapping", "Percentile Linear")),
+    ("Noise", ("Temporal NR",)),
     ("Correction & Shutter", ("BPR", "TDC", "NUC", "FFC", "Shutter")),
 )
 
 
 def _setting_group(item):
     key = item["key"]
+    if key == "temporal_nr_strength":
+        # NT533 v4.4.16 reports Display. Keep the wire schema unchanged.
+        return "Temporal NR"
     if key in RUNTIME_GROUPS:
         return RUNTIME_GROUPS[key]
     return GROUP_LABELS.get(CFG_KEYS[key][0], item["group"])
@@ -204,10 +209,7 @@ class DevicePanel(QWidget):
         form.addRow("Group", self.group)
         form.addRow("Setting", self.key)
         form.addRow("Value", self.value)
-        self.temporal_nr_enable = QCheckBox("Enable Temporal NR")
         self._last_temporal_nr = "3"
-        form.addRow(self.temporal_nr_enable)
-        self.temporal_nr_enable.hide()
         form.addRow("Choice", self.choice)
         self.value_label = form.labelForField(self.value)
         self.choice_label = form.labelForField(self.choice)
@@ -335,9 +337,8 @@ class DevicePanel(QWidget):
         sections.addStretch()
 
         self.group.currentIndexChanged.connect(self._group_changed)
-        self.key.currentIndexChanged.connect(self._key_changed)
+        self.key.currentIndexChanged.connect(lambda: self._key_changed(keep_nr=True))
         self.choice.currentIndexChanged.connect(self._choice_changed)
-        self.temporal_nr_enable.clicked.connect(self._toggle_temporal_nr)
         self.refresh.clicked.connect(lambda: self.command.emit("LIST system settings"))
         self.read.clicked.connect(self._read)
         self.apply.clicked.connect(self._apply)
@@ -391,7 +392,7 @@ class DevicePanel(QWidget):
         for control in (self.snapshot, self.start, self.snapshot_stage, self.record_stage, self.record_count):
             control.setEnabled(self.ready and not blocked)
         self.stop.setEnabled(self.ready and active)
-        for control in (self.group, self.key, self.value, self.choice, self.temporal_nr_enable, self.read, self.refresh):
+        for control in (self.group, self.key, self.value, self.choice, self.read, self.refresh):
             control.setEnabled(self.ready and not blocked and bool(self.schema))
         self._update_apply_enabled()
         for command, button in self.action_buttons.items():
@@ -516,6 +517,9 @@ class DevicePanel(QWidget):
         settings = (item for item in self.schema.values() if _setting_group(item) == group)
         for item in sorted(settings, key=lambda item: not _is_switch(item)):
             key = item["key"]
+            if key == "temporal_nr_strength":
+                # Two views of one CFG value. Enable is local to this dropdown.
+                self.key.addItem("Enable", "temporal_nr_enable")
             label = key.removeprefix("agc_histogram_p1_p99_").removeprefix("agc_weighted_").replace("_", " ").title()
             label = SETTING_LABELS.get(key, label)
             if key == "bpr_correction" and not self._independent_bpr():
@@ -524,28 +528,25 @@ class DevicePanel(QWidget):
         self.key.blockSignals(False)
         self._key_changed()
 
-    def _toggle_temporal_nr(self, checked):
-        # Both controls edit one pending value. Only Write sends it to the device.
-        self.choice.setCurrentIndex(self.choice.findData(self._last_temporal_nr if checked else "0"))
+    def _device_key(self):
+        key = self.key.currentData()
+        return "temporal_nr_strength" if key == "temporal_nr_enable" else key
 
     def _choice_changed(self):
-        if self.key.currentData() == "temporal_nr_strength":
+        if self._device_key() == "temporal_nr_strength":
             level = self.choice.currentData()
-            enabled = level in ("1", "2", "3")
-            if enabled:
+            if level in ("1", "2", "3"):
                 self._last_temporal_nr = level
-            self.temporal_nr_enable.setChecked(enabled)
         self._update_apply_enabled()
 
-    def _key_changed(self):
-        key = self.key.currentData()
+    def _key_changed(self, *, keep_nr=False):
+        key = self._device_key()
         is_nr = key == "temporal_nr_strength"
-        self.settings_section.set_body_widget_visible(self.temporal_nr_enable, is_nr)
-        self.choice_label.setText("Strength" if is_nr else "Choice")
         if key not in self.schema:
             return
         item = self.schema[key]
         self.key.setToolTip(key)
+        selected = str(item["value"])
         options = None
         if _is_switch(item):
             options = [("Off", "0"), ("On", "1")]
@@ -553,7 +554,15 @@ class DevicePanel(QWidget):
             options = [(f"{fps} FPS", str(fps)) for fps in UVC_FPS_OPTIONS
                        if item["min"] <= fps <= item["max"]]
         elif is_nr:
-            options = [(name, str(n)) for n, name in enumerate(("Off", "Low", "Medium", "High"))]
+            # Keep uncommitted edits when switching between Enable and Strength.
+            # A fresh Group, Read or Read All starts from the device value.
+            if keep_nr and self.choice.currentData() is not None:
+                selected = self.choice.currentData()
+            if self.key.currentData() == "temporal_nr_enable":
+                on_level = selected if selected in ("1", "2", "3") else self._last_temporal_nr
+                options = [("Off", "0"), ("On", on_level)]
+            else:
+                options = [(name, str(n)) for n, name in enumerate(NR_LEVELS)]
         elif key == "pseudo_color_mode":
             options = [(name, str(n)) for n, name in enumerate(("Grayscale", "Reverse", "Rainbow", "Hot Iron"))]
         elif key == "shutter":
@@ -571,7 +580,7 @@ class DevicePanel(QWidget):
                 self.choice.addItem(label, value)
             if key == "shutter" and item["value"] == "unknown":
                 self.choice.model().item(0).setEnabled(False)
-            index = self.choice.findData(str(item["value"]))
+            index = self.choice.findData(selected)
             self.choice.setCurrentIndex(index if key == "fps" or is_nr else max(0, index))
             self.choice.blockSignals(False)
             self._choice_changed()
@@ -594,9 +603,13 @@ class DevicePanel(QWidget):
                 "tdc_sensor_reference_temperature_c", "tdc_lens_reference_temperature_c",
             ):
                 hint = "Saved to CFG. Applies when the background TDC update completes."
-            if is_nr:
-                hint = ("Write saves the selection for the next frame. Low follows motion faster. "
-                        "High smooths steady scenes. ISP 3DNR is separate.")
+            if self.key.currentData() == "temporal_nr_enable":
+                level = NR_LEVELS[int(self._last_temporal_nr)]
+                hint = (f"On uses {level}. Select Strength to change it. "
+                        "Write saves the selection for the next frame.")
+            elif is_nr:
+                hint = ("Low follows motion faster. High smooths steady scenes. "
+                        "Off disables Temporal NR. Write applies on the next frame.")
             if key == "runtime_bpr_enable":
                 if self._independent_bpr():
                     hint = ("Saved to CFG. On repairs dynamic points after the next successful FFC, "
@@ -616,7 +629,7 @@ class DevicePanel(QWidget):
 
     def _update_apply_enabled(self):
         ready = self.ready and not self.capture_active and not self.control_pending and bool(self.schema)
-        key = self.key.currentData()
+        key = self._device_key()
         position_selected = key != "shutter" or self.choice.currentData() in ("open", "closed")
         valid_choice = key not in ("fps", "temporal_nr_strength") or self.choice.currentIndex() >= 0
         self.apply.setEnabled(ready and position_selected and valid_choice)
@@ -624,15 +637,14 @@ class DevicePanel(QWidget):
     def update_value(self, key, value):
         if key in self.schema:
             self.schema[key]["value"] = value
-            if self.key.currentData() == key:
+            if self._device_key() == key:
                 self._key_changed()
 
     def _read(self):
-        key = self.key.currentData()
-        self.command.emit(setting_command("GET", key))
+        self.command.emit(setting_command("GET", self._device_key()))
 
     def _apply(self):
-        key = self.key.currentData()
+        key = self._device_key()
         if key in ("fps", "temporal_nr_strength"):
             value = self.choice.currentData()
             if value is None:
