@@ -13,7 +13,7 @@ from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 from .commands import (
     CFG_KEYS, GROUP_LABELS, SENSOR_REGISTERS, RAW_STAGE_LABELS,
-    LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, setting_command,
+    LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, VTEMP_COMMAND, setting_command,
 )
 
 
@@ -301,10 +301,13 @@ class DevicePanel(QWidget):
         grid.setColumnStretch(1, 1)
         self.sensor_temperature = QLabel("Not read")
         self.lens_temperature = QLabel("Not read")
-        for row, (title, label, command) in enumerate((
-            ("Sensor Temp (°C)", self.sensor_temperature, SENSOR_TEMPERATURE_COMMAND),
-            ("Lens Temp (°C)", self.lens_temperature, LENS_TEMPERATURE_COMMAND),
-        )):
+        self.vtemp_temperature = QLabel("Not read")
+        self.temperature_rows = {
+            SENSOR_TEMPERATURE_COMMAND: ("Sensor ADC (°C)", self.sensor_temperature),
+            VTEMP_COMMAND: ("VTEMP_D (°C)", self.vtemp_temperature),
+            LENS_TEMPERATURE_COMMAND: ("Lens Temp (°C)", self.lens_temperature),
+        }
+        for row, (command, (title, label)) in enumerate(self.temperature_rows.items()):
             grid.addWidget(QLabel(title), row, 0)
             grid.addWidget(label, row, 1)
             grid.addWidget(self._action_button("Read", command), row, 2)
@@ -312,9 +315,10 @@ class DevicePanel(QWidget):
         self.sensor_divider = QFrame()
         self.sensor_divider.setFixedHeight(1)
         self.sensor_divider.setStyleSheet("background-color: #424850;")
-        grid.addWidget(self.sensor_divider, 2, 0, 1, 4)
+        divider_row = len(self.temperature_rows)
+        grid.addWidget(self.sensor_divider, divider_row, 0, 1, 4)
         self.sensor_rows = {
-            name: SensorRegisterRow(name, self.sensors_section, grid, 3 + 2 * i, self.command.emit)
+            name: SensorRegisterRow(name, self.sensors_section, grid, divider_row + 1 + 2 * i, self.command.emit)
             for i, name in enumerate(SENSOR_REGISTERS)
         }
 
@@ -456,15 +460,25 @@ class DevicePanel(QWidget):
         if isinstance(enabled, bool):
             self.update_value("gamma", "1" if enabled else "0")
 
-    def temperature_notice(self, message, module=None):
-        for name, label in (("sensor", self.sensor_temperature), ("lens", self.lens_temperature)):
-            if module is None or module == name:
+    def temperature_notice(self, message, command=None):
+        for key, (_, label) in self.temperature_rows.items():
+            if command is None or command == key:
                 label.setText(message)
+                label.setToolTip("")
 
-    def update_temperature(self, module, value):
+    def update_temperature(self, command, value):
         temperature = value.get("value")
         valid = type(temperature) in (int, float) and math.isfinite(temperature)
-        self.temperature_notice(f"{temperature:.4f}" if valid else "Read failed", module)
+        if command == VTEMP_COMMAND:
+            age, frames = value.get("age_ms"), value.get("frames")
+            valid = (valid and value.get("module") == "sensor" and value.get("parameter") == "vtemp"
+                     and value.get("unit") == "C" and type(age) is int and 0 <= age < 1000
+                     and type(frames) is int and 4 <= frames <= 30)
+        self.temperature_notice(f"{temperature:.4f}" if valid else "Read failed", command)
+        if command == VTEMP_COMMAND and valid:
+            self.vtemp_temperature.setToolTip(
+                f"Average of {frames} frames. Newest sample was {age} ms old when read."
+            )
 
     def set_sensor_commands(self, commands):
         for row in self.sensor_rows.values():

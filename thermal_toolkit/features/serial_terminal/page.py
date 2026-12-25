@@ -615,7 +615,7 @@ class SerialTerminalPage(QWidget):
         sent = time.monotonic()
         self._pending[self._request_id] = (command, sent, quiet)
         if command in TEMPERATURE_COMMANDS and not quiet:
-            self.device.temperature_notice("Reading...", cmd.module)
+            self.device.temperature_notice("Reading...", cmd.text)
         elif cmd.is_sensor_register:
             self.device.sensor_rows[cmd.parameter].notice("")
         if cmd.kind == "status" and cmd.module in ("system", "raw"):
@@ -687,8 +687,9 @@ class SerialTerminalPage(QWidget):
                 return
             error = value.get("error", "Device rejected request")
             self.append_record("ERROR", f"{command}: {error}")
-            if cmd.kind in ("sensor_temperature", "lens_temperature"):
-                self.device.temperature_notice("Read failed", cmd.module)
+            if cmd.text in TEMPERATURE_COMMANDS:
+                notice = "Unavailable" if error == "VTEMP_UNAVAILABLE" else "Read failed"
+                self.device.temperature_notice(notice, cmd.text)
             elif cmd.is_sensor_register:
                 label = cmd.parameter.upper()
                 action = "read" if cmd.kind.endswith("_get") else "write"
@@ -760,8 +761,8 @@ class SerialTerminalPage(QWidget):
         if cmd.kind == "hello":
             if value.get("protocol") != 1 or not value.get("raw_ack"):
                 raise ValueError("Unsupported device protocol")
-            for module, command in zip(("sensor", "lens"), TEMPERATURE_COMMANDS):
-                self.device.set_action_supported(command, value.get(f"{module}_temperature") is True)
+            for command, capability in TEMPERATURE_COMMANDS.items():
+                self.device.set_action_supported(command, value.get(capability) is True)
             self._link_session = value["link_session"]
             version = value.get("firmware")
             self._firmware_version = version if isinstance(version, str) and version else None
@@ -834,8 +835,8 @@ class SerialTerminalPage(QWidget):
         elif cmd.kind == "shutter_set":
             self.device.update_shutter("open" if command.split()[-1] == "OPEN" else "closed")
             self.send_command("GET system status", quiet=True)
-        elif cmd.kind in ("sensor_temperature", "lens_temperature"):
-            self.device.update_temperature(cmd.module, value)
+        elif cmd.text in TEMPERATURE_COMMANDS:
+            self.device.update_temperature(cmd.text, value)
         elif cmd.is_sensor_register:
             label = cmd.parameter.upper()
             notice = ""
@@ -1135,8 +1136,8 @@ class SerialTerminalPage(QWidget):
                     break
                 elif cmd.kind in ("gamma_set", "shutter_set"):
                     self.send_command("GET system status", quiet=True)
-                elif cmd.kind in ("sensor_temperature", "lens_temperature"):
-                    self.device.temperature_notice("Read timed out", cmd.module)
+                elif cmd.text in TEMPERATURE_COMMANDS:
+                    self.device.temperature_notice("Read timed out", cmd.text)
                 elif cmd.is_sensor_register:
                     label = cmd.parameter.upper()
                     self.device.sensor_rows[cmd.parameter].notice(

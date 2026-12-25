@@ -52,7 +52,12 @@ RAW_STAGE_LABELS = {
 RAW_STAGES = tuple(RAW_STAGE_LABELS)
 SENSOR_TEMPERATURE_COMMAND = "GET sensor temperature"
 LENS_TEMPERATURE_COMMAND = "GET lens temperature"
-TEMPERATURE_COMMANDS = (SENSOR_TEMPERATURE_COMMAND, LENS_TEMPERATURE_COMMAND)
+VTEMP_COMMAND = "GET sensor vtemp"
+TEMPERATURE_COMMANDS = {
+    SENSOR_TEMPERATURE_COMMAND: "sensor_temperature",
+    VTEMP_COMMAND: "sensor_vtemp",
+    LENS_TEMPERATURE_COMMAND: "lens_temperature",
+}
 SENSOR_COMMAND_LIST = "LIST sensor commands"
 # Writable limits for ATTO640D-04. LIST sensor commands narrows TINT by mode.
 SENSOR_REGISTERS = {
@@ -105,8 +110,10 @@ class Command:
 
     @property
     def blocks_controls(self):
-        return self.is_sensor_register or self.kind in {"cfg_set", "gamma_set", "shutter_set", "sensor_temperature",
-                             "lens_temperature", "ffc", "ffc_raw", "restart", "dfu", "file", "tdc_capture", "tdc_reload"} or self.kind.startswith("nuc_")
+        return self.is_sensor_register or self.text in TEMPERATURE_COMMANDS or self.kind in {
+            "cfg_set", "gamma_set", "shutter_set", "ffc", "ffc_raw", "restart",
+            "dfu", "file", "tdc_capture", "tdc_reload",
+        } or self.kind.startswith("nuc_")
 
 
 def setting_command(action, key, value=None):
@@ -143,8 +150,8 @@ def decode_command(text):
                 return Command(clean, "tone_curve", module, parameter)
             if action == "GET" and parameter == "status" and module in ("system", "liveview", "nuc", "tdc", "ffc", "raw"):
                 return Command(clean, "status", module, parameter)
-            if action == "GET" and module in ("sensor", "lens") and parameter == "temperature":
-                return Command(clean, f"{module}_temperature", module, parameter)
+            if clean in TEMPERATURE_COMMANDS:
+                return Command(clean, TEMPERATURE_COMMANDS[clean], module, parameter)
             if module == "sensor" and parameter in SENSOR_REGISTERS:
                 return Command(clean, f"{parameter}_{action.lower()}", module, parameter)
     if words and words[0] == "EXEC":

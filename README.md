@@ -34,7 +34,7 @@ python main.py
 
 **Device Settings → Liveview → FPS** 可選擇 30 或 60 FPS。使用 APP 抽幀的 NT533 韌體時，ATTO640 固定以 60 FPS 模式取像。選擇 30 FPS 時，APP 依時間戳抽幀，60 FPS 時逐張處理。寫入後用 **Maintenance → Restart Liveview** 套用輸出幀率。重新連線後再開啟預覽。
 
-**Sensor & Lens** 可讀取 Sensor Temp 與 Lens Temp。連線後，Toolkit 依 `LIST sensor commands` 顯示 ATTO640 支援的 GSK、GFID、TINT、CINT。按 **Read** 讀取目前值，在固定的 `0x` 後輸入十六進位數字，再按 **Write**。韌體寫入、回讀驗證並確認儲存至 `tiffany_thermal.cfg` 後，Toolkit 才顯示已存檔。下次開機或重啟 Liveview 時會套用。Application CFG 中的 `off` 表示略過該欄位。
+**Sensor & Lens** 可分別讀取 Sensor ADC、VTEMP_D 與 Lens Temp。連線後，Toolkit 依 `LIST sensor commands` 顯示 ATTO640 支援的 GSK、GFID、TINT、CINT。按 **Read** 讀取目前值，在固定的 `0x` 後輸入十六進位數字，再按 **Write**。韌體寫入、回讀驗證並確認儲存至 `tiffany_thermal.cfg` 後，Toolkit 才顯示已存檔。下次開機或重啟 Liveview 時會套用。Application CFG 中的 `off` 表示略過該欄位。
 
 | 欄位 | 輸入範圍 | Console 寫入範例 | CFG key |
 |---|---|---|---|
@@ -57,7 +57,8 @@ python main.py
 - **RAW Capture to PC** 提供 **Snapshot** 和 **Recording**。兩者都可選 **Original RAW**、**Corrected RAW** 或 **AGC Output RAW**。Snapshot 另可選 **All available stages**。Recording 預設為 **Corrected RAW**，選好階段與目標張數後按 **Start Recording**。**Stop** 會等待當前傳輸的一張完成。
 - **Calibration** 提供 BPR、NUC、手動 FFC 和 FFC Shading。支援的 533 韌體可用 **Run FFC + Save RAW**，將實際用來校正的四組 Original 和 FFC 輸入 RAW 存到同一個結果資料夾。執行 **FFC Shading** 前先對準均勻黑體。
 - **File Transfer** 提供 CFG、DPC、NUC K/B 和 FFC Shading 的上傳與下載。
-- **Temperature** 提供 Sensor、Lens 各自的 **Read**，分別送出 `GET sensor temperature`、`GET lens temperature`。單位 °C、顯示小數四位；讀取、失敗、逾時只更新該通道。需要韌體回報 API 2 與對應的 `sensor_temperature`／`lens_temperature` 能力；讀取不依賴 TDC 開關。
+- **Temperature** 在 Sensor ADC、VTEMP_D、Lens Temp 各有一個 **Read**，依序送出 `GET sensor temperature`、`GET sensor vtemp`、`GET lens temperature`。需要 API 2 與各自的 `sensor_temperature`、`sensor_vtemp`、`lens_temperature` 能力。讀值以 °C 顯示至小數四位。失敗或逾時只更新該通道。
+- **VTEMP_D** 是感測器本身的數位溫度，滑鼠停在讀值上可查看樣本幀數和最新一幀的時間差。舊韌體未提供此能力時按鈕會停用。若回覆 `VTEMP_UNAVAILABLE`，請確認 Liveview 已啟動、ATTO640 驅動的模式訊息顯示 `RX 648x480`，且最近一秒內有至少 4 個有效幀。讀取不會切換 TDC 的溫度來源。
 
 RAW 沿用全域 output root，預設保存到 `Thermal_RAW_Results/virtual_com/<timestamp>/`，包含 RAW、`manifest.json` 與每檔 metadata 的 `frames.jsonl`。底部的 **Open Last Result Folder** 會開啟最近成功收到 RAW 的資料夾；只連線或讀設定不會建立結果資料夾。
 
@@ -124,6 +125,7 @@ SET percentile_linear percentile_low 1
 GET gamma enable
 SET shutter state OPEN
 GET sensor temperature
+GET sensor vtemp
 GET lens temperature
 EXEC raw SNAPSHOT all
 EXEC raw RECORD corrected 30

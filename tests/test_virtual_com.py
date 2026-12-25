@@ -235,11 +235,13 @@ class QtProtocolTests(unittest.TestCase):
         self.page.port.feed(encode_frame(RESPONSE, request, 0, 0, js(value)))
 
     def handshake(self, *, nuc_calibration=False, bpr_capture=False, firmware=None, initial_status=None,
-                  record_crc_retry=False, ffc_raw_capture=False, snapshot_crc_retry=False, tdc_temperature=False,
+                  record_crc_retry=False, ffc_raw_capture=False, snapshot_crc_retry=False, tdc_temperature=False, sensor_vtemp=False,
                   bpr_crc_retry=False, nuc_crc_retry=False, sensor_commands=(), nuc_unpatched=True, joint=False):
         hello = {"ok": True, "protocol": 1, "raw_ack": True, "link_session": 5, "device": "NT533"}
         if tdc_temperature:
             hello.update(sensor_temperature=True, lens_temperature=True)
+        if sensor_vtemp:
+            hello["sensor_vtemp"] = True
         if record_crc_retry:
             hello["record_crc_retry"] = True
         if ffc_raw_capture:
@@ -1138,9 +1140,51 @@ class QtProtocolTests(unittest.TestCase):
         self.assertNotIn("v3.5.0", p.status_label.text())
         self.assertFalse(p.device.read_status.isEnabled())
 
+    def test_vtemp_d_has_its_own_readout_and_rejects_stale_samples(self):
+        self.handshake(tdc_temperature=True, sensor_vtemp=True)
+        p = self.page
+        adc = p.device.action_buttons["GET sensor temperature"]
+        digital = p.device.action_buttons["GET sensor vtemp"]
+        label = p.device.vtemp_temperature
+        grid = p.device.sensors_section.layout()
+        self.assertIs(grid.itemAtPosition(1, 1).widget(), label)
+        self.assertIs(grid.itemAtPosition(1, 2).widget(), digital)
+        self.assertIs(grid.itemAtPosition(3, 0).widget(), p.device.sensor_divider)
+        adc.click()
+        self.response(5, dict(ok=True, value=42.25))
+        digital.click()
+        self.assertEqual(p.port.writes[-1], b"@6 GET sensor vtemp\r\n")
+        self.assertEqual(label.text(), "Reading...")
+        self.assertFalse(digital.isEnabled())
+        sample = dict(ok=True, module="sensor", parameter="vtemp", unit="C",
+                      frames=30, age_ms=12, value=49.218)
+        self.response(6, sample)
+        self.assertEqual(label.text(), "49.2180")
+        self.assertIn("12 ms", label.toolTip())
+        for i, bad in enumerate((dict(age_ms=1000), dict(frames=3), dict(value=True),
+                                 dict(value=float("nan")), dict(parameter="temperature")), 7):
+            digital.click()
+            self.response(i, {**sample, **bad})
+            self.assertEqual(label.text(), "Read failed")
+        digital.click()
+        self.response(12, dict(ok=False, error="VTEMP_UNAVAILABLE"))
+        self.assertEqual(label.text(), "Unavailable")
+        self.assertEqual(label.toolTip(), "")
+        digital.click()
+        command, sent, quiet = p._pending[13]
+        p._pending[13] = (command, sent - 11, quiet)
+        p._check_timeouts()
+        self.assertEqual(label.text(), "Read timed out")
+        self.assertEqual(p.device.sensor_temperature.text(), "42.2500")
+        self.assertEqual(p.device.lens_temperature.text(), "Not read")
+        p.disconnect_port()
+        self.assertFalse(digital.isEnabled())
+        self.assertEqual(label.text(), "Not read")
+
     def test_individual_temperature_reads_keep_other_channel_and_clear_on_disconnect(self):
         self.handshake(tdc_temperature=True)
         p = self.page
+        self.assertFalse(p.device.action_buttons["GET sensor vtemp"].isEnabled())
         sensor = p.device.action_buttons["GET sensor temperature"]
         lens = p.device.action_buttons["GET lens temperature"]
         sensor.click()
