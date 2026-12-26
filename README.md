@@ -32,6 +32,16 @@ python main.py
 
 在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
 
+**Device Settings → Liveview → Video Output** 可在 Liveview 運行時切換輸出。韌體回報 `output_route` 時才會顯示此選項。
+
+| Choice | 輸出 |
+|---|---|
+| UVC Only | 電腦開啟 UVC 預覽後送出 MJPEG，預設模式 |
+| MIPI DSI Only | 只更新面板。UVC 視窗可能停在最後一幀，Virtual COM 仍可操作 |
+| UVC + MIPI DSI | 面板持續更新。電腦同時可開啟或關閉 UVC 預覽 |
+
+先選 **UVC + MIPI DSI** 並按 **Write**，確認面板正常後再視需要切至 **MIPI DSI Only**。按 **Read** 可核對已保存的選項和下方的 **Active output**。若顯示 DSI error，請確認面板驅動與連接，再按 **Write**。若 UVC 播放器已因逾時退出，切回 UVC 後重新開啟預覽。Console 可用 `GET liveview output_route` 查保存值、`GET liveview status` 查運行路徑與 DSI 送幀計數。
+
 在 **Device Settings → Group** 下拉選單中，找到 **Noise** 分類，選取下方的 **Temporal NR**。再用 **Setting** 切換要調整的項目。
 
 | Setting | Choice | 用途 |

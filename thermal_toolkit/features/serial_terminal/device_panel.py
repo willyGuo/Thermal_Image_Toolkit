@@ -35,6 +35,7 @@ SETTING_LABELS = {
     "runtime_bpr_enable": "Runtime BPR",
     "temporal_nr_strength": "Strength",
     "fps": "FPS",
+    "output_route": "Video Output",
     "gamma": "Gamma",
     "shutter": "Position",
     "shutter_interval_sec": "Periodic FFC Interval (s)",
@@ -45,6 +46,7 @@ SETTING_LABELS = {
 }
 
 RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter"}
+OUTPUT_ROUTES = ("UVC Only", "MIPI DSI Only", "UVC + MIPI DSI")
 NR_LEVELS = ("Off", "Low", "Medium", "High")
 GROUP_SECTIONS = (
     ("Liveview & Display", ("Liveview", "Display", "Gamma")),
@@ -187,6 +189,7 @@ class DevicePanel(QWidget):
         self.setAttribute(Qt.WA_StyledBackground)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.schema = {}
+        self._output_status = ""
         self.ready = False
         self.capture_active = False
         self.control_pending = False
@@ -369,6 +372,7 @@ class DevicePanel(QWidget):
         self.ready = ready
         if not ready:
             self._last_temporal_nr = "3"
+            self._output_status = ""
             self.temperature_notice("Not read")
             self.set_sensor_commands([])
             self.control_pending = False
@@ -563,6 +567,9 @@ class DevicePanel(QWidget):
                 options = [("Off", "0"), ("On", on_level)]
             else:
                 options = [(name, str(n)) for n, name in enumerate(NR_LEVELS)]
+        elif key == "output_route":
+            options = [(label, str(n)) for n, label in enumerate(OUTPUT_ROUTES)
+                       if item["min"] <= n <= item["max"]]
         elif key == "pseudo_color_mode":
             options = [(name, str(n)) for n, name in enumerate(("Grayscale", "Reverse", "Rainbow", "Hot Iron"))]
         elif key == "shutter":
@@ -581,7 +588,7 @@ class DevicePanel(QWidget):
             if key == "shutter" and item["value"] == "unknown":
                 self.choice.model().item(0).setEnabled(False)
             index = self.choice.findData(selected)
-            self.choice.setCurrentIndex(index if key == "fps" or is_nr else max(0, index))
+            self.choice.setCurrentIndex(index if key in ("fps", "output_route") or is_nr else max(0, index))
             self.choice.blockSignals(False)
             self._choice_changed()
         else:
@@ -610,6 +617,8 @@ class DevicePanel(QWidget):
             elif is_nr:
                 hint = ("Low follows motion faster. High smooths steady scenes. "
                         "Off disables Temporal NR. Write applies on the next frame.")
+            if key == "output_route":
+                hint = self._output_hint()
             if key == "runtime_bpr_enable":
                 if self._independent_bpr():
                     hint = ("Saved to CFG. On repairs dynamic points after the next successful FFC, "
@@ -627,11 +636,30 @@ class DevicePanel(QWidget):
             self.apply_hint.setText(hint)
         self._update_apply_enabled()
 
+    def _output_hint(self):
+        return (self._output_status +
+                "Write saves and switches the output. MIPI DSI Only pauses UVC video. "
+                "Virtual COM stays connected. Read checks the active output.")
+
+    def update_output_status(self, status):
+        # The saved preference can differ from the output in use after a panel failure.
+        route = status.get("output_route_active")
+        if type(route) is not int or not 0 <= route < len(OUTPUT_ROUTES):
+            return
+        name = OUTPUT_ROUTES[route] if status.get("liveview", True) else "Stopped"
+        self._output_status = f"Active output: {name}. "
+        if route and "dsi_submitted" in status and "dsi_dropped" in status:
+            self._output_status += f"DSI submitted {status['dsi_submitted']}, dropped {status['dsi_dropped']}. "
+        if status.get("dsi_error"):
+            self._output_status += f"DSI error {status['dsi_error']}. Check the panel and retry. "
+        if self._device_key() == "output_route":
+            self.apply_hint.setText(self._output_hint())
+
     def _update_apply_enabled(self):
         ready = self.ready and not self.capture_active and not self.control_pending and bool(self.schema)
         key = self._device_key()
         position_selected = key != "shutter" or self.choice.currentData() in ("open", "closed")
-        valid_choice = key not in ("fps", "temporal_nr_strength") or self.choice.currentIndex() >= 0
+        valid_choice = key not in ("fps", "temporal_nr_strength", "output_route") or self.choice.currentIndex() >= 0
         self.apply.setEnabled(ready and position_selected and valid_choice)
 
     def update_value(self, key, value):
@@ -645,7 +673,7 @@ class DevicePanel(QWidget):
 
     def _apply(self):
         key = self._device_key()
-        if key in ("fps", "temporal_nr_strength"):
+        if key in ("fps", "temporal_nr_strength", "output_route"):
             value = self.choice.currentData()
             if value is None:
                 return

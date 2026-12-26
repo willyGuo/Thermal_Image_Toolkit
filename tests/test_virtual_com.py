@@ -446,6 +446,44 @@ class QtProtocolTests(unittest.TestCase):
         self.assertNotIn("output_mode", device.saved_cfg_settings())
         self.assertNotIn("runtime_skip_frames", device.saved_cfg_settings())
 
+    def test_output_route_live_switch_status_and_failed_setup(self):
+        self.handshake()
+        device = self.page.device
+        self.assertNotIn("output_route", device.schema)
+        route = dict(key="output_route", group="Liveview", value="0", min=0, max=2, step=1, apply="frame")
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": [route]})
+        self.assertEqual(device.group.currentText(), "Liveview")
+        self.assertEqual(device.key.currentText(), "Video Output")
+        self.assertEqual([device.choice.itemText(i) for i in range(device.choice.count())],
+                         ["UVC Only", "MIPI DSI Only", "UVC + MIPI DSI"])
+        device.choice.setCurrentText("UVC + MIPI DSI")
+        device.apply.click()
+        self.assert_last_command(6, "SET liveview output_route 2")
+        self.assertFalse(device.apply.isEnabled())
+        self.response(6, {"ok": True, "key": "output_route", "value": "2", "apply": "frame"})
+        self.assert_last_command(8, "GET liveview status")
+        self.response(7, {"ok": True, "settings": [dict(route, value="2")]})
+        self.response(8, {"ok": True, "liveview": True, "output_route_active": 2, "dsi_error": 0,
+                          "dsi_submitted": 60, "dsi_dropped": 1})
+        self.assertIn("DSI submitted 60, dropped 1", device.apply_hint.text())
+        self.assertIn("Active output: UVC + MIPI DSI", device.apply_hint.text())
+        device.choice.setCurrentText("MIPI DSI Only")
+        device.apply.click()
+        self.assert_last_command(9, "SET liveview output_route 1")
+        self.response(9, {"ok": False, "error": "SETTING_REJECTED"})
+        self.assert_last_command(10, "GET liveview output_route")
+        self.response(10, {"ok": True, "key": "output_route", "value": "2"})
+        self.assert_last_command(11, "GET liveview status")
+        self.response(11, {"ok": True, "liveview": True, "output_route_active": 0, "dsi_error": -12})
+        self.assertIn("Active output: UVC Only", device.apply_hint.text())
+        self.assertIn("DSI error -12", device.apply_hint.text())
+        self.assertEqual(device.choice.currentText(), "UVC + MIPI DSI")
+        self.assertEqual(device.saved_cfg_settings(), {"output_route": "2"})
+        device.choice.setCurrentText("UVC Only")
+        device.apply.click()
+        self.assert_last_command(12, "SET liveview output_route 0")
+
     def test_liveview_fps_offers_and_writes_only_30_or_60(self):
         self.handshake()
         p = self.page

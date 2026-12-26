@@ -10,7 +10,8 @@ from thermal_toolkit.features.serial_terminal.commands import (
 
 class CommandVocabularyTests(unittest.TestCase):
     def test_cfg_parameters_use_only_module_paths(self):
-        self.assertEqual(len(CFG_KEYS), 33)
+        self.assertEqual(len(CFG_KEYS), 34)
+        self.assertEqual(CFG_KEYS["output_route"], ("liveview", "output_route"))
         self.assertEqual(CFG_KEYS["temporal_nr_strength"], ("liveview", "temporal_nr_strength"))
         self.assertEqual(CFG_PATHS["bpr"], {"enable": "bpr_correction", "runtime_enable": "runtime_bpr_enable"})
         self.assertEqual(decode_command("GET bpr threshold").kind, "other")
@@ -116,15 +117,16 @@ class CommandVocabularyTests(unittest.TestCase):
 
     def test_toolkit_and_firmware_cfg_registries_match_when_checkout_is_available(self):
         workspace = Path(__file__).resolve().parents[1]
-        source = (workspace.parents[1] / "03_Novatek/04_Develop/03_VM/ShareFolder/Novatek_533/Novatek_533_POC"
-                  / "Pipeline/command/application_command.c")
-        if not source.is_file():
+        checkout = (workspace.parents[1] /
+                    "03_Novatek/04_Develop/03_VM/ShareFolder/Novatek_533/Novatek_533_POC")
+        if not checkout.is_dir():
             self.skipTest("Matching NT533 checkout is not available.")
-        firmware = source.read_text(encoding="utf-8")
+        firmware = (checkout / "Control/API/application_command.c").read_text(encoding="utf-8")
         modules = firmware.split("vcom_app_modules[] = {", 1)[1].split("};", 1)[0]
         self.assertEqual(set(re.findall(r'"([^"]+)"', modules)), MODULES)
-        block = firmware.split("vcom_app_settings[] = {", 1)[1].split("};", 1)[0]
-        rows = re.findall(r'\{"([^"{}]+)", "([^"{}]+)", "([^"{}]+)"\}', block)
+        settings = (checkout / "Config/config_settings.def").read_text(encoding="utf-8")
+        rows = re.findall(r"^CFG_SETTING\(\d+,\s*(\w+),\s*(\w+),\s*(\w+),", settings, re.M)
+        self.assertEqual(len(rows), len(CFG_KEYS))
         self.assertEqual({key: (module, parameter) for module, parameter, key in rows}, CFG_KEYS)
 
 

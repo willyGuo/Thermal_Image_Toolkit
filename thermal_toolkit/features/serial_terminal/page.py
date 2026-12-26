@@ -687,6 +687,8 @@ class SerialTerminalPage(QWidget):
                 return
             error = value.get("error", "Device rejected request")
             self.append_record("ERROR", f"{command}: {error}")
+            if cmd.kind == "cfg_set" and cmd.parameter == "output_route":
+                self.send_command("GET liveview output_route", quiet=True)
             if cmd.text in TEMPERATURE_COMMANDS:
                 notice = "Unavailable" if error == "VTEMP_UNAVAILABLE" else "Read failed"
                 self.device.temperature_notice(notice, cmd.text)
@@ -830,6 +832,8 @@ class SerialTerminalPage(QWidget):
             self.device.update_value(value["key"], value["value"])
             if cmd.kind == "cfg_set":
                 self.send_command("LIST system settings", quiet=True)  # Related settings can change together.
+            if value["key"] == "output_route":
+                self.send_command("GET liveview status", quiet=True)
         elif cmd.kind == "gamma_set":
             self.send_command("GET system status", quiet=True)
         elif cmd.kind == "shutter_set":
@@ -851,6 +855,7 @@ class SerialTerminalPage(QWidget):
         elif cmd.kind == "status" and cmd.module in ("system", "raw"):
             if cmd.module == "system" and self._protocol_ready:
                 self._system_status_received = True
+                self.device.update_output_status(value)
             self.device.update_gamma(value.get("gamma"))
             self.device.update_shutter(value.get("shutter"))
             if "nuc_phase" in value:
@@ -885,6 +890,8 @@ class SerialTerminalPage(QWidget):
                 self.append_record("RX", f"@{frame.request_id} {command} {json.dumps(status, ensure_ascii=False)}")
             return
         elif cmd.kind == "status":
+            if cmd.module == "liveview":
+                self.device.update_output_status(value)
             if "nuc_phase" in value:
                 self.nuc_dialog.update_status(value)
         elif cmd.kind == "ffc_raw":
