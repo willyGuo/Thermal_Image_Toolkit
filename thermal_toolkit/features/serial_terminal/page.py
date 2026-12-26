@@ -17,12 +17,13 @@ except ImportError:
 
 from thermal_toolkit.core.qt import (
     QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QScrollArea, QSizePolicy, QTextEdit, QVBoxLayout, QWidget, Qt,
+    QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget, Qt,
 )
 from thermal_toolkit.core.settings import default_toolkit_settings
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.features.serial_terminal.file_transfer import TableTransferPanel
+from .console import TerminalConsole
 from .device_panel import DevicePanel, FFC_RAW_COMMAND
 from .commands import (
     RAW_STAGES, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
@@ -222,22 +223,9 @@ class SerialTerminalPage(QWidget):
             folder=firmware_folder, save_folder=save_firmware_folder,
         )
 
-        self.console_widget = QWidget()
-        self.console_widget.setObjectName("virtualComConsole")
-        console_layout = QVBoxLayout(self.console_widget)
-        console_layout.setContentsMargins(0, 0, 0, 0)
-        header = QHBoxLayout()
-        header.addWidget(QLabel("Serial Terminal — Transmit / Receive"))
-        header.addStretch()
-        self.clear_btn = QPushButton("Clear")
-        header.addWidget(self.clear_btn)
-        console_layout.addLayout(header)
-        self.console = QTextEdit()
-        self.console.setReadOnly(True)
-        self.console.setAcceptRichText(False)
-        self.console.document().setMaximumBlockCount(2000)
-        self.console.setStyleSheet("font-family: Consolas, monospace; font-size: 14px;")
-        console_layout.addWidget(self.console, 1)
+        self.console_widget = TerminalConsole()
+        self.console = self.console_widget.console
+        self.clear_btn = self.console_widget.clear_btn
         self.message_edit = _ConsoleInput()
         self.message_edit.setMaxLength(4096)
         self.message_edit.setPlaceholderText("Type a message and press Enter")
@@ -250,7 +238,7 @@ class SerialTerminalPage(QWidget):
         self.send_btn = QPushButton("Send")
         self.send_btn.setObjectName("primaryButton")
         send_row.addWidget(self.send_btn)
-        console_layout.addLayout(send_row)
+        self.console_widget.layout().addLayout(send_row)
 
         self.refresh_btn.clicked.connect(self.refresh_ports)
         self.port_combo.currentIndexChanged.connect(
@@ -261,6 +249,7 @@ class SerialTerminalPage(QWidget):
         self.message_edit.returnPressed.connect(self.send_message)
         self.clear_btn.clicked.connect(self.clear_console)
         self.device.command.connect(self.send_command)
+        self.device.gamma.preview.connect(self._preview_gamma)
         self.device.nuc_calibration_requested.connect(self.nuc_dialog.open_calibration)
         self.nuc_dialog.state_changed.connect(self._sync_control_pending)
         self.device.tdc_calibration_requested.connect(self.tdc_dialog.open_calibration)
@@ -582,6 +571,14 @@ class SerialTerminalPage(QWidget):
                 self._raw_failed(str(exc))
         self._sync_control_pending()
 
+    def _preview_gamma(self, command):
+        # At most one outstanding preview. Retry with the latest controls only.
+        if any(decode_command(text).kind == "gamma_preview" for text, _, _ in self._pending.values()):
+            self.device.gamma.timer.start()
+            return
+        if not self.send_command(command, quiet=True):
+            self.device.gamma_error("Preview not sent")
+
     def send_command(self, command, *, quiet=False):
         if any(ch in command for ch in "\r\n\0"):
             self.append_record("ERROR", "Enter one command at a time.")
@@ -687,6 +684,8 @@ class SerialTerminalPage(QWidget):
                 return
             error = value.get("error", "Device rejected request")
             self.append_record("ERROR", f"{command}: {error}")
+            if cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
+                self.device.gamma_error(error)
             if cmd.kind == "cfg_set" and cmd.parameter == "output_route":
                 self.send_command("GET liveview output_route", quiet=True)
             if cmd.text in TEMPERATURE_COMMANDS:
@@ -834,7 +833,12 @@ class SerialTerminalPage(QWidget):
                 self.send_command("LIST system settings", quiet=True)  # Related settings can change together.
             if value["key"] == "output_route":
                 self.send_command("GET liveview status", quiet=True)
+        elif cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
+            self.device.gamma_reply(value.get("curve"), cmd.kind)
+            if quiet:
+                return
         elif cmd.kind == "gamma_set":
+            self.device.update_gamma(str(value.get("value")) == "1", explicit=True)
             self.send_command("GET system status", quiet=True)
         elif cmd.kind == "shutter_set":
             self.device.update_shutter("open" if command.split()[-1] == "OPEN" else "closed")
@@ -849,7 +853,7 @@ class SerialTerminalPage(QWidget):
                           else f"{label} applied. CFG save was not confirmed.")
             self.device.sensor_rows[cmd.parameter].update_value(value.get("value"), notice=notice)
         elif cmd.kind == "gamma_get":
-            self.device.update_gamma(str(value.get("value")) == "1")
+            self.device.update_gamma(str(value.get("value")) == "1", explicit=True)
         elif cmd.kind == "shutter_get":
             self.device.update_shutter(value.get("value"))
         elif cmd.kind == "status" and cmd.module in ("system", "raw"):
@@ -1141,6 +1145,8 @@ class SerialTerminalPage(QWidget):
                     self.disconnect_port()
                     self.device.capture_status.setText("FFC RAW capture timed out. Reconnect before retrying.")
                     break
+                elif cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
+                    self.device.gamma_error("Gamma request timed out")
                 elif cmd.kind in ("gamma_set", "shutter_set"):
                     self.send_command("GET system status", quiet=True)
                 elif cmd.text in TEMPERATURE_COMMANDS:
@@ -1308,6 +1314,10 @@ class SerialTerminalPage(QWidget):
         cursor.movePosition(QTextCursor.End)
         self.console.setTextCursor(cursor)
         self.console.ensureCursorVisible()
+        block = self.console.document().lastBlock()
+        if block.length() <= 1:
+            block = block.previous()
+        self.console_widget.show_latest(block.text() if block.isValid() else "")
 
     def append_record(self, direction, text):
         separator = "\n" if self._rx_line_open else ""
@@ -1334,5 +1344,6 @@ class SerialTerminalPage(QWidget):
 
     def clear_console(self):
         self.console.clear()
+        self.console_widget.show_latest("")
         self._rx_line_open = False
         # Preserve decoder/CRLF state because Clear is not a transport reset.

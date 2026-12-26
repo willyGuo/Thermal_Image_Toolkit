@@ -16,7 +16,8 @@ class SingleUvcRecordingMixin:
         if self.viewer_uvc_recording_worker is not None:
             QMessageBox.information(self, 'Recording Active', 'Single UVC Statistic recording is already active.')
             return
-        if self.viewer_uvc_worker is None or self.viewer_uvc_frame is None:
+        if (self.viewer_uvc_worker is None or self.viewer_uvc_frame is None
+                or self.viewer_uvc_reconnect_device_id is not None):
             QMessageBox.information(self, 'No UVC Frame', 'Start Single UVC Statistic and wait for an image first.')
             return
         self.update_uvc_viewer_analysis(self.viewer_uvc_frame, force_histogram=True)
@@ -119,9 +120,11 @@ class SingleUvcRecordingMixin:
         if worker is not self.viewer_uvc_recording_worker:
             return
         self.close_uvc_viewer_fps_log()
+        summary_error = None
         try:
             self.write_uvc_viewer_recording_summary(worker, reason)
         except Exception as exc:
+            summary_error = str(exc)
             self.log.append(f'Single UVC Statistic recording summary error: {exc}')
         out = self.viewer_uvc_recording_output_dir
         if worker.error_message:
@@ -129,6 +132,11 @@ class SingleUvcRecordingMixin:
         elif out is not None:
             stats = worker.result_summary or {}
             self.log.append(f"Single UVC Statistic recording stopped: {out / 'uvc_viewer.avi'}; {stats.get('written_frames', 0)} frames, {stats.get('file_size_bytes', 0)} bytes")
+        if self.serial_uvc.attached and not self._closing:
+            if worker.error_message or summary_error:
+                self.serial_terminal.append_record("ERROR", f"UVC recording: {worker.error_message or summary_error}")
+            elif out is not None:
+                self.serial_terminal.append_record("UVC", f"Recording saved to {out}")
         self.viewer_uvc_recording_worker = None
         self.viewer_uvc_recording_output_dir = None
         self.viewer_uvc_recording_manifest = None
@@ -148,8 +156,7 @@ class SingleUvcRecordingMixin:
             return True
         stop_reason = self.viewer_uvc_recording_stop_reason or reason or 'Stopped by user'
         self.viewer_uvc_recording_stop_reason = stop_reason
-        self.viewer_uvc_record_start_btn.setEnabled(False)
-        self.viewer_uvc_record_stop_btn.setEnabled(False)
+        self.update_uvc_viewer_button_states()
         worker.stop()
         if worker.isRunning() and (not worker.wait(wait_ms)):
             if log_message:

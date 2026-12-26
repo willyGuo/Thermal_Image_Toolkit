@@ -49,6 +49,7 @@ from thermal_toolkit.features.nuc.analysis_page import NucAnalysisPageMixin
 from thermal_toolkit.features.nuc.calculation_page import NucCalculationPageMixin
 from thermal_toolkit.features.single_uvc.page import SingleUvcPageMixin
 from thermal_toolkit.features.serial_terminal.page import SerialTerminalPage
+from thermal_toolkit.features.serial_terminal.uvc import SerialUvcMixin
 from thermal_toolkit.features.single_uvc.recording import SingleUvcRecordingMixin
 from thermal_toolkit.features.temporal_drift.page import TemporalDriftPageMixin
 from thermal_toolkit.features.uvc_algorithm.page import UvcAlgorithmPageMixin
@@ -78,6 +79,7 @@ class ThermalRawToolkit(
     PreviewWindowsMixin,
     DualImagePageMixin,
     SingleUvcPageMixin,
+    SerialUvcMixin,
     ImageStatisticsPageMixin,
     NucAnalysisPageMixin,
     ImageAlgorithmStatisticsMixin,
@@ -191,7 +193,7 @@ class ThermalRawToolkit(
     )
     FUNCTION_DESCRIPTIONS.insert(
         FUNCTIONS.index("Serial Terminal"),
-        "Connect to USB Virtual COM, adjust NT533 device settings, and receive snapshot / recording RAW files on PC.",
+        "Adjust device settings over Virtual COM. Start Camera for a live UVC preview or double-click the image to open a separate window.",
     )
     PREVIEW_LAYOUTS.insert(FUNCTIONS.index("Serial Terminal"), (False, "", "Serial Terminal"))
     FUNCTION_DESCRIPTIONS[FUNCTIONS.index("Image Algorithm Compare")] = (
@@ -231,7 +233,9 @@ class ThermalRawToolkit(
         self.uvc_detached_notice.setWordWrap(True)
         self.uvc_detached_notice.double_clicked.connect(self.open_uvc_video_window)
         self.preview_content_stack.addWidget(self.uvc_detached_notice)
+        self.serial_uvc = self.serial_terminal.console_widget
         self.build_single_uvc_page()
+        self.bind_serial_uvc()
         self.build_dual_uvc_page()
         self.build_image_algorithm_page()
         self.build_uvc_algorithm_page()
@@ -394,7 +398,7 @@ class ThermalRawToolkit(
         top.addStretch()
         root.addLayout(top)
 
-        settings = QGroupBox()
+        self.settings_card = settings = QGroupBox()
         settings.setObjectName("settingsCard")
         sg = QVBoxLayout(settings)
         sg.setContentsMargins(14, 14, 14, 14)
@@ -540,6 +544,10 @@ class ThermalRawToolkit(
         self.open_result_btn.clicked.connect(self.open_last_result)
         action_row.addWidget(self.save_current_btn)
         action_row.addWidget(self.open_result_btn)
+        self.serial_log_btn = QPushButton("Information / Log")
+        self.serial_log_btn.setCheckable(True)
+        self.serial_log_btn.toggled.connect(self.update_serial_layout)
+        action_row.addWidget(self.serial_log_btn)
         action_row.addStretch()
         action_row.addWidget(self.settings_button)
         right_lay.addLayout(action_row)
@@ -580,7 +588,8 @@ class ThermalRawToolkit(
         function_name = self.FUNCTIONS[index]
         is_serial = function_name == "Serial Terminal"
         if is_serial:
-            self.preview_content_stack.setCurrentWidget(self.serial_terminal.console_widget)
+            self.preview_content_stack.setCurrentWidget(self.serial_uvc)
+            self.enter_serial_view()
         else:
             window = self.uvc_video_windows.get(function_name)
             detached = (function_name != "Dual UVC Compare" and window is not None
@@ -600,6 +609,8 @@ class ThermalRawToolkit(
         self.function_title.setText(function_name)
         self.function_title.setVisible(category_name is not None)
         self.function_description.setText(self.FUNCTION_DESCRIPTIONS[index])
+        self.settings_card.setVisible(not is_serial)
+        self.update_serial_layout()
         show_comparison, original_title, result_title = self.PREVIEW_LAYOUTS[index]
         if index == raw_algorithm_page_index:
             result_title = self.raw_preview_stage_combo.currentText()
@@ -661,6 +672,11 @@ class ThermalRawToolkit(
         )
         if index == viewer_uvc_page_index:
             self.update_uvc_viewer_button_states()
+            if self.viewer_uvc_worker is not None and self.viewer_uvc_reconnect_device_id is None:
+                self.current_result = self.viewer_uvc_frame
+                if not detached:
+                    self.preview_result.set_array(self.uvc_viewer_display_frame())
+                self.refresh_uvc_histogram_cdf()
         elif function_name == "Single Image Statistics":
             self.run_btn.setEnabled(getattr(self, "_single_image_save_ready", False))
         elif function_name == "Dual Image Compare":

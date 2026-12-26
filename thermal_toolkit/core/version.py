@@ -1,4 +1,4 @@
 """Application version shared by the launcher and window title."""
 
-APP_VERSION = "v1.9.16"
+APP_VERSION = "v1.10.0"
 APP_TITLE = f"Thermal RAW Toolkit {APP_VERSION}"

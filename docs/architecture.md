@@ -23,11 +23,14 @@
 | BPR Bad Pixel Marking | `features/bpr/page.py` | `coordinates.py`、`render.py` |
 | Dual Image Compare | `features/dual_image/page.py` | `analysis/quality/`、`ui/preview_windows.py` |
 | Image Algorithm Compare | `features/image_algorithm/page.py` | `statistics.py`、`algorithms/`、`ui/pipeline_editor.py` |
-| Single UVC Statistic | `features/single_uvc/page.py` | `recording.py`、`uvc/` |
+| Serial Terminal | `features/serial_terminal/page.py` | `device_panel.py`、`console.py`、`uvc.py`、`features/single_uvc/` |
+| Single UVC Statistic | `features/single_uvc/page.py` | `gray_stats.py`、`video_window.py`、`recording.py`、`uvc/` |
 | Dual UVC Compare | `features/dual_uvc/page.py` | `recording.py`、`uvc/` |
 | UVC Algorithm Compare | `features/uvc_algorithm/page.py` | `recording.py`、`uvc/processing.py`、`algorithms/` |
 
 表格中的短檔名表示位於該功能資料夾內。
+
+Serial Terminal 的 `console.py` 負責右側分頁與回覆顯示，`uvc.py` 將操作連到 Single UVC 的相機選單、影格緩衝區、分析及錄影流程。兩頁共用一個相機工作執行緒和一個視訊子視窗。Console 仍會更新統計，只有可見的預覽需要縮放影像。RAW 接收與寫檔由原本的 Virtual COM 流程管理。
 
 ## 共用模組
 

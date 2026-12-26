@@ -37,6 +37,9 @@ class CfgFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             for kind, other, data in (
                 ("app_cfg", "isp_cfg", b"# [INFO]\n# sensor=atto640\n tdc_sensor_enable = 0\n"),
+                ("app_cfg", "isp_cfg", b"temporal_nr_strength=3\n"),
+                ("app_cfg", "isp_cfg", b"spatial_nr_strength=2\n"),
+                ("app_cfg", "isp_cfg", b"mesh_filter_strength=1\n"),
                 ("app_cfg", "isp_cfg", b"sensor_gsk=off\n"),
                 ("app_cfg", "isp_cfg", b"sensor_gfid=0xAE\n"),
                 ("app_cfg", "isp_cfg", b"sensor_tint=0x0273\n"),

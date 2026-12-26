@@ -11,8 +11,9 @@ from thermal_toolkit.core.qt import (
 )
 from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
+from .gamma_editor import GammaEditor, validate_curve
 from .commands import (
-    CFG_KEYS, GROUP_LABELS, SENSOR_REGISTERS, RAW_STAGE_LABELS,
+    CFG_KEYS, GROUP_LABELS, LEGACY_SPATIAL_NR_KEY, SENSOR_REGISTERS, RAW_STAGE_LABELS,
     LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, VTEMP_COMMAND, setting_command,
 )
 
@@ -34,6 +35,7 @@ SETTING_LABELS = {
     "bpr_correction": "Static BPR",
     "runtime_bpr_enable": "Runtime BPR",
     "temporal_nr_strength": "Strength",
+    "spatial_nr_strength": "Strength",
     "fps": "FPS",
     "output_route": "Video Output",
     "gamma": "Gamma",
@@ -47,20 +49,24 @@ SETTING_LABELS = {
 
 RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter"}
 OUTPUT_ROUTES = ("UVC Only", "MIPI DSI Only", "UVC + MIPI DSI")
-NR_LEVELS = ("Off", "Low", "Medium", "High")
+NR_LEVELS = {"1": "Low", "2": "Medium", "3": "High"}
+NR_GROUPS = {"temporal_nr_strength": "Temporal_NR", "spatial_nr_strength": "Spatial NR"}
+NR_DEFAULTS = {"temporal_nr_strength": "3", "spatial_nr_strength": "1"}
+# Enable is a second view of the same device setting, never a separate CFG key.
+NR_ENABLE_KEYS = {key.removesuffix("_strength") + "_enable": key for key in NR_GROUPS}
+CHOICE_KEYS = {"fps", "output_route", *NR_GROUPS}
 GROUP_SECTIONS = (
     ("Liveview & Display", ("Liveview", "Display", "Gamma")),
     ("Contrast (AGC)", ("Weighted Mapping", "Percentile Linear")),
-    ("Noise", ("Temporal NR",)),
+    ("Noise", tuple(NR_GROUPS.values())),
     ("Correction & Shutter", ("BPR", "TDC", "NUC", "FFC", "Shutter")),
 )
 
 
 def _setting_group(item):
     key = item["key"]
-    if key == "temporal_nr_strength":
-        # NT533 v4.4.16 reports Display. Keep the wire schema unchanged.
-        return "Temporal NR"
+    if key in NR_GROUPS:
+        return NR_GROUPS[key]
     if key in RUNTIME_GROUPS:
         return RUNTIME_GROUPS[key]
     return GROUP_LABELS.get(CFG_KEYS[key][0], item["group"])
@@ -182,6 +188,7 @@ class DevicePanel(QWidget):
     tdc_calibration_requested = pyqtSignal()
     bpr_calibration_requested = pyqtSignal()
     firmware_update_requested = pyqtSignal()
+    uvc_pause_changed = pyqtSignal(object)  # reason, empty for UVC, None on disconnect
 
     def __init__(self, connection, file_transfer, parent=None):
         super().__init__(parent)
@@ -211,9 +218,14 @@ class DevicePanel(QWidget):
         self.choice = FocusWheelComboBox()
         form.addRow("Group", self.group)
         form.addRow("Setting", self.key)
+        self.key_label = form.labelForField(self.key)
         form.addRow("Value", self.value)
-        self._last_temporal_nr = "3"
+        self._last_nr = NR_DEFAULTS.copy()
+        self._nr_value = "0"  # Pending wire value for the selected filter.
         form.addRow("Choice", self.choice)
+        self.gamma = GammaEditor()
+        form.addRow(self.gamma)
+        self.gamma.hide()
         self.value_label = form.labelForField(self.value)
         self.choice_label = form.labelForField(self.choice)
         self.choice.hide()
@@ -371,8 +383,14 @@ class DevicePanel(QWidget):
     def set_ready(self, ready):
         self.ready = ready
         if not ready:
-            self._last_temporal_nr = "3"
+            self._last_nr = NR_DEFAULTS.copy()
+            self._nr_value = "0"
             self._output_status = ""
+            self.uvc_pause_changed.emit(None)
+            self.gamma.timer.stop()
+            self.settings_section.set_body_widget_visible(self.gamma, False)
+            for widget in (self.key, self.key_label):
+                self.settings_section.set_body_widget_visible(widget, True)
             self.temperature_notice("Not read")
             self.set_sensor_commands([])
             self.control_pending = False
@@ -393,10 +411,13 @@ class DevicePanel(QWidget):
     def set_capture_active(self, active):
         self.capture_active = active
         blocked = active or self.control_pending
+        if blocked or not self.ready:
+            self.gamma.timer.stop()
+        self.gamma.setEnabled(self.ready and not blocked and not self.gamma.restart_required)
         for control in (self.snapshot, self.start, self.snapshot_stage, self.record_stage, self.record_count):
             control.setEnabled(self.ready and not blocked)
         self.stop.setEnabled(self.ready and active)
-        for control in (self.group, self.key, self.value, self.choice, self.read, self.refresh):
+        for control in (self.group, self.key, self.value, self.read, self.refresh):
             control.setEnabled(self.ready and not blocked and bool(self.schema))
         self._update_apply_enabled()
         for command, button in self.action_buttons.items():
@@ -410,6 +431,11 @@ class DevicePanel(QWidget):
             if not isinstance(item, dict) or not isinstance(item.get("key"), str):
                 raise ValueError("Invalid device settings schema")
             key = item["key"]
+            if key == LEGACY_SPATIAL_NR_KEY:
+                key = "spatial_nr_strength"
+                if key in schema:
+                    continue
+                item = dict(item, key=key, parameter=LEGACY_SPATIAL_NR_KEY)
             if key in (
                 "output_mode",
                 "runtime_skip_frames",
@@ -432,6 +458,8 @@ class DevicePanel(QWidget):
             for field in ("value", "min", "max", "step", "group", "apply"):
                 if field not in item:
                     raise ValueError("Incomplete device settings schema")
+            if key == "gamma" and "curve" in item:
+                validate_curve(item["curve"])
             schema[key] = item
         self._replace_schema(schema)
 
@@ -468,9 +496,42 @@ class DevicePanel(QWidget):
             self.group.addItem(name, name)
         self.group.setMaxVisibleItems(max(1, self.group.count()))
 
-    def update_gamma(self, enabled):
-        if isinstance(enabled, bool):
+    def update_gamma(self, enabled, *, explicit=False):
+        if not isinstance(enabled, bool):
+            return
+        item = self.schema.get("gamma", {})
+        if "curve" not in item:
             self.update_value("gamma", "1" if enabled else "0")
+            return
+        # Background status replies must not reset an in-progress slider drag.
+        item["value"] = "1" if enabled else "0"
+        item["curve"]["enabled"] = int(enabled)
+        if self._device_key() == "gamma" and explicit:
+            self.gamma.display(item["curve"], select="active")
+
+    def gamma_reply(self, curve, kind):
+        validate_curve(curve)
+        item = self.schema.get("gamma")
+        if not item:
+            return
+        item["curve"] = curve
+        item["value"] = str(int(curve["enabled"]))
+        if self._device_key() == "gamma":
+            select = None if kind == "gamma_preview" else "saved"
+            self.gamma.display(curve, select=select)
+            self._update_apply_enabled()
+
+    def gamma_error(self, error):
+        if self._device_key() != "gamma" or "curve" not in self.schema.get("gamma", {}):
+            return
+        if error in ("GAMMA_RESTART_REQUIRED", "GAMMA_RESTORE_FAILED"):
+            self.gamma.restart_required = True
+            self.schema["gamma"]["curve"]["restart_required"] = True
+            self.gamma.setEnabled(False)
+            self._update_apply_enabled()
+            self.gamma.notice(f"{error}. Restart Liveview to reload the ISP CFG.")
+        else:
+            self.gamma.notice(f"{error}. Read to check active and saved values.")
 
     def temperature_notice(self, message, command=None):
         for key, (_, label) in self.temperature_rows.items():
@@ -521,9 +582,8 @@ class DevicePanel(QWidget):
         settings = (item for item in self.schema.values() if _setting_group(item) == group)
         for item in sorted(settings, key=lambda item: not _is_switch(item)):
             key = item["key"]
-            if key == "temporal_nr_strength":
-                # Two views of one CFG value. Enable is local to this dropdown.
-                self.key.addItem("Enable", "temporal_nr_enable")
+            if key in NR_GROUPS:
+                self.key.addItem("Enable", key.removesuffix("_strength") + "_enable")
             label = key.removeprefix("agc_histogram_p1_p99_").removeprefix("agc_weighted_").replace("_", " ").title()
             label = SETTING_LABELS.get(key, label)
             if key == "bpr_correction" and not self._independent_bpr():
@@ -534,18 +594,45 @@ class DevicePanel(QWidget):
 
     def _device_key(self):
         key = self.key.currentData()
-        return "temporal_nr_strength" if key == "temporal_nr_enable" else key
+        return NR_ENABLE_KEYS.get(key, key)
+
+    def _wire_key(self):
+        key = self._device_key()
+        if key == "spatial_nr_strength" and self.schema[key].get("parameter") == LEGACY_SPATIAL_NR_KEY:
+            return LEGACY_SPATIAL_NR_KEY
+        return key
+
+    def _strength_locked(self):
+        return self.key.currentData() in NR_GROUPS and self._nr_value not in NR_LEVELS
 
     def _choice_changed(self):
-        if self._device_key() == "temporal_nr_strength":
+        key = self._device_key()
+        if key in NR_GROUPS and not self._strength_locked():
             level = self.choice.currentData()
-            if level in ("1", "2", "3"):
-                self._last_temporal_nr = level
+            if level is not None:
+                self._nr_value = level
+            if level in NR_LEVELS:
+                self._last_nr[key] = level
         self._update_apply_enabled()
 
     def _key_changed(self, *, keep_nr=False):
         key = self._device_key()
-        is_nr = key == "temporal_nr_strength"
+        is_nr = key in NR_GROUPS
+        show_gamma = key == "gamma" and "curve" in self.schema.get(key, {})
+        self.gamma.timer.stop()
+        self.settings_section.set_body_widget_visible(self.gamma, show_gamma)
+        for widget in (self.key, self.key_label):
+            self.settings_section.set_body_widget_visible(widget, not show_gamma)
+        if show_gamma:
+            for widget in (self.choice, self.choice_label, self.value, self.value_label):
+                self.settings_section.set_body_widget_visible(widget, False)
+            self.gamma.display(self.schema[key]["curve"], select="active")
+            self.gamma.setEnabled(self.ready and not self.capture_active and
+                                  not self.control_pending and not self.gamma.restart_required)
+            self.apply_hint.setText("Drag to preview. Write saves to the ISP CFG. "
+                                    "Read loads the saved settings.")
+            self._update_apply_enabled()
+            return
         if key not in self.schema:
             return
         item = self.schema[key]
@@ -560,13 +647,17 @@ class DevicePanel(QWidget):
         elif is_nr:
             # Keep uncommitted edits when switching between Enable and Strength.
             # A fresh Group, Read or Read All starts from the device value.
-            if keep_nr and self.choice.currentData() is not None:
-                selected = self.choice.currentData()
-            if self.key.currentData() == "temporal_nr_enable":
-                on_level = selected if selected in ("1", "2", "3") else self._last_temporal_nr
-                options = [("Off", "0"), ("On", on_level)]
+            if not keep_nr:
+                self._nr_value = selected
+                if selected in NR_LEVELS:
+                    self._last_nr[key] = selected
+            if self.key.currentData() in NR_ENABLE_KEYS:
+                selected = self._nr_value
+                options = [("Off", "0"), ("On", self._last_nr[key])]
             else:
-                options = [(name, str(n)) for n, name in enumerate(NR_LEVELS)]
+                # Showing the remembered strength must never switch the filter on.
+                selected = self._last_nr[key]
+                options = [(name, value) for value, name in NR_LEVELS.items()]
         elif key == "output_route":
             options = [(label, str(n)) for n, label in enumerate(OUTPUT_ROUTES)
                        if item["min"] <= n <= item["max"]]
@@ -588,7 +679,7 @@ class DevicePanel(QWidget):
             if key == "shutter" and item["value"] == "unknown":
                 self.choice.model().item(0).setEnabled(False)
             index = self.choice.findData(selected)
-            self.choice.setCurrentIndex(index if key in ("fps", "output_route") or is_nr else max(0, index))
+            self.choice.setCurrentIndex(index if key in CHOICE_KEYS else max(0, index))
             self.choice.blockSignals(False)
             self._choice_changed()
         else:
@@ -610,13 +701,18 @@ class DevicePanel(QWidget):
                 "tdc_sensor_reference_temperature_c", "tdc_lens_reference_temperature_c",
             ):
                 hint = "Saved to CFG. Applies when the background TDC update completes."
-            if self.key.currentData() == "temporal_nr_enable":
-                level = NR_LEVELS[int(self._last_temporal_nr)]
+            if self.key.currentData() in NR_ENABLE_KEYS:
+                level = NR_LEVELS[self._last_nr[key]]
                 hint = (f"On uses {level}. Select Strength to change it. "
                         "Write saves the selection for the next frame.")
+            elif self._strength_locked():
+                hint = "Set Enable to On before adjusting strength."
+            elif key == "spatial_nr_strength":
+                hint = ("Low preserves more detail. High smooths more grain. "
+                        "Write applies on the next frame, even with Temporal_NR off.")
             elif is_nr:
                 hint = ("Low follows motion faster. High smooths steady scenes. "
-                        "Off disables Temporal NR. Write applies on the next frame.")
+                        "Write applies on the next frame.")
             if key == "output_route":
                 hint = self._output_hint()
             if key == "runtime_bpr_enable":
@@ -647,6 +743,8 @@ class DevicePanel(QWidget):
         if type(route) is not int or not 0 <= route < len(OUTPUT_ROUTES):
             return
         name = OUTPUT_ROUTES[route] if status.get("liveview", True) else "Stopped"
+        reason = "MIPI DSI Only" if route == 1 else ""
+        self.uvc_pause_changed.emit(reason if status.get("liveview", True) else "Liveview stopped")
         self._output_status = f"Active output: {name}. "
         if route and "dsi_submitted" in status and "dsi_dropped" in status:
             self._output_status += f"DSI submitted {status['dsi_submitted']}, dropped {status['dsi_dropped']}. "
@@ -659,21 +757,37 @@ class DevicePanel(QWidget):
         ready = self.ready and not self.capture_active and not self.control_pending and bool(self.schema)
         key = self._device_key()
         position_selected = key != "shutter" or self.choice.currentData() in ("open", "closed")
-        valid_choice = key not in ("fps", "temporal_nr_strength", "output_route") or self.choice.currentIndex() >= 0
+        ready = ready and not self._strength_locked()
+        self.choice.setEnabled(ready)
+        valid_choice = key not in CHOICE_KEYS or self.choice.currentIndex() >= 0
+        if key == "gamma" and "curve" in self.schema.get(key, {}):
+            ready = ready and not self.gamma.restart_required
         self.apply.setEnabled(ready and position_selected and valid_choice)
 
     def update_value(self, key, value):
+        if key == LEGACY_SPATIAL_NR_KEY:
+            key = "spatial_nr_strength"
         if key in self.schema:
             self.schema[key]["value"] = value
             if self._device_key() == key:
                 self._key_changed()
 
     def _read(self):
-        self.command.emit(setting_command("GET", self._device_key()))
+        if self._device_key() == "gamma" and "curve" in self.schema["gamma"]:
+            self.gamma.timer.stop()
+            self.command.emit("GET gamma value")
+            return
+        self.command.emit(setting_command("GET", self._wire_key()))
 
     def _apply(self):
+        if self._strength_locked():
+            return
         key = self._device_key()
-        if key in ("fps", "temporal_nr_strength", "output_route"):
+        if key == "gamma" and "curve" in self.schema[key]:
+            self.gamma.timer.stop()
+            self.command.emit(self.gamma.command("value"))
+            return
+        if key in CHOICE_KEYS:
             value = self.choice.currentData()
             if value is None:
                 return
@@ -689,7 +803,7 @@ class DevicePanel(QWidget):
             if value in ("open", "closed"):
                 self.command.emit(setting_command("SET", key, "OPEN" if value == "open" else "CLOSE"))
             return
-        self.command.emit(setting_command("SET", key, value))
+        self.command.emit(setting_command("SET", self._wire_key(), value))
 
     def _capture(self, command):
         self.capture_status.setText("Waiting for the device…")

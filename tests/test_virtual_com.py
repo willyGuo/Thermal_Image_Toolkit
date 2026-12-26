@@ -387,6 +387,7 @@ class QtProtocolTests(unittest.TestCase):
                 ("fps", "Liveview", "30", 1, 60),
                 ("pseudo_color_mode", "Display", "0", 0, 3),
                 ("temporal_nr_strength", "Display", "2", 0, 3),
+                ("spatial_nr_strength", "Display", "1", 0, 3),
                 ("agc_weighted_clip_limit", "Weighted", "2", 0, 100),
                 ("agc_histogram_p1_p99_enable", "AGC", "0", 0, 1),
                 ("bpr_correction", "BPR", "1", 0, 1),
@@ -400,10 +401,10 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual([combo.itemText(i) for i in range(combo.count())], [
             "Liveview & Display", "Liveview", "Display", "Gamma",
             "Contrast (AGC)", "Weighted Mapping", "Percentile Linear",
-            "Noise", "Temporal NR",
+            "Noise", "Temporal_NR", "Spatial NR",
             "Correction & Shutter", "BPR", "TDC", "NUC", "FFC", "Shutter",
         ])
-        for row in (0, 4, 7, 9):
+        for row in (0, 4, 7, 10):
             self.assertFalse(combo.model().flags(combo.model().index(row, 0)) & Qt.ItemIsSelectable)
             self.assertIsNone(combo.itemData(row))
         combo.setCurrentText("Gamma")
@@ -528,6 +529,94 @@ class QtProtocolTests(unittest.TestCase):
         device.choice.setCurrentIndex(device.choice.findData("30"))
         device.apply.click()
         self.assertEqual(p.port.writes[-1], b"@6 SET liveview fps 30\r\n")
+
+    def gamma_controls(self, level=0.7):
+        self.handshake()
+        device = self.page.device
+        info = dict(value=level, enabled=1, saved_value=level, saved_enabled=1, restart_required=False)
+        settings = runtime_settings(gamma="1")
+        settings[0]["curve"] = info.copy()
+        device.refresh.click()
+        self.response(5, dict(ok=True, settings=settings))
+        device.group.setCurrentText("Gamma")
+        self.assertTrue(device.choice.isHidden())
+        self.assertFalse(device.gamma.isHidden())
+        self.assertTrue(device.key.isHidden())
+        self.assertNotIn("gamma", device.saved_cfg_settings())
+        return device, info
+
+    def wait_gamma_preview(self, request, expected):
+        # Full-suite Qt cleanup can delay the event loop beyond a single timer tick.
+        deadline = time.monotonic() + 2
+        while not self.page.port.writes[-1].startswith(f"@{request} ".encode()) and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assert_last_command(request, expected)
+
+    def test_gamma_live_preview_coalesces_then_saves_and_reads(self):
+        device, curve = self.gamma_controls()
+        editor = device.gamma
+        self.assertEqual(editor.value.value(), 0.7)
+        self.assertEqual(editor.slider.value(), 14)
+        for tick in (20, 23, 27, 30):
+            editor.slider.setValue(tick)
+        self.wait_gamma_preview(6, "SET gamma preview 1.50 1")
+        self.assertTrue(editor.slider.isEnabled())
+        editor.slider.setValue(36)
+        QTest.qWait(120)
+        self.assert_last_command(6, "SET gamma preview 1.50 1")
+        self.response(6, dict(ok=True, curve=dict(curve, value=1.5), persistent=False))
+        self.assertEqual(editor.value.value(), 1.8)
+        self.wait_gamma_preview(7, "SET gamma preview 1.80 1")
+        self.response(7, dict(ok=True, curve=dict(curve, value=1.8), persistent=False))
+        self.assertIn("Saved: 0.70", editor.status.text())
+        device.read.click()
+        self.assert_last_command(8, "GET gamma value")
+        self.response(8, dict(ok=True, curve=dict(curve, value=1.8)))
+        self.assertEqual(editor.value.value(), 0.7)
+        self.assertIn("Active: 1.80", editor.status.text())
+        editor.value.setValue(1.5)
+        device.apply.click()
+        self.assert_last_command(9, "SET gamma value 1.50 1")
+        self.assertFalse(device.apply.isEnabled())
+        self.response(9, dict(ok=True, persistent=True, curve=dict(curve, value=1.5, saved_value=1.5)))
+        self.assertIn("Saved: 1.50", editor.status.text())
+        QTest.qWait(120)
+        self.assert_last_command(9, "SET gamma value 1.50 1")
+        editor.enable.setCurrentIndex(0)
+        device.apply.click()
+        self.assert_last_command(10, "SET gamma value 1.50 0")
+        self.response(10, dict(ok=False, error="GAMMA_CFG_SAVE_FAILED"))
+        self.assertIn("GAMMA_CFG_SAVE_FAILED", editor.status.text())
+
+    def test_gamma_custom_lut_kept_for_enable_and_restart_guard(self):
+        device, curve = self.gamma_controls(None)
+        editor = device.gamma
+        self.assertEqual(editor.value.text(), "Custom")
+        editor.enable.setCurrentIndex(0)
+        device.apply.click()
+        self.assert_last_command(6, "SET gamma value keep 0")
+        self.response(6, dict(ok=True, persistent=True, curve=dict(curve, enabled=0, saved_enabled=0)))
+        self.assertIn("Off (Custom)", editor.status.text())
+        editor.enable.setCurrentIndex(1)
+        editor.slider.setValue(60)
+        self.assertTrue(editor.timer.isActive())
+        self.wait_gamma_preview(7, "SET gamma preview 3.00 1")
+        self.response(7, dict(ok=False, error="GAMMA_RESTART_REQUIRED"))
+        self.assertFalse(device.apply.isEnabled())
+        self.assertFalse(editor.isEnabled())
+        self.assertIn("Restart Liveview", editor.status.text())
+
+    def test_gamma_pending_preview_cancelled_on_leave_or_disconnect(self):
+        device, _curve = self.gamma_controls()
+        device.gamma.slider.setValue(19)
+        device.group.setCurrentText("Shutter")
+        self.assertFalse(device.key.isHidden())
+        QTest.qWait(125)
+        self.assert_last_command(5, "LIST system settings")
+        device.group.setCurrentText("Gamma")
+        device.gamma.slider.setValue(17)
+        device.set_ready(False)
+        self.assertFalse(device.gamma.timer.isActive())
 
     def test_gamma_settings_reads_and_applies_runtime_state(self):
         self.handshake()
@@ -668,7 +757,7 @@ class QtProtocolTests(unittest.TestCase):
         device.group.setCurrentText("Display")
         self.assertEqual(device.key.count(), 1)
         self.assertEqual(device.key.currentData(), "pseudo_color_mode")
-        device.group.setCurrentText("Temporal NR")
+        device.group.setCurrentText("Temporal_NR")
         self.assertEqual([device.key.itemText(i) for i in range(device.key.count())],
                          ["Enable", "Strength"])
         self.assertEqual(device.key.currentText(), "Enable")
@@ -677,7 +766,7 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(device.choice.currentText(), "On")
         device.key.setCurrentText("Strength")
         self.assertEqual([device.choice.itemText(i) for i in range(device.choice.count())],
-                         ["Off", "Low", "Medium", "High"])
+                         ["Low", "Medium", "High"])
         self.assertEqual(device.choice.currentText(), "High")
         device.choice.setCurrentText("Low")
         device.key.setCurrentText("Enable")
@@ -708,7 +797,13 @@ class QtProtocolTests(unittest.TestCase):
         self.assert_last_command(10, "GET liveview temporal_nr_strength")
         self.response(10, {"ok": True, "key": key, "value": "1", "apply": "frame"})
         self.assertEqual(device.choice.currentText(), "Low")
+        device.key.setCurrentText("Enable")
+        self.assertEqual(device.choice.currentText(), "On")
         device.choice.setCurrentText("Off")
+        device.key.setCurrentText("Strength")
+        self.assertEqual(device.choice.currentText(), "Low")
+        self.assertFalse(device.choice.isEnabled())
+        self.assertFalse(device.apply.isEnabled())
         device.key.setCurrentText("Enable")
         self.assertEqual(device.choice.currentText(), "Off")
         device.read.click()
@@ -727,7 +822,127 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(device.choice.currentText(), "Reverse")
         device.load_schema([color])
         self.assertEqual(device.group.findText("Noise"), -1)
-        self.assertEqual(device.group.findText("Temporal NR"), -1)
+        self.assertEqual(device.group.findText("Temporal_NR"), -1)
+
+    def test_spatial_nr_uses_the_parameter_advertised_by_the_board(self):
+        self.handshake()
+        device = self.page.device
+        old = dict(key="mesh_filter_strength", value="1", group="Display",
+                   min=0, max=3, step=1, apply="frame")
+        current = dict(old, key="spatial_nr_strength", value="3")
+        device.load_schema([old])
+        self.assertEqual(device.group.currentText(), "Spatial NR")
+        device.key.setCurrentText("Strength")
+        device.read.click()
+        self.assert_last_command(5, "GET liveview mesh_filter_strength")
+        self.response(5, {"ok": True, "key": old["key"], "value": "2", "apply": "frame"})
+        self.assertEqual(device.choice.currentText(), "Medium")
+        device.choice.setCurrentText("High")
+        device.apply.click()
+        self.assert_last_command(6, "SET liveview mesh_filter_strength 3")
+        self.response(6, {"ok": True, "key": old["key"], "value": "3", "apply": "frame"})
+        self.response(7, {"ok": True, "settings": [current, old]})
+        self.assertEqual(device.saved_cfg_settings(), {"spatial_nr_strength": "3"})
+        self.assertEqual(device.key.count(), 2)
+        device.read.click()
+        self.assert_last_command(8, "GET liveview spatial_nr_strength")
+        self.response(8, {"ok": True, "key": current["key"], "value": "3", "apply": "frame"})
+
+    def test_spatial_nr_levels_are_independent_and_only_shown_when_supported(self):
+        self.handshake()
+        device = self.page.device
+        key = "spatial_nr_strength"
+        temporal = dict(key="temporal_nr_strength", group="Display", value="0",
+                        min=0, max=3, step=1, apply="frame")
+        spatial = dict(temporal, key=key)
+        device.load_schema([temporal])
+        self.assertEqual(device.group.findText("Spatial NR"), -1)
+        device.refresh.click()
+        self.response(5, {"ok": True, "settings": [temporal, spatial]})
+        device.group.setCurrentText("Spatial NR")
+        self.assertEqual([device.key.itemText(i) for i in range(device.key.count())],
+                         ["Enable", "Strength"])
+        self.assertEqual(device.choice.currentText(), "Off")
+        device.choice.setCurrentText("On")
+        device.key.setCurrentText("Strength")
+        self.assertEqual(device.choice.currentText(), "Low")
+        self.assertEqual([device.choice.itemText(i) for i in range(device.choice.count())],
+                         ["Low", "Medium", "High"])
+        device.choice.setCurrentText("Medium")
+        device.apply.click()
+        self.assert_last_command(6, "SET liveview spatial_nr_strength 2")
+        self.assertFalse(device.choice.isEnabled())
+        self.response(6, {"ok": True, "key": key, "value": "2", "apply": "frame"})
+        self.response(7, {"ok": True, "settings": [dict(spatial, value="2"), temporal]})
+        self.assertEqual(device.group.currentText(), "Spatial NR")
+        self.assertEqual(device.key.currentText(), "Strength")
+        self.assertEqual(device.choice.currentText(), "Medium")
+        self.assertEqual(device.saved_cfg_settings(), {key: "2", "temporal_nr_strength": "0"})
+        device.read.click()
+        self.assert_last_command(8, "GET liveview spatial_nr_strength")
+        self.response(8, {"ok": True, "key": key, "value": "2", "apply": "frame"})
+        device.key.setCurrentText("Enable")
+        device.choice.setCurrentText("Off")
+        device.apply.click()
+        self.assert_last_command(9, "SET liveview spatial_nr_strength 0")
+        self.response(9, {"ok": True, "key": key, "value": "0", "apply": "frame"})
+        self.response(10, {"ok": True, "settings": [temporal, spatial]})
+        device.group.setCurrentText("Temporal_NR")
+        device.choice.setCurrentText("On")
+        device.key.setCurrentText("Strength")
+        self.assertEqual(device.choice.currentText(), "High")
+        device.group.setCurrentText("Spatial NR")
+        device.choice.setCurrentText("On")
+        device.key.setCurrentText("Strength")
+        self.assertEqual(device.choice.currentText(), "Medium")
+        device.set_capture_active(True)
+        self.assertFalse(device.apply.isEnabled())
+        device.set_capture_active(False)
+        device.load_schema([temporal])
+        self.assertEqual(device.group.findText("Spatial NR"), -1)
+
+    def test_noise_strength_never_enables_a_disabled_filter(self):
+        self.handshake()
+        device = self.page.device
+        for key, default in (("temporal_nr_strength", "High"), ("spatial_nr_strength", "Low")):
+            with self.subTest(key=key):
+                nr = dict(key=key, group="Display", value="0", min=0, max=3, step=1, apply="frame")
+                device.load_schema([nr])
+                device.key.setCurrentText("Strength")
+                self.assertEqual([device.choice.itemData(i) for i in range(device.choice.count())],
+                                 ["1", "2", "3"])
+                self.assertEqual(device.choice.currentText(), default)
+                self.assertFalse(device.choice.isEnabled())
+                self.assertFalse(device.apply.isEnabled())
+                self.assertTrue(device.read.isEnabled())
+                self.assertIn("Enable", device.apply_hint.text())
+                device.set_control_pending(True)
+                device.set_control_pending(False)
+                self.assertFalse(device.apply.isEnabled())
+                self.assertFalse(device.choice.isEnabled())
+                device.key.setCurrentText("Enable")
+                self.assertEqual(device.choice.currentText(), "Off")
+                self.assertTrue(device.choice.isEnabled())
+                device.choice.setCurrentText("On")
+                device.key.setCurrentText("Strength")
+                self.assertTrue(device.choice.isEnabled())
+                device.choice.setCurrentText("Medium")
+                device.key.setCurrentText("Enable")
+                self.assertEqual(device.choice.currentData(), "2")
+                device.choice.setCurrentText("Off")
+                device.key.setCurrentText("Strength")
+                self.assertFalse(device.apply.isEnabled())
+                self.assertEqual(device.choice.currentText(), "Medium")
+                device.update_value(key, "1")
+                self.assertEqual(device.choice.currentText(), "Low")
+                self.assertTrue(device.apply.isEnabled())
+                device.update_value(key, "0")
+                self.assertFalse(device.apply.isEnabled())
+                device.load_schema([nr])
+                self.assertEqual(device.key.currentText(), "Strength")
+                self.assertEqual(device.choice.currentText(), "Low")
+                self.assertFalse(device.choice.isEnabled())
+                self.assertEqual(device.saved_cfg_settings(), {key: "0"})
 
     def test_noise_enable_restores_strength_without_sending_a_boolean_as_low(self):
         self.handshake()
@@ -735,7 +950,7 @@ class QtProtocolTests(unittest.TestCase):
         key = "temporal_nr_strength"
         nr = dict(key=key, group="Display", value="0", min=0, max=3, step=1, apply="frame")
         device.load_schema([nr])
-        self.assertEqual(device.group.currentText(), "Temporal NR")
+        self.assertEqual(device.group.currentText(), "Temporal_NR")
         self.assertEqual(device.choice.currentText(), "Off")
         device.choice.setCurrentText("On")
         device.apply.click()

@@ -7,6 +7,7 @@ from thermal_toolkit.algorithms.mapping import raw_to_display_u8, signed_delta_t
 from thermal_toolkit.core.opencv import cv2
 from thermal_toolkit.core.qt import QImage, QMessageBox, QObject, QPixmap, Qt, QTimer, pyqtSignal
 from thermal_toolkit.io.export import save_png, save_rgb_png
+from thermal_toolkit.features.single_uvc.video_window import ViewerVideoWindow
 from thermal_toolkit.reports.pipeline import save_uvc_comparison_png
 from thermal_toolkit.ui.widgets.groups import QualityScoreCheckBox
 from thermal_toolkit.ui.widgets.preview import SwipeCompareWidget, UvcVideoWindow
@@ -56,8 +57,8 @@ class PreviewWindowsMixin:
         if function_name == "Single UVC Statistic":
             if self.viewer_uvc_frame is None or self.viewer_uvc_reconnect_device_id is not None:
                 return None, None
-            return (self.uvc_viewer_display_frame() if presented is None else presented,
-                    "Single UVC Statistic")
+            title = "Serial Terminal - UVC Preview" if self.serial_uvc.attached else "Single UVC Statistic"
+            return (self.uvc_viewer_display_frame() if presented is None else presented, title)
         if function_name == "Dual UVC Compare":
             if not self.dual_uvc_display_timer.isActive():
                 return None, None
@@ -267,9 +268,9 @@ class PreviewWindowsMixin:
         if self.viewer_uvc_histogram_window is not None:
             self.viewer_uvc_histogram_window.set_always_on_top(enabled)
 
-    def create_uvc_preview_window(self, function_name):
+    def create_uvc_preview_window(self, function_name, window_type=UvcVideoWindow):
         # A parentless window can stay visible when the main window is minimized.
-        window = UvcVideoWindow()
+        window = window_type()
         window.set_always_on_top(self._uvc_preview_on_top)
         self.destroyed.connect(window.deleteLater)
         window.closed.connect(lambda: self.on_uvc_preview_closed(function_name))
@@ -277,27 +278,45 @@ class PreviewWindowsMixin:
 
     def open_uvc_video_window(self):
         function_name = self.FUNCTIONS[self.current_function_index()]
+        terminal = function_name == "Serial Terminal"
+        if terminal:
+            if self.serial_uvc.pause_reason or self.viewer_uvc_worker is None:
+                return
+            function_name = "Single UVC Statistic"
         window = self.uvc_video_windows.get(function_name)
         if window is not None and window.isVisible():
+            if terminal:
+                self.prepare_serial_popout(window)
             window.bring_to_front()
             return
         frame, title = self.uvc_video_window_frame(function_name)
         if frame is None:
             return
         if window is None:
-            window = self.create_uvc_preview_window(function_name)
+            if function_name == "Single UVC Statistic":
+                window = self.create_uvc_preview_window(function_name, ViewerVideoWindow)
+            else:
+                window = self.create_uvc_preview_window(function_name)
             if function_name != "Dual UVC Compare":
                 window.display_changed.connect(
                     lambda visible: self.on_uvc_video_display_changed(function_name, visible)
                 )
                 window.restored.connect(lambda: self.update_uvc_video_window(function_name))
             self.uvc_video_windows[function_name] = window
+        if terminal:
+            self.prepare_serial_popout(window)
+        elif function_name == "Single UVC Statistic":
+            window.double_click_to_close = False
         window.setWindowTitle(title)
         window.set_frame(frame)
         window.bring_to_front()
 
     def on_uvc_video_display_changed(self, function_name, detached):
-        if self._closing or self.FUNCTIONS[self.current_function_index()] != function_name:
+        if self._closing:
+            return
+        if function_name == "Single UVC Statistic" and self.serial_uvc.attached:
+            self.set_serial_detached(detached)
+        if self.FUNCTIONS[self.current_function_index()] != function_name:
             return
         self.preview_content_stack.setCurrentWidget(self.uvc_detached_notice if detached else self.preview_area)
         if detached or self.isMinimized():
@@ -337,7 +356,7 @@ class PreviewWindowsMixin:
     def stop_uvc_without_preview(self, function_name):
         current_function = self.FUNCTIONS[self.current_function_index()]
         if function_name == "Single UVC Statistic":
-            if not self.has_uvc_viewer_popout() and (
+            if not self.can_reconnect_uvc_viewer() and (
                 self.viewer_uvc_reconnect_device_id is not None
                 or (self.viewer_uvc_worker is not None and function_name != current_function)
             ):

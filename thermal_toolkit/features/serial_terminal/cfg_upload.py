@@ -6,14 +6,14 @@ import zlib
 from thermal_toolkit.features.bpr.calibration import DPC_TABLE_BYTES
 from thermal_toolkit.features.nuc.calibration import validate_nt533_names
 
-from .commands import CFG_KEYS, SENSOR_REGISTERS
+from .commands import CFG_KEYS, LEGACY_SPATIAL_NR_KEY, SENSOR_REGISTERS
 from .tdc_calibration import TDC_TABLE_BYTES, TDC_UPLOAD_KINDS, validate_tdc_table
 
 CFG_KINDS = {"app_cfg": "Application CFG", "isp_cfg": "ISP CFG"}
 # Include file-only settings and legacy keys still read by the firmware.
 APP_CFG_KEYS = {key.encode("ascii") for key in CFG_KEYS} | {
     *(f"sensor_{name}".encode("ascii") for name in SENSOR_REGISTERS),
-    b"ffc_interval_sec", b"tdc_correction", b"tdc_reference_temperature_c",
+    LEGACY_SPATIAL_NR_KEY.encode("ascii"), b"ffc_interval_sec", b"tdc_correction", b"tdc_reference_temperature_c",
 }
 NUC_UPLOAD_KINDS = {"nuc_kb_x8", "nuc_kb_bpr"}
 CALIBRATION_RETRY_KINDS = {"dpc", *NUC_UPLOAD_KINDS, *TDC_UPLOAD_KINDS}

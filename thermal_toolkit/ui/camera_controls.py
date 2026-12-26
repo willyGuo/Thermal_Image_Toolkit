@@ -141,6 +141,8 @@ class CameraControlsMixin:
                 self.camera_combo_friendly_name(combo), keep_missing=bool(target),
             )
 
+        self.serial_uvc.camera.setCurrentIndex(self.viewer_uvc_camera_combo.currentIndex())
+
         # If the cameras were plugged in one at a time, multiple idle slots
         # may still point at the first one. Allocate unused devices in order.
         defaults = [DEFAULT_CAMERA_INDEX] + [i for i in range(4) if i != DEFAULT_CAMERA_INDEX]

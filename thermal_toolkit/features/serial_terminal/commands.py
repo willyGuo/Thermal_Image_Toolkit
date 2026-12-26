@@ -5,12 +5,15 @@ Binary framing and FILE/ACK transactions have their own protocols.
 from dataclasses import dataclass
 
 
+# Earlier boards advertise a different parameter for the same Spatial NR setting.
+LEGACY_SPATIAL_NR_KEY = "mesh_filter_strength"
 CFG_PATHS = {
     "liveview": {
         "fps": "fps",
         "mirror": "liveview_mirror",
         "output_route": "output_route",
         "temporal_nr_strength": "temporal_nr_strength",
+        "spatial_nr_strength": "spatial_nr_strength",
         "pseudo_color_mode": "pseudo_color_mode", "startup_skip_frames": "startup_skip_frames",
     },
     "weighted_mapping": {
@@ -113,13 +116,16 @@ class Command:
     @property
     def blocks_controls(self):
         return self.is_sensor_register or self.text in TEMPERATURE_COMMANDS or self.kind in {
-            "cfg_set", "gamma_set", "shutter_set", "ffc", "ffc_raw", "restart",
+            "cfg_set", "gamma_set", "gamma_read", "gamma_write", "shutter_set", "ffc", "ffc_raw", "restart",
             "dfu", "file", "tdc_capture", "tdc_reload",
         } or self.kind.startswith("nuc_")
 
 
 def setting_command(action, key, value=None):
-    path = CFG_KEYS.get(key, {"gamma": ("gamma", "enable"), "shutter": ("shutter", "state")}.get(key))
+    path = CFG_KEYS.get(key, {
+        "gamma": ("gamma", "enable"), "shutter": ("shutter", "state"),
+        LEGACY_SPATIAL_NR_KEY: ("liveview", LEGACY_SPATIAL_NR_KEY),
+    }.get(key))
     if path is None:
         raise ValueError(f"Unknown device setting: {key}")
     module, parameter = path
@@ -139,9 +145,17 @@ def decode_command(text):
         return Command(clean, "list_settings" if words[2] == "settings" else "list_info", words[1], words[2])
     if words and words[0] in ("GET", "SET"):
         action = words[0]
+        if clean == "GET gamma value":
+            return Command(clean, "gamma_read", "gamma", "value")
+        if (action == "SET" and len(words) in (4, 5) and words[1] == "gamma"
+                and words[2] in ("value", "preview")):
+            kind = "gamma_write" if words[2] == "value" else "gamma_preview"
+            return Command(clean, kind, "gamma", words[2])
         if len(words) == (3 if action == "GET" else 4):
             module, parameter = words[1:3]
             key = CFG_PATHS.get(module, {}).get(parameter)
+            if module == "liveview" and parameter == LEGACY_SPATIAL_NR_KEY:
+                key = "spatial_nr_strength"
             if key:
                 return Command(clean, "cfg_get" if action == "GET" else "cfg_set", module, parameter, key)
             if (module, parameter) in (("gamma", "enable"), ("shutter", "state")):

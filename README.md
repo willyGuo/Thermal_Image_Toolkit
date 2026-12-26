@@ -30,28 +30,47 @@ python main.py
 
 在左上角的功能選單直接點選 **Serial Terminal**，連接 USB CDC COM。Toolkit 完成 `HELLO` 握手後，以 `LIST system settings` 和 `GET system status` 讀取裝置設定與狀態。一般 COM／echo 韌體可使用右側 Console。
 
+右側的 **Console** 和 **UVC Preview** 共用指令輸入欄及 UVC 工具列。選擇相機後按 **Start Camera** 即可預覽，無須先開啟 COM。多台相機時，請確認選取的 UVC 相機與要調整的 COM 裝置相符。
+
+- 切回 **Console** 可看完整收發紀錄。預覽時下方顯示最新一行，兩個分頁都可以送指令，切換不中斷錄影。
+- **Live Gray Statistics (8-bit)** 每 0.5 秒分析整張 UVC 灰階影像，排除 FPS 疊字。預設顯示 Min、Max、Mean、Std Dev、P1、P99。按 **All 17** 展開其他數值。完整直方圖在 **Single UVC Statistic**。
+- 上方狀態列的 **RX** 是電腦收到並解碼的幀率，**Preview** 是預覽介面取用的幀率。若 RX 約 60 而 Preview 約 35，代表部分影格未進入預覽。若兩者都約 35，需再比對板端處理時間、UVC 傳輸及電腦解碼效能。
+- **Keep Preview on Top** 旁的 **Show FPS** 與 **Single UVC Statistic** 同步，預設開啟。取消勾選會移除預覽、子視窗、擷取圖片及錄影畫面左上角的 FPS 疊字。灰階統計仍使用沒有疊字的影像。
+- 雙擊影像可在獨立視窗放大影像。主視窗會回到 **Console**，灰階統計與錄影計時只在主視窗顯示。勾選 **Keep Preview on Top** 可置頂。雙擊子視窗影像或關閉視窗可收回預覽。最小化時畫面暫回主視窗。切換到其他功能時，子視窗仍持續更新。
+- **UVC Capture** 儲存 PNG、直方圖及分析報告。**Record UVC** 開始錄製 AVI，按 **Stop UVC** 結束。左側 **RAW Capture to PC** 仍透過 Virtual COM 接收 RAW，兩組操作分開控制。
+- 按 **Open Last Result Folder** 開啟最近一次輸出的資料夾。預覽時可用底部 **Information / Log** 展開工具執行紀錄。
+
 在 Console 輸入框按 **↑** 回看本次開啟 Toolkit 後送出的指令，按 **↓** 往較新的指令移動，回到最後會還原原本的草稿。可修改後按 **Enter** 重送。
+
+**Device Settings → Gamma** 可在 Liveview 運行中預覽 Gamma。調整 **Enable** 或滑桿，亦可輸入 0.10～3.00，間距 0.05。**Active** 是目前的預覽，**Saved** 是保存在相機的設定。
+
+- **Write** 一次保存開關和數值到相機的 `isp_atto640_0.cfg`，保留一份 `.bak` 備份。無須來回傳送檔案或重啟 Liveview。
+- **Read** 將保存值讀回控制項，保留目前的預覽。重新啟動 Liveview 後會載入上次保存的設定。
+- 顯示 **Custom** 代表曲線無法精確對應到滑桿數值。可單獨切換開關並保存。選擇新數值再按 Write 會覆蓋原曲線。
+- 透過 File Transfer 上傳完整 ISP CFG 後，先重啟 Liveview，再調整 Gamma。
 
 **Device Settings → Liveview → Video Output** 可在 Liveview 運行時切換輸出。韌體回報 `output_route` 時才會顯示此選項。
 
 | Choice | 輸出 |
 |---|---|
 | UVC Only | 電腦開啟 UVC 預覽後送出 MJPEG，預設模式 |
-| MIPI DSI Only | 只更新面板。UVC 視窗可能停在最後一幀，Virtual COM 仍可操作 |
+| MIPI DSI Only | 只更新面板。Serial Terminal 會顯示 **UVC Paused**，Virtual COM 仍可操作 |
 | UVC + MIPI DSI | 面板持續更新。電腦同時可開啟或關閉 UVC 預覽 |
+
+Serial Terminal 以裝置回報的 `output_route_active` 判定當前輸出。切到 **MIPI DSI Only** 時，會結束進行中的 UVC 錄影、清除預覽並把統計顯示為 `--`。切回有 UVC 的輸出後，若能辨識原相機，會等收到新影格再恢復預覽。若無法辨認相機或已按 **Stop Camera**，請重新選擇相機並按 **Start Camera**。錄影需另外按 **Record UVC** 重新開始。
 
 先選 **UVC + MIPI DSI** 並按 **Write**，確認面板正常後再視需要切至 **MIPI DSI Only**。按 **Read** 可核對已保存的選項和下方的 **Active output**。若顯示 DSI error，請確認面板驅動與連接，再按 **Write**。若 UVC 播放器已因逾時退出，切回 UVC 後重新開啟預覽。Console 可用 `GET liveview output_route` 查保存值、`GET liveview status` 查運行路徑與 DSI 送幀計數。
 
-在 **Device Settings → Group** 下拉選單中，找到 **Noise** 分類，選取下方的 **Temporal NR**。再用 **Setting** 切換要調整的項目。
+在 **Serial Terminal → Device Settings → Group** 的 **Noise** 分類下，選 **Temporal_NR**（時間降噪）或 **Spatial NR**（空間降噪）。選單只列出已連線韌體支援的功能。
 
 | Setting | Choice | 用途 |
 |---|---|---|
-| Enable | Off / On | 關閉或恢復同一次連線中上次選擇的強度，沒有紀錄時使用 High |
-| Strength | Off / Low / Medium / High | Off 關閉，Low 適合移動，Medium 兼顧動態與靜態，High 適合固定場景 |
+| Enable | Off / On | 關閉或恢復該濾波器在本次連線中上次選的強度。尚無紀錄時 Temporal_NR 使用 High，Spatial NR 使用 Low |
+| Strength | Low / Medium / High | Spatial NR 的 Low 保留較多細節，High 平滑較強。Temporal_NR 的 Low 跟隨移動較快，High 適合固定場景 |
 
-選擇強度會同步更新開關。按 **Write** 保存，下一幀生效。按 **Read** 讀回裝置設定。NT533 v4.4.16 可直接使用此介面，舊韌體未回報時間降噪時不顯示此項。
+兩者分別透過 **Enable** 開關。關閉時 **Strength** 會顯示上次的強度並鎖定。選 **Enable → On** 後即可調整 **Strength**，選好後按 **Write** 保存到 `tiffany_thermal.cfg`，下一個處理幀生效。按 **Read** 可確認保存值。新建 CFG 的 Spatial NR 預設 Low，舊 CFG 未指定時維持 Off。
 
-只有 `temporal_nr_strength` 一個儲存值，依序為 0、1、2、3。可在 Console 執行 `GET liveview temporal_nr_strength` 或 `SET liveview temporal_nr_strength 2`。此設定不改動 ISP 3DNR、AGC 統計與匯出 RAW，請在 UVC 預覽比較效果。
+`temporal_nr_strength` 和 `spatial_nr_strength` 各自用 0、1、2、3 表示四個檔位。Console 可用 `GET liveview spatial_nr_strength` 查詢，或用 `SET liveview spatial_nr_strength 2` 設成 Medium。兩者都作用於 UVC 與 MIPI DSI 預覽，AGC 統計、匯出 RAW 和 ISP 降噪設定保持不變。若連線的舊韌體只支援 `mesh_filter_strength`，Toolkit 會自動使用該欄位，介面仍顯示 **Spatial NR**。
 
 **Device Settings → Liveview → FPS** 可選擇 30 或 60 FPS。使用 APP 抽幀的 NT533 韌體時，ATTO640 固定以 60 FPS 模式取像。選擇 30 FPS 時，APP 依時間戳抽幀，60 FPS 時逐張處理。寫入後用 **Maintenance → Restart Liveview** 套用輸出幀率。重新連線後再開啟預覽。
 
@@ -67,7 +86,7 @@ python main.py
 可用 `GET sensor tint` 等指令讀回。TINT 以 PSYNC 週期計，超過 `0273` 可能降低實際幀率。APP 抽幀韌體在 30 和 60 FPS 使用相同的 TINT 範圍。舊版韌體若以感測器原生 30 FPS 模式取像，上限為 `02D6`。Toolkit 依 `LIST sensor commands` 回報的範圍檢查輸入值。
 
 - **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
-- **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 為獨立群組，提供即時開關，重啟 Liveview 會重新使用 ISP CFG 的 Gamma 設定。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
+- **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 群組可即時預覽並寫入 ISP CFG。舊韌體未提供曲線控制時只顯示原本的即時開關。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
 - **Serial Terminal → Device Settings → BPR** 提供 **Static BPR** 與 **Runtime BPR**。選好一項後按 **Read** 讀取，選擇 **On** 或 **Off** 後按 **Write** 即時套用並保存至裝置 CFG。每個開關分別寫入。
   - **Static BPR** 只切換 `dpc_table.bin` 的補點，保留已建立的動態表。
   - **Runtime BPR** 開啟後，下一次成功的 FFC 或 FFC Shading 會建立動態表並開始修補，即使 Static BPR 關閉也有效。關閉 Runtime BPR 會立即清除動態表，單獨關閉 FFC 補償則保留動態表。
@@ -129,7 +148,7 @@ BPR 報告的 `Static mask` 工作表列出正式座標與觸發條件。`Legacy
 
 在 BPR 或 NUC 子視窗按 **Cancel** 或 **Close** 關閉時，Toolkit 也會保存已修改的有效參數。下次開啟會帶入這些值。
 
-手動按 **Read All** 或在 Console 送出 `LIST system settings` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。`LIST <module> settings` 只在 Console 顯示指定模組。設定清單包含可儲存的 CFG 參數與 Gamma／快門兩項即時設定。
+手動按 **Read All** 或在 Console 送出 `LIST system settings` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。`LIST <module> settings` 只在 Console 顯示指定模組。Gamma 的預覽與儲存值會顯示於 Gamma 群組，也可用 `GET gamma value` 查詢。
 
 接收由 `QSerialPort.readyRead` 事件驅動，binary frame 依長度與 CRC 分離，RAW 不送進文字解碼器。磁碟工作在固定大小背景佇列執行。每張完成 sequence／長度／CRC 檢查、flush/fsync、RAW rename 與 metadata 保存後，才回 ACK OK。未完成檔用 `.raw.part`，失敗清理並回 ERROR；不覆蓋既有檔案。20 秒沒有 RAW／完成事件會中斷連線，須重連 COM。控制用 timer 僅處理逾時及擷取期間的 STATUS 更新，沒有接收 polling。
 
