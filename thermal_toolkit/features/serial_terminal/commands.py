@@ -72,6 +72,8 @@ SENSOR_REGISTERS = {
     "cint": (0, 5),
 }
 
+TEST_PATTERN_OPERATION = "liveview TEST PATTERN"
+
 # Module operation, semantic kind, argument count.
 EXEC_OPERATIONS = (
     ("raw SNAPSHOT", "snapshot", 0, 1),
@@ -87,6 +89,7 @@ EXEC_OPERATIONS = (
     ("ffc RUN", "ffc", 0, 0),
     ("ffc SHADING", "ffc", 0, 0),
     ("liveview RESTART", "restart", 0, 0),
+    (TEST_PATTERN_OPERATION, "test_pattern", 1, 1),
     ("firmware ENTER DFU", "dfu", 0, 0),
 )
 
@@ -117,7 +120,7 @@ class Command:
     def blocks_controls(self):
         return self.is_sensor_register or self.text in TEMPERATURE_COMMANDS or self.kind in {
             "cfg_set", "gamma_set", "gamma_read", "gamma_write", "shutter_set", "ffc", "ffc_raw", "restart",
-            "dfu", "file", "tdc_capture", "tdc_reload",
+            "dfu", "file", "tdc_capture", "tdc_reload", "test_pattern",
         } or self.kind.startswith("nuc_")
 
 

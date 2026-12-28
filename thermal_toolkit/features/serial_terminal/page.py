@@ -107,6 +107,7 @@ class SerialTerminalPage(QWidget):
         self.writer = RawWriter(self)
         self._request_id = 0
         self._pending = {}
+        self._gamma_restore_request = None
         self._protocol_ready = False
         self._system_status_received = False
         self._link_session = None
@@ -249,6 +250,7 @@ class SerialTerminalPage(QWidget):
         self.message_edit.returnPressed.connect(self.send_message)
         self.clear_btn.clicked.connect(self.clear_console)
         self.device.command.connect(self.send_command)
+        self.device.gamma_read_requested.connect(self._restore_gamma)
         self.device.gamma.preview.connect(self._preview_gamma)
         self.device.nuc_calibration_requested.connect(self.nuc_dialog.open_calibration)
         self.nuc_dialog.state_changed.connect(self._sync_control_pending)
@@ -380,6 +382,7 @@ class SerialTerminalPage(QWidget):
         self._firmware_version = None
         self._recording = False
         self._pending.clear()
+        self._gamma_restore_request = None
         self._active_transfer = self._discard_transfer = 0
         self._record_crc_retry = False
         self._snapshot_crc_retry = False
@@ -571,6 +574,29 @@ class SerialTerminalPage(QWidget):
                 self._raw_failed(str(exc))
         self._sync_control_pending()
 
+    def _restore_gamma(self, command="GET gamma value"):
+        # Only the Read button may turn a query into an ISP preview.
+        if not self.send_command(command):
+            self.device.gamma_error("Gamma request not sent")
+            return
+        self._gamma_restore_request = self._request_id
+        self._sync_control_pending()
+
+    def _gamma_restore_reply(self, curve, kind, sent):
+        # The readback supersedes any earlier slider reply still in flight.
+        for request, (text, started, quiet) in list(self._pending.items()):
+            if quiet and started <= sent and decode_command(text).kind == "gamma_preview":
+                self._pending.pop(request)
+        if curve.get("restart_required"):
+            return
+        if curve["enabled"] == curve["saved_enabled"] and curve["value"] == curve["saved_value"]:
+            return
+        if kind == "gamma_read":
+            # 'keep' restores the original ISP table, including Custom curves.
+            self._restore_gamma(f"SET gamma preview keep {int(curve['saved_enabled'])}")
+        else:
+            self.device.gamma_error("Camera did not restore the saved Gamma")
+
     def _preview_gamma(self, command):
         # At most one outstanding preview. Retry with the latest controls only.
         if any(decode_command(text).kind == "gamma_preview" for text, _, _ in self._pending.values()):
@@ -637,6 +663,9 @@ class SerialTerminalPage(QWidget):
     def _response(self, frame):
         value = frame.json()
         pending = self._pending.pop(frame.request_id, None)
+        restore_gamma = frame.request_id == self._gamma_restore_request
+        if restore_gamma:
+            self._gamma_restore_request = None
         self._sync_control_pending()
         if pending is None:
             if frame.request_id == 0 and not value.get("ok"):
@@ -688,6 +717,8 @@ class SerialTerminalPage(QWidget):
                 self.device.gamma_error(error)
             if cmd.kind == "cfg_set" and cmd.parameter == "output_route":
                 self.send_command("GET liveview output_route", quiet=True)
+            if cmd.kind == "test_pattern":
+                self.device.test_pattern_error(error)
             if cmd.text in TEMPERATURE_COMMANDS:
                 notice = "Unavailable" if error == "VTEMP_UNAVAILABLE" else "Read failed"
                 self.device.temperature_notice(notice, cmd.text)
@@ -834,9 +865,16 @@ class SerialTerminalPage(QWidget):
             if value["key"] == "output_route":
                 self.send_command("GET liveview status", quiet=True)
         elif cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
-            self.device.gamma_reply(value.get("curve"), cmd.kind)
+            curve = value.get("curve")
+            self.device.gamma_reply(curve, sync_controls=restore_gamma or cmd.kind != "gamma_preview")
             if quiet:
                 return
+            if restore_gamma:
+                self.append_record("RX", json.dumps(value, ensure_ascii=False))
+                self._gamma_restore_reply(curve, cmd.kind, _sent)
+                return
+        elif cmd.kind == "test_pattern":
+            self.device.update_test_pattern(value.get("test_pattern"), explicit=True)
         elif cmd.kind == "gamma_set":
             self.device.update_gamma(str(value.get("value")) == "1", explicit=True)
             self.send_command("GET system status", quiet=True)
@@ -895,7 +933,7 @@ class SerialTerminalPage(QWidget):
             return
         elif cmd.kind == "status":
             if cmd.module == "liveview":
-                self.device.update_output_status(value)
+                self.device.update_output_status(value, explicit=not quiet)
             if "nuc_phase" in value:
                 self.nuc_dialog.update_status(value)
         elif cmd.kind == "ffc_raw":
@@ -1107,6 +1145,8 @@ class SerialTerminalPage(QWidget):
             limit = cmd.timeout
             if now - sent > limit:
                 self._pending.pop(request, None)
+                if request == self._gamma_restore_request:
+                    self._gamma_restore_request = None
                 if self.tdc_dialog.temperature_reply(request, {}):
                     continue
                 if command == SENSOR_COMMAND_LIST and quiet:
@@ -1168,8 +1208,8 @@ class SerialTerminalPage(QWidget):
     def _sync_control_pending(self):
         # Quiet temperature requests are the TDC readout and must leave Capture enabled.
         pending = self.active_file_transfer() is not None or any(
-            decode_command(command).blocks_controls
-            for command, _sent, quiet in self._pending.values()
+            request == self._gamma_restore_request or decode_command(command).blocks_controls
+            for request, (command, _sent, quiet) in self._pending.items()
             if not (quiet and command in TEMPERATURE_COMMANDS)
         )
         blocked = pending or self.nuc_dialog.active or self.tdc_dialog.active or bool(self.bpr_dialog.phase)

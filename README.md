@@ -45,7 +45,7 @@ python main.py
 **Device Settings → Gamma** 可在 Liveview 運行中預覽 Gamma。調整 **Enable** 或滑桿，亦可輸入 0.10～3.00，間距 0.05。**Active** 是目前的預覽，**Saved** 是保存在相機的設定。
 
 - **Write** 一次保存開關和數值到相機的 `isp_atto640_0.cfg`，保留一份 `.bak` 備份。無須來回傳送檔案或重啟 Liveview。
-- **Read** 將保存值讀回控制項，保留目前的預覽。重新啟動 Liveview 後會載入上次保存的設定。
+- **Read** 取消未儲存的預覽，立即將上次保存的曲線與開關套用至相機。相機確認後，**Active** 與 **Saved** 會一致。此操作不會寫入 CFG。要只查詢狀態，可在 Console 輸入 `GET gamma value`。
 - 顯示 **Custom** 代表曲線無法精確對應到滑桿數值。可單獨切換開關並保存。選擇新數值再按 Write 會覆蓋原曲線。
 - 透過 File Transfer 上傳完整 ISP CFG 後，先重啟 Liveview，再調整 Gamma。
 
@@ -60,6 +60,8 @@ python main.py
 Serial Terminal 以裝置回報的 `output_route_active` 判定當前輸出。切到 **MIPI DSI Only** 時，會結束進行中的 UVC 錄影、清除預覽並把統計顯示為 `--`。切回有 UVC 的輸出後，若能辨識原相機，會等收到新影格再恢復預覽。若無法辨認相機或已按 **Stop Camera**，請重新選擇相機並按 **Start Camera**。錄影需另外按 **Record UVC** 重新開始。
 
 先選 **UVC + MIPI DSI** 並按 **Write**，確認面板正常後再視需要切至 **MIPI DSI Only**。按 **Read** 可核對已保存的選項和下方的 **Active output**。若顯示 DSI error，請確認面板驅動與連接，再按 **Write**。若 UVC 播放器已因逾時退出，切回 UVC 後重新開啟預覽。Console 可用 `GET liveview output_route` 查保存值、`GET liveview status` 查運行路徑與 DSI 送幀計數。
+
+**Device Settings → Liveview → Test Pattern** 可選 **Normal Image** 或 **Pattern 1**～**Pattern 10**。按 **Write** 即時切換，按 **Read** 核對目前來源。支援此功能的韌體連線後才會顯示選項。雙輸出時兩路使用同一張圖樣，Liveview 重啟後回到正常影像。
 
 在 **Serial Terminal → Device Settings → Group** 的 **Noise** 分類下，選 **Temporal_NR**（時間降噪）或 **Spatial NR**（空間降噪）。選單只列出已連線韌體支援的功能。
 

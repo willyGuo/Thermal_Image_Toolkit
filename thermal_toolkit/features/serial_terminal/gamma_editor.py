@@ -83,20 +83,19 @@ class GammaEditor(QWidget):
         self._custom = False
         self.restart_required = False
 
-    def display(self, curve, *, select=None):
-        """Only a deliberate read or confirmed write resets the input widgets."""
+    def display(self, curve, *, sync_controls=True):
+        """Follow the active ISP curve except during a slider preview."""
         validate_curve(curve)
         self.restart_required = bool(curve.get("restart_required"))
         if self.restart_required:
             self.notice("Restart Liveview to reload the ISP CFG.")
             return
-        if select is not None:
+        if sync_controls:
             self.timer.stop()
-            prefix = "saved_" if select == "saved" else ""
-            ticks = _level(curve[prefix + "value"])
+            ticks = _level(curve["value"])
             self._custom = ticks is None
             with QSignalBlocker(self.enable), QSignalBlocker(self.value), QSignalBlocker(self.slider):
-                self.enable.setCurrentIndex(int(curve[prefix + "enabled"]))
+                self.enable.setCurrentIndex(int(curve["enabled"]))
                 self.value.setRange(0.05 if self._custom else 0.10, 3.0)
                 self.value.setSpecialValueText("Custom" if self._custom else "")
                 self.value.setValue(0.05 if self._custom else ticks / 20)

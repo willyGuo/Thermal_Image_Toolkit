@@ -38,7 +38,8 @@ class CommandVocabularyTests(unittest.TestCase):
     def test_operation_kinds_and_timeouts(self):
         for operation, kind, minimum, maximum in EXEC_OPERATIONS:
             arguments = {"snapshot": [], "record": ["original", "12"],
-                         "nuc_capture": ["LOW"], "nuc_finish": ["HIGH"]}.get(kind, [])
+                         "nuc_capture": ["LOW"], "nuc_finish": ["HIGH"],
+                         "test_pattern": ["7"]}.get(kind, [])
             self.assertLessEqual(minimum, len(arguments))
             self.assertLessEqual(len(arguments), maximum)
             text = " ".join(["EXEC", operation, *arguments])
@@ -48,7 +49,7 @@ class CommandVocabularyTests(unittest.TestCase):
             default_timeout = 120 if kind.startswith("nuc_") or kind in ("ffc", "ffc_raw") else 10
             self.assertEqual(command.timeout, {"nuc_capture": 20, "tdc_capture": 45}.get(kind, default_timeout))
             self.assertEqual(decode_command(text + " extra" * (maximum - len(arguments) + 1)).kind, "other")
-        self.assertEqual(len(EXEC_OPERATIONS), 14)
+        self.assertEqual(len(EXEC_OPERATIONS), 15)
 
     def test_retired_commands_are_not_decoded_as_operations(self):
         for text in ("LIST", "HELP", "STATUS", "GET fps", "SET fps 60", "GAMMA 1", "SHUTTER OPEN",

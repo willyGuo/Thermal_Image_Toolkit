@@ -14,7 +14,8 @@ from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoub
 from .gamma_editor import GammaEditor, validate_curve
 from .commands import (
     CFG_KEYS, GROUP_LABELS, LEGACY_SPATIAL_NR_KEY, SENSOR_REGISTERS, RAW_STAGE_LABELS,
-    LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, VTEMP_COMMAND, setting_command,
+    LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, TEST_PATTERN_OPERATION,
+    VTEMP_COMMAND, setting_command,
 )
 
 
@@ -38,6 +39,7 @@ SETTING_LABELS = {
     "spatial_nr_strength": "Strength",
     "fps": "FPS",
     "output_route": "Video Output",
+    "test_pattern": "Test Pattern",
     "gamma": "Gamma",
     "shutter": "Position",
     "shutter_interval_sec": "Periodic FFC Interval (s)",
@@ -47,14 +49,15 @@ SETTING_LABELS = {
     "tdc_lens_reference_temperature_c": "Lens Reference Temperature (°C)",
 }
 
-RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter"}
+RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter", "test_pattern": "Liveview"}
 OUTPUT_ROUTES = ("UVC Only", "MIPI DSI Only", "UVC + MIPI DSI")
+TEST_PATTERNS = ("Normal Image", *(f"Pattern {number}" for number in range(1, 11)))
 NR_LEVELS = {"1": "Low", "2": "Medium", "3": "High"}
 NR_GROUPS = {"temporal_nr_strength": "Temporal_NR", "spatial_nr_strength": "Spatial NR"}
 NR_DEFAULTS = {"temporal_nr_strength": "3", "spatial_nr_strength": "1"}
 # Enable is a second view of the same device setting, never a separate CFG key.
 NR_ENABLE_KEYS = {key.removesuffix("_strength") + "_enable": key for key in NR_GROUPS}
-CHOICE_KEYS = {"fps", "output_route", *NR_GROUPS}
+CHOICE_KEYS = {"fps", "output_route", "test_pattern", *NR_GROUPS}
 GROUP_SECTIONS = (
     ("Liveview & Display", ("Liveview", "Display", "Gamma")),
     ("Contrast (AGC)", ("Weighted Mapping", "Percentile Linear")),
@@ -184,6 +187,7 @@ class SensorRegisterRow:
 
 class DevicePanel(QWidget):
     command = pyqtSignal(str)
+    gamma_read_requested = pyqtSignal()
     nuc_calibration_requested = pyqtSignal(bool)
     tdc_calibration_requested = pyqtSignal()
     bpr_calibration_requested = pyqtSignal()
@@ -461,6 +465,8 @@ class DevicePanel(QWidget):
             if key == "gamma" and "curve" in item:
                 validate_curve(item["curve"])
             schema[key] = item
+        if "test_pattern" in self.schema:
+            schema["test_pattern"] = self.schema["test_pattern"]
         self._replace_schema(schema)
 
     def _replace_schema(self, schema):
@@ -507,9 +513,9 @@ class DevicePanel(QWidget):
         item["value"] = "1" if enabled else "0"
         item["curve"]["enabled"] = int(enabled)
         if self._device_key() == "gamma" and explicit:
-            self.gamma.display(item["curve"], select="active")
+            self.gamma.display(item["curve"])
 
-    def gamma_reply(self, curve, kind):
+    def gamma_reply(self, curve, *, sync_controls):
         validate_curve(curve)
         item = self.schema.get("gamma")
         if not item:
@@ -517,8 +523,7 @@ class DevicePanel(QWidget):
         item["curve"] = curve
         item["value"] = str(int(curve["enabled"]))
         if self._device_key() == "gamma":
-            select = None if kind == "gamma_preview" else "saved"
-            self.gamma.display(curve, select=select)
+            self.gamma.display(curve, sync_controls=sync_controls)
             self._update_apply_enabled()
 
     def gamma_error(self, error):
@@ -531,7 +536,7 @@ class DevicePanel(QWidget):
             self._update_apply_enabled()
             self.gamma.notice(f"{error}. Restart Liveview to reload the ISP CFG.")
         else:
-            self.gamma.notice(f"{error}. Read to check active and saved values.")
+            self.gamma.notice(f"{error}. Use Read to restore the saved settings.")
 
     def temperature_notice(self, message, command=None):
         for key, (_, label) in self.temperature_rows.items():
@@ -626,11 +631,11 @@ class DevicePanel(QWidget):
         if show_gamma:
             for widget in (self.choice, self.choice_label, self.value, self.value_label):
                 self.settings_section.set_body_widget_visible(widget, False)
-            self.gamma.display(self.schema[key]["curve"], select="active")
+            self.gamma.display(self.schema[key]["curve"])
             self.gamma.setEnabled(self.ready and not self.capture_active and
                                   not self.control_pending and not self.gamma.restart_required)
-            self.apply_hint.setText("Drag to preview. Write saves to the ISP CFG. "
-                                    "Read loads the saved settings.")
+            self.apply_hint.setText("Drag to preview. Read restores the saved curve and Enable setting "
+                                    "on the camera. Write saves to the ISP CFG.")
             self._update_apply_enabled()
             return
         if key not in self.schema:
@@ -661,6 +666,8 @@ class DevicePanel(QWidget):
         elif key == "output_route":
             options = [(label, str(n)) for n, label in enumerate(OUTPUT_ROUTES)
                        if item["min"] <= n <= item["max"]]
+        elif key == "test_pattern":
+            options = [(label, str(n)) for n, label in enumerate(TEST_PATTERNS)]
         elif key == "pseudo_color_mode":
             options = [(name, str(n)) for n, name in enumerate(("Grayscale", "Reverse", "Rainbow", "Hot Iron"))]
         elif key == "shutter":
@@ -715,6 +722,8 @@ class DevicePanel(QWidget):
                         "Write applies on the next frame.")
             if key == "output_route":
                 hint = self._output_hint()
+            elif key == "test_pattern":
+                hint = self._test_pattern_hint()
             if key == "runtime_bpr_enable":
                 if self._independent_bpr():
                     hint = ("Saved to CFG. On repairs dynamic points after the next successful FFC, "
@@ -737,7 +746,8 @@ class DevicePanel(QWidget):
                 "Write saves and switches the output. MIPI DSI Only pauses UVC video. "
                 "Virtual COM stays connected. Read checks the active output.")
 
-    def update_output_status(self, status):
+    def update_output_status(self, status, *, explicit=False):
+        self.update_test_pattern(status.get("test_pattern"), explicit=explicit)
         # The saved preference can differ from the output in use after a panel failure.
         route = status.get("output_route_active")
         if type(route) is not int or not 0 <= route < len(OUTPUT_ROUTES):
@@ -752,6 +762,27 @@ class DevicePanel(QWidget):
             self._output_status += f"DSI error {status['dsi_error']}. Check the panel and retry. "
         if self._device_key() == "output_route":
             self.apply_hint.setText(self._output_hint())
+
+    def _test_pattern_hint(self):
+        active = TEST_PATTERNS[int(self.schema["test_pattern"]["value"])]
+        return f"Active source: {active}. Write switches all active outputs until Liveview restarts."
+
+    def update_test_pattern(self, pattern, *, explicit=False):
+        if type(pattern) is not int or not 0 <= pattern < len(TEST_PATTERNS):
+            return
+        if "test_pattern" in self.schema:
+            if explicit or self.schema["test_pattern"]["value"] != str(pattern):
+                self.update_value("test_pattern", str(pattern))
+        else:
+            # The runtime operation is advertised through Liveview status, outside the CFG schema.
+            item = dict(key="test_pattern", group="Liveview", value=str(pattern),
+                        min=0, max=len(TEST_PATTERNS) - 1, step=1, apply="runtime_only")
+            self._replace_schema({**self.schema, "test_pattern": item})
+
+    def test_pattern_error(self, error):
+        if self._device_key() == "test_pattern":
+            self._key_changed()
+            self.apply_hint.setText(f"{self._test_pattern_hint()} Switch failed: {error}.")
 
     def _update_apply_enabled(self):
         ready = self.ready and not self.capture_active and not self.control_pending and bool(self.schema)
@@ -773,9 +804,12 @@ class DevicePanel(QWidget):
                 self._key_changed()
 
     def _read(self):
+        if self._device_key() == "test_pattern":
+            self.command.emit("GET liveview status")
+            return
         if self._device_key() == "gamma" and "curve" in self.schema["gamma"]:
             self.gamma.timer.stop()
-            self.command.emit("GET gamma value")
+            self.gamma_read_requested.emit()
             return
         self.command.emit(setting_command("GET", self._wire_key()))
 
@@ -798,6 +832,9 @@ class DevicePanel(QWidget):
             value = self.choice.currentData()
         if key == "gamma":
             self.command.emit(setting_command("SET", key, value))
+            return
+        if key == "test_pattern":
+            self.command.emit(f"EXEC {TEST_PATTERN_OPERATION} {value}")
             return
         if key == "shutter":
             if value in ("open", "closed"):
