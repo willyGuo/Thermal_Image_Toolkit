@@ -61,7 +61,35 @@ Serial Terminal 以裝置回報的 `output_route_active` 判定當前輸出。�
 
 先選 **UVC + MIPI DSI** 並按 **Write**，確認面板正常後再視需要切至 **MIPI DSI Only**。按 **Read** 可核對已保存的選項和下方的 **Active output**。若顯示 DSI error，請確認面板驅動與連接，再按 **Write**。若 UVC 播放器已因逾時退出，切回 UVC 後重新開啟預覽。Console 可用 `GET liveview output_route` 查保存值、`GET liveview status` 查運行路徑與 DSI 送幀計數。
 
-**Device Settings → Liveview → Test Pattern** 可選 **Normal Image** 或 **Pattern 1**～**Pattern 10**。按 **Write** 即時切換，按 **Read** 核對目前來源。支援此功能的韌體連線後才會顯示選項。雙輸出時兩路使用同一張圖樣，Liveview 重啟後回到正常影像。
+**Device Settings → Liveview → Image Source** 集中選擇影像來源。下拉選單的分隔線將選項分成三組。選好後按 **Write**，按 **Read** 核對目前的輸出。UVC Only 只列一般影像與測試圖。使用 MIPI 請先更新 NT533 APP 並載入支援影像與 RAW 共用 1280×480 的 `disp_ifdsi_lcd1_nt35510.ko`，再將 **Video Output** 設為 **UVC + MIPI DSI** 或 **MIPI DSI Only**。
+
+| Image Source | UVC 有啟用時 | MIPI 有啟用時 |
+|---|---|---|
+| Normal Video | 640×480 熱影像 | 1280×480 RGB888 熱影像 |
+| Sensor、TDC、NUC、FFC、BPR RAW | 640×480 熱影像 | 1280×480 灰階 RGB888，從第 1 列起每個 RAW16 像素先送低位元組，再送高位元組 |
+| Test Pattern 1～10 | 640×480 測試圖 | 1280×480 RGB888 測試圖 |
+
+Normal Video 和測試圖的 MIPI 畫面從第 1 列開始，每個像素水平重複一次，順序為 `P1 P1 P2 P2 … P640 P640`。RAW 的每列為 `P1_L P1_H P2_L P2_H … P640_L P640_H`。例如前兩個像素為 `0x1234` 和 `0xABCD`，有效位元組依序為 `34 12 CD AB`。NT533 啟用 YCbCr → RGB，RAW 的 Cb、Cr 固定為 `0x80`，因此預期接收到 `34 34 34 | 12 12 12 | CD CD CD | AB AB AB`。所有來源都沒有自訂 Header。
+
+例如從 **NUC RAW** 直接選 **Test Pattern 7**，雙輸出會一起顯示第 7 張測試圖。此時裝置將 MIPI 來源存為 Normal Video，重啟 Liveview 後回到熱影像。選回任一 RAW 會立即清除測試圖，之後切到 **Normal Video** 不會再次出現舊圖。
+
+UVC 和 MIPI 共用 **Liveview → FPS**（30 或 60 FPS）。變更 FPS 請重啟 Liveview。
+
+按 **Write** 後，選單會依照裝置回覆顯示實際來源，**Active output** 顯示目前的輸出路徑。雙輸出選 BPR RAW 成功時會看到 `MIPI: BPR RAW`。若顯示 `BPR RAW rejected`，請依下方原因檢查。`MIPI_PANEL_MISSING` 表示裝置找不到 `raw_mode`，需確認板端已載入支援 RAW 的 `disp_ifdsi_lcd1_nt35510.ko`。舊 APP 只會回報 `SETTING_REJECTED`。
+
+解碼 RAW 時，接收端直接保存 DSI 的 RGB888 有效像素，去掉傳輸協定封包和列尾填充，從第一列開始連續保存。接收端請停用額外的色彩轉換、縮放和濾波。請分開擷取不同來源。從 Toolkit 根目錄執行下列指令即可離線解碼。
+
+```text
+python -m thermal_toolkit.mipi_raw capture.bin decoded --format rgb888
+```
+
+每幀 RGB888 有 1,843,200 個位元組。新版面板模組的預期輸出為 `R=G=B`。工具會取每組的第一個位元組，依收到的順序直接寫入 little-endian RAW16 檔。請用已知輸入驗證 0～255 沒有縮放或截斷。若有兩個分量整幀均為 `0x80`，工具會取出剩下的分量。若指定 `--channel 0`、`1` 或 `2`，會直接取每組的第一、二或三個位元組，略過分量一致性檢查。已取出 Y 的檔案用 `--format y`，NV12 緩衝區用 `--format nv12`。
+
+**版本相容性**　新版解碼器預期每個像素的低位元組在前。影格沒有位元組順序標記，`--channel` 只控制 RGB 分量。舊 APP 擷取的高位元組在前資料請使用原版解碼器，否則 `0x1234` 會被讀成 `0x3412`。
+
+每個完整影格依接收順序存成 640×480 little-endian RAW16，每檔 614,400 B，保留原始數值。資料沒有來源、倍率、時間戳或流水號，因此解碼器不產生額外的 JSON，也不略過相同影格。請記錄拍攝時的來源和校正狀態，僅在原始數值採用 Q3 時除以 8 換算 DN。
+
+解碼器會先確認同一幀的 `.raw` 和 `.json` 檔名都能使用。若其中一個已存在，解碼會停止並保留原檔，請改用新目錄重試。若寫入途中發生錯誤，解碼器會清除該幀這次新建的檔案，先前已完成的影格會保留。
 
 在 **Serial Terminal → Device Settings → Group** 的 **Noise** 分類下，選 **Temporal_NR**（時間降噪）或 **Spatial NR**（空間降噪）。選單只列出已連線韌體支援的功能。
 

@@ -10,7 +10,10 @@ from thermal_toolkit.features.serial_terminal.commands import (
 
 class CommandVocabularyTests(unittest.TestCase):
     def test_cfg_parameters_use_only_module_paths(self):
-        self.assertEqual(len(CFG_KEYS), 35)
+        self.assertEqual(len(CFG_KEYS), 36)
+        self.assertNotIn("mipi_raw_fps", CFG_KEYS)
+        self.assertEqual({key for key in CFG_KEYS if key.startswith("mipi_")}, {"mipi_source"})
+        self.assertEqual(CFG_KEYS["mipi_source"], ("liveview", "mipi_source"))
         self.assertEqual(CFG_KEYS["output_route"], ("liveview", "output_route"))
         self.assertEqual(CFG_KEYS["temporal_nr_strength"], ("liveview", "temporal_nr_strength"))
         self.assertEqual(CFG_KEYS["spatial_nr_strength"], ("liveview", "spatial_nr_strength"))

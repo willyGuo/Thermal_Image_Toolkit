@@ -26,6 +26,7 @@ from thermal_toolkit.features.serial_terminal.file_transfer import TableTransfer
 from .console import TerminalConsole
 from .device_panel import DevicePanel, FFC_RAW_COMMAND
 from .commands import (
+    OUTPUT_SETTINGS,
     RAW_STAGES, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
     decode_command,
 )
@@ -712,13 +713,20 @@ class SerialTerminalPage(QWidget):
             if command == SENSOR_COMMAND_LIST and quiet:
                 return
             error = value.get("error", "Device rejected request")
-            self.append_record("ERROR", f"{command}: {error}")
+            message = f"{command}: {error}"
+            if cmd.kind == "cfg_set" and cmd.parameter in OUTPUT_SETTINGS and "result" in value:
+                message += f" (result={value['result']})"
+                if value.get("width") or value.get("height"):
+                    message += f" reported={value.get('width', 0)}x{value.get('height', 0)}"
+            self.append_record("ERROR", message)
             if cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
                 self.device.gamma_error(error)
-            if cmd.kind == "cfg_set" and cmd.parameter == "output_route":
-                self.send_command("GET liveview output_route", quiet=True)
+            if cmd.kind == "cfg_set" and cmd.parameter in OUTPUT_SETTINGS:
+                self.device.output_write_result(cmd, value)
+                self.send_command(f"GET liveview {cmd.parameter}", quiet=True)
             if cmd.kind == "test_pattern":
-                self.device.test_pattern_error(error)
+                self.device.output_write_result(cmd, value)
+                self.send_command("GET liveview status", quiet=True)
             if cmd.text in TEMPERATURE_COMMANDS:
                 notice = "Unavailable" if error == "VTEMP_UNAVAILABLE" else "Read failed"
                 self.device.temperature_notice(notice, cmd.text)
@@ -857,12 +865,17 @@ class SerialTerminalPage(QWidget):
                 lines = [f"@{frame.request_id} {command} ({len(settings)} device settings)"]
                 lines.extend(f"  {key} = {setting}" for key, setting in settings.items())
                 self.append_record("RX", "\n".join(lines))
+                # Read All needs the runtime pattern and route in addition to saved CFG values.
+                if "mipi_source" in self.device.schema or "test_pattern" in self.device.schema:
+                    self.send_command("GET liveview status", quiet=True)
             return
         elif cmd.kind in ("cfg_get", "cfg_set"):
+            if cmd.kind == "cfg_set" and cmd.parameter in OUTPUT_SETTINGS:
+                self.device.output_write_result(cmd, value)
             self.device.update_value(value["key"], value["value"])
             if cmd.kind == "cfg_set":
                 self.send_command("LIST system settings", quiet=True)  # Related settings can change together.
-            if value["key"] == "output_route":
+            if value["key"] in OUTPUT_SETTINGS:
                 self.send_command("GET liveview status", quiet=True)
         elif cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
             curve = value.get("curve")
@@ -874,7 +887,8 @@ class SerialTerminalPage(QWidget):
                 self._gamma_restore_reply(curve, cmd.kind, _sent)
                 return
         elif cmd.kind == "test_pattern":
-            self.device.update_test_pattern(value.get("test_pattern"), explicit=True)
+            self.device.output_write_result(cmd, value)
+            self.send_command("GET liveview status", quiet=True)
         elif cmd.kind == "gamma_set":
             self.device.update_gamma(str(value.get("value")) == "1", explicit=True)
             self.send_command("GET system status", quiet=True)
@@ -1187,6 +1201,13 @@ class SerialTerminalPage(QWidget):
                     break
                 elif cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
                     self.device.gamma_error("Gamma request timed out")
+                elif cmd.kind == "test_pattern" or (cmd.kind == "cfg_set" and cmd.parameter in OUTPUT_SETTINGS):
+                    self.device.output_write_result(cmd, {"error": "OUTPUT_TIMEOUT"})
+                    if cmd.kind == "cfg_set" or "mipi_source" in self.device.schema:
+                        key = cmd.parameter if cmd.kind == "cfg_set" else "mipi_source"
+                        self.send_command(f"GET liveview {key}", quiet=True)
+                    else:
+                        self.send_command("GET liveview status", quiet=True)
                 elif cmd.kind in ("gamma_set", "shutter_set"):
                     self.send_command("GET system status", quiet=True)
                 elif cmd.text in TEMPERATURE_COMMANDS:

@@ -1,9 +1,9 @@
 """Controls populated from the connected device's settings schema."""
 import math
 import re
-from PyQt5.QtCore import QRegularExpression, pyqtSignal
-from PyQt5.QtGui import QRegularExpressionValidator
-from PyQt5.QtWidgets import QMessageBox, QProgressBar
+from PyQt5.QtCore import QRegularExpression, QSize, pyqtSignal
+from PyQt5.QtGui import QColor, QRegularExpressionValidator
+from PyQt5.QtWidgets import QMessageBox, QProgressBar, QStyledItemDelegate
 from thermal_toolkit.core.constants import UVC_FPS_OPTIONS
 from thermal_toolkit.core.qt import (
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
@@ -13,7 +13,7 @@ from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 from .gamma_editor import GammaEditor, validate_curve
 from .commands import (
-    CFG_KEYS, GROUP_LABELS, LEGACY_SPATIAL_NR_KEY, SENSOR_REGISTERS, RAW_STAGE_LABELS,
+    CFG_KEYS, GROUP_LABELS, LEGACY_SPATIAL_NR_KEY, SENSOR_REGISTERS, RAW_STAGE_LABELS, OUTPUT_SETTINGS,
     LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, TEST_PATTERN_OPERATION,
     VTEMP_COMMAND, setting_command,
 )
@@ -39,7 +39,8 @@ SETTING_LABELS = {
     "spatial_nr_strength": "Strength",
     "fps": "FPS",
     "output_route": "Video Output",
-    "test_pattern": "Test Pattern",
+    "mipi_source": "Image Source",
+    "test_pattern": "Image Source",
     "gamma": "Gamma",
     "shutter": "Position",
     "shutter_interval_sec": "Periodic FFC Interval (s)",
@@ -51,19 +52,34 @@ SETTING_LABELS = {
 
 RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter", "test_pattern": "Liveview"}
 OUTPUT_ROUTES = ("UVC Only", "MIPI DSI Only", "UVC + MIPI DSI")
-TEST_PATTERNS = ("Normal Image", *(f"Pattern {number}" for number in range(1, 11)))
+MIPI_SOURCES = ("Normal Video", "Sensor RAW", "TDC RAW", "NUC RAW", "FFC RAW", "BPR RAW")
+TEST_PATTERNS = ("Normal Video", *(f"Test Pattern {number}" for number in range(1, 11)))
+SOURCE_KEYS = {"mipi_source", "test_pattern"}
+OUTPUT_CONTROLS = OUTPUT_SETTINGS | SOURCE_KEYS
+LIVEVIEW_ORDER = ("fps", "output_route", "mipi_source", "test_pattern")
 NR_LEVELS = {"1": "Low", "2": "Medium", "3": "High"}
 NR_GROUPS = {"temporal_nr_strength": "Temporal_NR", "spatial_nr_strength": "Spatial NR"}
 NR_DEFAULTS = {"temporal_nr_strength": "3", "spatial_nr_strength": "1"}
 # Enable is a second view of the same device setting, never a separate CFG key.
 NR_ENABLE_KEYS = {key.removesuffix("_strength") + "_enable": key for key in NR_GROUPS}
-CHOICE_KEYS = {"fps", "output_route", "test_pattern", *NR_GROUPS}
+CHOICE_KEYS = {"fps", *OUTPUT_CONTROLS, *NR_GROUPS}
 GROUP_SECTIONS = (
     ("Liveview & Display", ("Liveview", "Display", "Gamma")),
     ("Contrast (AGC)", ("Weighted Mapping", "Percentile Linear")),
     ("Noise", tuple(NR_GROUPS.values())),
     ("Correction & Shutter", ("BPR", "TDC", "NUC", "FFC", "Shutter")),
 )
+
+
+class _ChoiceSeparator(QStyledItemDelegate):
+    """Draw native combo separators with enough contrast on the dark popup."""
+
+    def sizeHint(self, option, index):
+        return QSize(1, 9)
+
+    def paint(self, painter, option, index):
+        rect = option.rect
+        painter.fillRect(rect.left() + 5, rect.center().y(), rect.width() - 10, 1, QColor("#748496"))
 
 
 def _setting_group(item):
@@ -200,7 +216,8 @@ class DevicePanel(QWidget):
         self.setAttribute(Qt.WA_StyledBackground)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.schema = {}
-        self._output_status = ""
+        self._output_status = {}
+        self._output_notice = ""
         self.ready = False
         self.capture_active = False
         self.control_pending = False
@@ -220,6 +237,7 @@ class DevicePanel(QWidget):
         self.value = FocusWheelDoubleSpinBox()
         self.value.setKeyboardTracking(False)
         self.choice = FocusWheelComboBox()
+        self._choice_separator = _ChoiceSeparator(self.choice)
         form.addRow("Group", self.group)
         form.addRow("Setting", self.key)
         self.key_label = form.labelForField(self.key)
@@ -389,7 +407,8 @@ class DevicePanel(QWidget):
         if not ready:
             self._last_nr = NR_DEFAULTS.copy()
             self._nr_value = "0"
-            self._output_status = ""
+            self._output_status = {}
+            self._output_notice = ""
             self.uvc_pause_changed.emit(None)
             self.gamma.timer.stop()
             self.settings_section.set_body_widget_visible(self.gamma, False)
@@ -442,6 +461,7 @@ class DevicePanel(QWidget):
                 item = dict(item, key=key, parameter=LEGACY_SPATIAL_NR_KEY)
             if key in (
                 "output_mode",
+                "mipi_raw_fps",
                 "runtime_skip_frames",
                 "bpr_threshold",
                 "agc_weighted_band_weight",
@@ -480,6 +500,8 @@ class DevicePanel(QWidget):
         self.group.setCurrentIndex(index)
         self.group.blockSignals(False)
         self._group_changed()
+        if old_key in SOURCE_KEYS:
+            old_key = "mipi_source" if "mipi_source" in schema else "test_pattern"
         index = self.key.findData(old_key)
         if index >= 0:
             self.key.setCurrentIndex(index)
@@ -585,8 +607,15 @@ class DevicePanel(QWidget):
         self.key.clear()
         group = self.group.currentData()
         settings = (item for item in self.schema.values() if _setting_group(item) == group)
-        for item in sorted(settings, key=lambda item: not _is_switch(item)):
+        if group == "Liveview":
+            order = {key: i for i, key in enumerate(LIVEVIEW_ORDER)}
+            settings = sorted(settings, key=lambda item: order.get(item["key"], len(order)))
+        else:
+            settings = sorted(settings, key=lambda item: not _is_switch(item))
+        for item in settings:
             key = item["key"]
+            if key == "test_pattern" and "mipi_source" in self.schema:
+                continue  # One Image Source control covers both commands.
             if key in NR_GROUPS:
                 self.key.addItem("Enable", key.removesuffix("_strength") + "_enable")
             label = key.removeprefix("agc_histogram_p1_p99_").removeprefix("agc_weighted_").replace("_", " ").title()
@@ -610,6 +639,47 @@ class DevicePanel(QWidget):
     def _strength_locked(self):
         return self.key.currentData() in NR_GROUPS and self._nr_value not in NR_LEVELS
 
+    @property
+    def _active_route(self):
+        if self._output_status.get("liveview", True):
+            return self._output_status.get("output_route_active")
+        return None
+
+    @property
+    def _mipi_active(self):
+        source = self._output_status.get("mipi_source_active")
+        if self._active_route and type(source) is int and 0 <= source < len(MIPI_SOURCES):
+            return source
+        return None
+
+    @property
+    def _pattern_id(self):
+        value = self.schema.get("test_pattern", {}).get("value", 0)
+        return int(value) if str(value) in map(str, range(len(TEST_PATTERNS))) else 0
+
+    def _image_choices(self):
+        # Keep the persisted stage and the runtime pattern separate on the wire.
+        # A separator has no item data and cannot be written.
+        options = [(MIPI_SOURCES[0], "0")]
+        stage = self.schema.get("mipi_source")
+        route = self._active_route
+        if route is None:
+            route = self.schema.get("output_route", {}).get("value")
+        selected = "0"
+        if stage and str(route) != "0":
+            raw = [(name, str(n)) for n, name in enumerate(MIPI_SOURCES)
+                   if n and stage["min"] <= n <= stage["max"]]
+            if raw:
+                options.append(("", None))
+                options.extend(raw)
+            selected = str(stage["value"] if self._mipi_active is None else self._mipi_active)
+        if "test_pattern" in self.schema:
+            options.append(("", None))
+            options.extend((name, f"p{n}") for n, name in enumerate(TEST_PATTERNS) if n)
+            if self._pattern_id and not self._mipi_active:
+                selected = f"p{self._pattern_id}"
+        return options, selected
+
     def _choice_changed(self):
         key = self._device_key()
         if key in NR_GROUPS and not self._strength_locked():
@@ -618,6 +688,8 @@ class DevicePanel(QWidget):
                 self._nr_value = level
             if level in NR_LEVELS:
                 self._last_nr[key] = level
+        if key in SOURCE_KEYS:
+            self.apply_hint.setText(self._output_hint())
         self._update_apply_enabled()
 
     def _key_changed(self, *, keep_nr=False):
@@ -641,7 +713,7 @@ class DevicePanel(QWidget):
         if key not in self.schema:
             return
         item = self.schema[key]
-        self.key.setToolTip(key)
+        self.key.setToolTip("Camera, RAW or test pattern" if key in SOURCE_KEYS else key)
         selected = str(item["value"])
         options = None
         if _is_switch(item):
@@ -663,11 +735,11 @@ class DevicePanel(QWidget):
                 # Showing the remembered strength must never switch the filter on.
                 selected = self._last_nr[key]
                 options = [(name, value) for value, name in NR_LEVELS.items()]
+        elif key in SOURCE_KEYS:
+            options, selected = self._image_choices()
         elif key == "output_route":
             options = [(label, str(n)) for n, label in enumerate(OUTPUT_ROUTES)
                        if item["min"] <= n <= item["max"]]
-        elif key == "test_pattern":
-            options = [(label, str(n)) for n, label in enumerate(TEST_PATTERNS)]
         elif key == "pseudo_color_mode":
             options = [(name, str(n)) for n, name in enumerate(("Grayscale", "Reverse", "Rainbow", "Hot Iron"))]
         elif key == "shutter":
@@ -681,8 +753,14 @@ class DevicePanel(QWidget):
         if options is not None:
             self.choice.blockSignals(True)
             self.choice.clear()
-            for label, value in options:
-                self.choice.addItem(label, value)
+            for row, (label, value) in enumerate(options):
+                if value is None:
+                    self.choice.insertSeparator(row)
+                else:
+                    self.choice.addItem(label, value)
+                # The same combo is reused when changing the setting or output route.
+                self.choice.view().setItemDelegateForRow(row, self._choice_separator if value is None else None)
+            self.choice.setMaxVisibleItems(max(1, len(options)))
             if key == "shutter" and item["value"] == "unknown":
                 self.choice.model().item(0).setEnabled(False)
             index = self.choice.findData(selected)
@@ -720,10 +798,8 @@ class DevicePanel(QWidget):
             elif is_nr:
                 hint = ("Low follows motion faster. High smooths steady scenes. "
                         "Write applies on the next frame.")
-            if key == "output_route":
+            if key in OUTPUT_CONTROLS:
                 hint = self._output_hint()
-            elif key == "test_pattern":
-                hint = self._test_pattern_hint()
             if key == "runtime_bpr_enable":
                 if self._independent_bpr():
                     hint = ("Saved to CFG. On repairs dynamic points after the next successful FFC, "
@@ -741,48 +817,131 @@ class DevicePanel(QWidget):
             self.apply_hint.setText(hint)
         self._update_apply_enabled()
 
+    def output_write_result(self, cmd, reply):
+        # Keep a rejection visible across the automatic CFG and status readbacks.
+        # dsi_error can already be back to zero after a successful rollback.
+        self._output_notice = ""
+        key = "test_pattern" if cmd.kind == "test_pattern" else cmd.parameter
+        if reply.get("ok"):
+            if key == "test_pattern":
+                pattern = reply.get("test_pattern")
+                if type(pattern) is int and 0 <= pattern < len(TEST_PATTERNS):
+                    if pattern and "mipi_source" in self.schema:
+                        self.schema["mipi_source"]["value"] = "0"
+                        self._output_status["mipi_source_active"] = 0
+                    self._set_pattern(pattern)
+            elif key == "mipi_source":
+                if "test_pattern" in self.schema:
+                    self._set_pattern(0)
+                stage = str(reply.get("value"))
+                if self._active_route and stage in map(str, range(len(MIPI_SOURCES))):
+                    self._output_status["mipi_source_active"] = int(stage)
+        else:
+            requested = cmd.text.split()[-1]
+            labels = {"mipi_source": MIPI_SOURCES, "output_route": OUTPUT_ROUTES, "test_pattern": TEST_PATTERNS}
+            choices = labels.get(key, ())
+            target = next((name for i, name in enumerate(choices) if str(i) == requested),
+                          SETTING_LABELS.get(key, key))
+            error = reply.get("error", "SETTING_REJECTED")
+            detail = {
+                "TEST_PATTERN_FAILED": "The camera could not prepare the test pattern.",
+                "LIVEVIEW_REQUIRED": "Start Liveview before selecting a test pattern.",
+                "MIPI_PANEL_MISSING": "Install the NT35510 panel module with raw_mode support.",
+                "MIPI_PANEL_UNREADABLE": "Check read access to the panel's raw_mode parameter.",
+                "MIPI_PANEL_WRITE_FAILED": "Check write access to the panel's raw_mode parameter.",
+                "MIPI_PANEL_VERIFY_FAILED": "The panel did not accept the requested mode.",
+                "MIPI_CAPS_FAILED": "VideoOut could not read the panel size.",
+                "MIPI_INPUT_READ_FAILED": "VideoOut could not read the input format.",
+                "MIPI_INPUT_FORMAT_MISMATCH": "VideoOut did not accept unrotated NV12.",
+                "MIPI_WORKER_FAILED": "The RAW packing worker could not start. Check device memory.",
+                "OUTPUT_CFG_RESTART_REQUIRED": "Restart Liveview to load the uploaded CFG.",
+                "OUTPUT_CFG_SAVE_FAILED": "The device could not save the CFG.",
+                "OUTPUT_CFG_RESTORE_FAILED": "CFG save and output restore failed. Check the active output.",
+                "SETTING_REJECTED": "The device did not report the cause. Check the panel module and CFG.",
+            }.get(error, str(error))
+            if error in ("MIPI_OUTPUT_SIZE_MISMATCH", "MIPI_INPUT_SIZE_MISMATCH"):
+                side = "output" if error == "MIPI_OUTPUT_SIZE_MISMATCH" else "input"
+                detail = (f"VideoOut {side} is {reply.get('width')}×{reply.get('height')}. "
+                          "All MIPI sources require 1280×480.")
+            elif reply.get("result") and (detail == error or error in ("MIPI_CAPS_FAILED", "MIPI_INPUT_READ_FAILED")):
+                detail += f" (result {reply['result']})"
+            if error == "OUTPUT_TIMEOUT":
+                self._output_notice = f"{target} write timed out. Checking the active output."
+            else:
+                self._output_notice = f"{target} rejected. {detail}"
+        if self._device_key() in OUTPUT_CONTROLS:
+            self._key_changed()
+
     def _output_hint(self):
-        return (self._output_status +
-                "Write saves and switches the output. MIPI DSI Only pauses UVC video. "
+        summary = self._output_summary()
+        if self._output_notice:
+            return self._output_notice + "\n" + summary.rstrip()
+        key = self._device_key()
+        if key in SOURCE_KEYS:
+            if self._output_status.get("liveview") is False:
+                return summary + "Start Liveview to use test patterns."
+            choice = self.choice.currentData()
+            if choice and choice.startswith("p"):
+                return summary + ("MIPI shows each pixel twice at 1280×480. Restart clears the pattern."
+                                  if self._active_route else "All active outputs show this pattern until Liveview restarts.")
+            if choice and choice != "0":
+                return summary + ("MIPI sends 1280×480 RAW. UVC keeps normal video." if self._active_route == 2
+                                  else "Write selects the RAW source for 1280×480 MIPI output.")
+            return summary + ("MIPI shows the camera image at 1280×480 with each pixel shown twice."
+                              if self._active_route else "Normal Video restores the camera image on all active outputs.")
+        return (summary + "Write saves and switches the output. MIPI DSI Only pauses UVC video. "
                 "Virtual COM stays connected. Read checks the active output.")
 
-    def update_output_status(self, status, *, explicit=False):
-        self.update_test_pattern(status.get("test_pattern"), explicit=explicit)
-        # The saved preference can differ from the output in use after a panel failure.
-        route = status.get("output_route_active")
-        if type(route) is not int or not 0 <= route < len(OUTPUT_ROUTES):
-            return
-        name = OUTPUT_ROUTES[route] if status.get("liveview", True) else "Stopped"
-        reason = "MIPI DSI Only" if route == 1 else ""
-        self.uvc_pause_changed.emit(reason if status.get("liveview", True) else "Liveview stopped")
-        self._output_status = f"Active output: {name}. "
-        if route and "dsi_submitted" in status and "dsi_dropped" in status:
-            self._output_status += f"DSI submitted {status['dsi_submitted']}, dropped {status['dsi_dropped']}. "
+    def _output_summary(self):
+        status = self._output_status
+        route = self._active_route
+        if status.get("liveview") is False:
+            return "Liveview stopped. "
+        summary = f"Active output: {OUTPUT_ROUTES[route]}. " if route is not None else ""
+        if self._pattern_id and not self._mipi_active:
+            summary += f"Active source: {TEST_PATTERNS[self._pattern_id]}. "
+        elif self._mipi_active is not None:
+            summary += f"MIPI: {MIPI_SOURCES[self._mipi_active]}. "
+        elif route == 0 and "mipi_source_active" in status:
+            summary += "MIPI inactive. "
+        if status.get("mipi_raw_mode") == -1:
+            summary += "Panel raw_mode is missing. "
+        elif status.get("mipi_raw_mode") == -2:
+            summary += "Panel raw_mode is unreadable. "
+        if self._device_key() == "output_route" and route and "dsi_submitted" in status and "dsi_dropped" in status:
+            summary += f"DSI submitted {status['dsi_submitted']}, dropped {status['dsi_dropped']}. "
+        if self._mipi_active:
+            summary += f"RAW skipped: {status.get('mipi_raw_skipped', 0)}. "
         if status.get("dsi_error"):
-            self._output_status += f"DSI error {status['dsi_error']}. Check the panel and retry. "
-        if self._device_key() == "output_route":
-            self.apply_hint.setText(self._output_hint())
+            summary += f"DSI error {status['dsi_error']}. Check the panel and retry. "
+        return summary
 
-    def _test_pattern_hint(self):
-        active = TEST_PATTERNS[int(self.schema["test_pattern"]["value"])]
-        return f"Active source: {active}. Write switches all active outputs until Liveview restarts."
-
-    def update_test_pattern(self, pattern, *, explicit=False):
-        if type(pattern) is not int or not 0 <= pattern < len(TEST_PATTERNS):
-            return
+    def _set_pattern(self, pattern):
         if "test_pattern" in self.schema:
-            if explicit or self.schema["test_pattern"]["value"] != str(pattern):
-                self.update_value("test_pattern", str(pattern))
+            self.schema["test_pattern"]["value"] = str(pattern)
         else:
-            # The runtime operation is advertised through Liveview status, outside the CFG schema.
+            # Firmware advertises pattern support through status, outside the CFG schema.
             item = dict(key="test_pattern", group="Liveview", value=str(pattern),
                         min=0, max=len(TEST_PATTERNS) - 1, step=1, apply="runtime_only")
             self._replace_schema({**self.schema, "test_pattern": item})
 
-    def test_pattern_error(self, error):
-        if self._device_key() == "test_pattern":
+    def update_output_status(self, status, *, explicit=False):
+        # A failed panel start can leave the active route different from the CFG.
+        before = self._active_route, self._mipi_active, self._pattern_id
+        route = status.get("output_route_active")
+        if type(route) is int and 0 <= route < len(OUTPUT_ROUTES):
+            self._output_status = dict(status)
+            reason = "MIPI DSI Only" if route == 1 else ""
+            self.uvc_pause_changed.emit(reason if status.get("liveview", True) else "Liveview stopped")
+        pattern = status.get("test_pattern")
+        if type(pattern) is int and 0 <= pattern < len(TEST_PATTERNS):
+            self._set_pattern(pattern)
+        key = self._device_key()
+        if key in SOURCE_KEYS and (explicit or before != (self._active_route, self._mipi_active, self._pattern_id)):
             self._key_changed()
-            self.apply_hint.setText(f"{self._test_pattern_hint()} Switch failed: {error}.")
+        elif key in OUTPUT_CONTROLS:
+            self.apply_hint.setText(self._output_hint())
+            self._update_apply_enabled()
 
     def _update_apply_enabled(self):
         ready = self.ready and not self.capture_active and not self.control_pending and bool(self.schema)
@@ -790,7 +949,10 @@ class DevicePanel(QWidget):
         position_selected = key != "shutter" or self.choice.currentData() in ("open", "closed")
         ready = ready and not self._strength_locked()
         self.choice.setEnabled(ready)
-        valid_choice = key not in CHOICE_KEYS or self.choice.currentIndex() >= 0
+        valid_choice = key not in CHOICE_KEYS or self.choice.currentData() is not None
+        if key in SOURCE_KEYS and self._output_status.get("liveview") is False:
+            choice = self.choice.currentData() or ""
+            valid_choice = valid_choice and key == "mipi_source" and not choice.startswith("p")
         if key == "gamma" and "curve" in self.schema.get(key, {}):
             ready = ready and not self.gamma.restart_required
         self.apply.setEnabled(ready and position_selected and valid_choice)
@@ -833,9 +995,13 @@ class DevicePanel(QWidget):
         if key == "gamma":
             self.command.emit(setting_command("SET", key, value))
             return
-        if key == "test_pattern":
-            self.command.emit(f"EXEC {TEST_PATTERN_OPERATION} {value}")
-            return
+        if key in SOURCE_KEYS:
+            if value.startswith("p"):
+                self.command.emit(f"EXEC {TEST_PATTERN_OPERATION} {value[1:]}")
+                return
+            if key == "test_pattern" or (value == "0" and self._pattern_id and not self._mipi_active):
+                self.command.emit(f"EXEC {TEST_PATTERN_OPERATION} 0")
+                return
         if key == "shutter":
             if value in ("open", "closed"):
                 self.command.emit(setting_command("SET", key, "OPEN" if value == "open" else "CLOSE"))

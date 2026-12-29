@@ -7,11 +7,13 @@ from dataclasses import dataclass
 
 # Earlier boards advertise a different parameter for the same Spatial NR setting.
 LEGACY_SPATIAL_NR_KEY = "mesh_filter_strength"
+OUTPUT_SETTINGS = {"output_route", "mipi_source"}
 CFG_PATHS = {
     "liveview": {
         "fps": "fps",
         "mirror": "liveview_mirror",
         "output_route": "output_route",
+        "mipi_source": "mipi_source",
         "temporal_nr_strength": "temporal_nr_strength",
         "spatial_nr_strength": "spatial_nr_strength",
         "pseudo_color_mode": "pseudo_color_mode", "startup_skip_frames": "startup_skip_frames",
