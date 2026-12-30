@@ -102,6 +102,20 @@ class CommandVocabularyTests(unittest.TestCase):
         self.assertEqual(decode_command("FILE BEGIN nuc_kb_x8 1228800 1").kind, "file")
         self.assertEqual(decode_command("  EXEC   nuc  START ").text, "EXEC nuc START")
 
+    def test_runtime_cpld_reset_commands(self):
+        self.assertNotIn("cpld_reset", CFG_KEYS)
+        self.assertEqual(setting_command("GET", "cpld_reset"), "GET cpld reset")
+        self.assertEqual(decode_command("GET cpld reset").kind, "cpld_get")
+        for mode in ("AUTO", "LOW", "HIGH"):
+            text = setting_command("SET", "cpld_reset", mode)
+            self.assertEqual(text, f"SET cpld reset {mode}")
+            cmd = decode_command(text)
+            self.assertEqual((cmd.kind, cmd.key), ("cpld_set", "cpld_reset"))
+            self.assertTrue(cmd.blocks_controls)
+        for text in ("GET cpld reset LOW", "SET cpld reset", "SET cpld reset 1", "SET cpld reset high",
+                     "SET cpld reset HIGH extra", "SET liveview cpld_reset LOW", "GET cpld state"):
+            self.assertEqual(decode_command(text).kind, "other")
+
     def test_atto_registers_block_controls(self):
         for field in ("gsk", "gfid", "tint", "cint"):
             for operation, argument in (("GET", ""), ("SET", " 0x0001")):

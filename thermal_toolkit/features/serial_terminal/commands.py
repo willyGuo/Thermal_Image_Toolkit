@@ -48,7 +48,8 @@ CFG_PATHS = {
 }
 CFG_KEYS = {key: (module, parameter) for module, parameters in CFG_PATHS.items()
             for parameter, key in parameters.items()}
-MODULES = frozenset(CFG_PATHS) | {"system", "gamma", "shutter", "sensor", "lens", "raw", "firmware", "file"}
+MODULES = frozenset(CFG_PATHS) | {"system", "gamma", "shutter", "cpld", "sensor", "lens", "raw", "firmware", "file"}
+CPLD_MODES = ("AUTO", "LOW", "HIGH")
 GROUP_LABELS = {
     "weighted_mapping": "Weighted Mapping", "percentile_linear": "Percentile Linear",
 }
@@ -126,13 +127,14 @@ class Command:
     def blocks_controls(self):
         return self.is_sensor_register or self.text in TEMPERATURE_COMMANDS or self.kind in {
             "cfg_set", "gamma_set", "gamma_read", "gamma_write", "shutter_set", "ffc", "ffc_raw", "restart",
-            "dfu", "file", "tdc_capture", "tdc_reload", "test_pattern",
+            "dfu", "file", "tdc_capture", "tdc_reload", "test_pattern", "cpld_set", "cpld_get",
         } or self.kind.startswith("nuc_")
 
 
 def setting_command(action, key, value=None):
     path = CFG_KEYS.get(key, {
         "gamma": ("gamma", "enable"), "shutter": ("shutter", "state"),
+        "cpld_reset": ("cpld", "reset"),
         LEGACY_SPATIAL_NR_KEY: ("liveview", LEGACY_SPATIAL_NR_KEY),
     }.get(key))
     if path is None:
@@ -169,6 +171,8 @@ def decode_command(text):
                 return Command(clean, "cfg_get" if action == "GET" else "cfg_set", module, parameter, key)
             if (module, parameter) in (("gamma", "enable"), ("shutter", "state")):
                 return Command(clean, f"{module}_{action.lower()}", module, parameter, module)
+            if (module, parameter) == ("cpld", "reset") and (action == "GET" or words[3] in CPLD_MODES):
+                return Command(clean, f"cpld_{action.lower()}", module, parameter, "cpld_reset")
             if action == "GET" and (module, parameter) == ("tdc", "diagnostic"):
                 return Command(clean, "tdc_diagnostic", module, parameter)
             if action == "GET" and (module, parameter) == ("liveview", "tone_curve"):

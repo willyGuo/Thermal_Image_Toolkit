@@ -781,6 +781,8 @@ class SerialTerminalPage(QWidget):
             self.append_record("ERROR", message)
             if cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
                 self.device.gamma_error(error)
+            if cmd.kind in ("cpld_get", "cpld_set"):
+                self.device.cpld_reply(value)
             if cmd.kind == "cfg_set" and cmd.parameter in OUTPUT_SETTINGS:
                 self.device.output_write_result(cmd, value)
                 self.send_command(f"GET liveview {cmd.parameter}", quiet=True)
@@ -964,6 +966,8 @@ class SerialTerminalPage(QWidget):
         elif cmd.kind == "shutter_set":
             self.device.update_shutter("open" if command.split()[-1] == "OPEN" else "closed")
             self.send_command("GET system status", quiet=True)
+        elif cmd.kind in ("cpld_get", "cpld_set"):
+            self.device.cpld_reply(value)
         elif cmd.text in TEMPERATURE_COMMANDS:
             self.device.update_temperature(cmd.text, value)
         elif cmd.is_sensor_register:
@@ -1291,6 +1295,8 @@ class SerialTerminalPage(QWidget):
                     self.send_command(setting_command("GET", cmd.key), quiet=True)
                 elif cmd.kind in ("gamma_set", "shutter_set"):
                     self.send_command("GET system status", quiet=True)
+                elif cmd.kind in ("cpld_get", "cpld_set"):
+                    self.device.cpld_reply({"error": "CPLD request timed out"})
                 elif cmd.text in TEMPERATURE_COMMANDS:
                     self.device.temperature_notice("Read timed out", cmd.text)
                 elif cmd.is_sensor_register:

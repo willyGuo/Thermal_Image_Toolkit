@@ -16,7 +16,7 @@ from .raw_points import RawPointsPanel
 from .commands import (
     CFG_KEYS, CORRECTION_SETTINGS, GROUP_LABELS, LEGACY_SPATIAL_NR_KEY, SENSOR_REGISTERS, RAW_STAGE_LABELS, OUTPUT_SETTINGS,
     LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, TEST_PATTERN_OPERATION,
-    VTEMP_COMMAND, setting_command,
+    CPLD_MODES, VTEMP_COMMAND, setting_command,
 )
 
 
@@ -45,6 +45,7 @@ SETTING_LABELS = {
     "test_pattern": "Image Source",
     "gamma": "Gamma",
     "shutter": "Position",
+    "cpld_reset": "CPLD Reset",
     "shutter_interval_sec": "Periodic FFC Interval (s)",
     "tdc_sensor_enable": "Sensor TDC",
     "tdc_lens_enable": "Lens TDC",
@@ -52,19 +53,19 @@ SETTING_LABELS = {
     "tdc_lens_reference_temperature_c": "Lens Reference Temperature (°C)",
 }
 
-RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter", "test_pattern": "Liveview"}
+RUNTIME_GROUPS = {"gamma": "Gamma", "shutter": "Shutter", "test_pattern": "Liveview", "cpld_reset": "Liveview"}
 OUTPUT_ROUTES = ("UVC Only", "MIPI DSI Only", "UVC + MIPI DSI")
 MIPI_SOURCES = ("Normal Video", "Sensor RAW", "TDC RAW", "NUC RAW", "FFC RAW", "BPR RAW")
 TEST_PATTERNS = ("Normal Video", *(f"Test Pattern {number}" for number in range(1, 11)))
 SOURCE_KEYS = {"mipi_source", "test_pattern"}
 OUTPUT_CONTROLS = OUTPUT_SETTINGS | SOURCE_KEYS
-LIVEVIEW_ORDER = ("fps", "output_route", "mipi_source", "test_pattern")
+LIVEVIEW_ORDER = ("fps", "output_route", "mipi_source", "test_pattern", "cpld_reset")
 NR_LEVELS = {"1": "Low", "2": "Medium", "3": "High"}
 NR_GROUPS = {"temporal_nr_strength": "Temporal_NR", "spatial_nr_strength": "Spatial NR"}
 NR_DEFAULTS = {"temporal_nr_strength": "3", "spatial_nr_strength": "1"}
 # Enable is a second view of the same device setting, never a separate CFG key.
 NR_ENABLE_KEYS = {key.removesuffix("_strength") + "_enable": key for key in NR_GROUPS}
-CHOICE_KEYS = {"fps", *OUTPUT_CONTROLS, *NR_GROUPS}
+CHOICE_KEYS = {"fps", "cpld_reset", *OUTPUT_CONTROLS, *NR_GROUPS}
 GROUP_SECTIONS = (
     ("Liveview & Display", ("Liveview", "Display", "Gamma")),
     ("Contrast (AGC)", ("Weighted Mapping", "Percentile Linear")),
@@ -95,6 +96,13 @@ def _setting_group(item):
 
 def _is_switch(item):
     return (item["min"], item["max"], item["step"]) == (0, 1, 1)
+
+
+def _valid_cpld(mode, level, pending, delay):
+    return (mode in CPLD_MODES and level in ("LOW", "HIGH", "UNKNOWN")
+            and type(pending) is bool and type(delay) is int and delay > 0
+            and (not pending or (mode == "AUTO" and level == "LOW"))
+            and (mode == "AUTO" or mode == level))
 
 
 class SensorRegisterRow:
@@ -495,6 +503,9 @@ class DevicePanel(QWidget):
                     raise ValueError("Incomplete device settings schema")
             if key == "gamma" and "curve" in item:
                 validate_curve(item["curve"])
+            if key == "cpld_reset" and (item["apply"] != "runtime_only" or item.get("persistent") is not False
+                    or not _valid_cpld(item["value"], item.get("level"), item.get("pending"), item.get("delay_ms"))):
+                raise ValueError("Invalid CPLD Reset setting")
             schema[key] = item
         if "test_pattern" in self.schema:
             schema["test_pattern"] = self.schema["test_pattern"]
@@ -608,6 +619,36 @@ class DevicePanel(QWidget):
 
     def saved_cfg_settings(self):
         return {key: item["value"] for key, item in self.schema.items() if item["apply"] != "runtime_only"}
+
+    def cpld_reply(self, reply, *, background=False):
+        item = self.schema.get("cpld_reset")
+        if item is None:
+            return
+        mode, level = reply.get("mode"), reply.get("level")
+        pending, delay = reply.get("pending"), reply.get("delay_ms", item["delay_ms"])
+        editing = self.choice.currentData() != item["value"]
+        if _valid_cpld(mode, level, pending, delay) and not reply.get("error"):
+            item.update(value=mode, mode=mode, level=level, pending=pending, delay_ms=delay)
+            if not background:
+                item.pop("notice", None)
+        elif not background:
+            error = reply.get("error", "Invalid CPLD reply")
+            item["notice"] = f"{error}. Use Read to check the device."
+        if self._device_key() == "cpld_reset":
+            if background and editing:
+                self._cpld_hint(item)
+            else:
+                self._key_changed()
+
+    def _cpld_hint(self, item):
+        state = f"Last report  {item['value']} · L_GPIO(3) {item['level']}."
+        if item["pending"]:
+            state += " Release pending. Use Read to refresh."
+        elif item["level"] == "UNKNOWN":
+            state += " Check GPIO access on the device."
+        text = (f"Auto releases reset {item['delay_ms']} ms after the first DSI frame. "
+                "Force LOW or HIGH stays active across DSI stops until Auto or app restart.")
+        self.apply_hint.setText(f"{state}\n{item.get('notice', text)}")
 
     def _independent_bpr(self):
         # Earlier devices used the same two keys with a master repair switch.
@@ -757,6 +798,8 @@ class DevicePanel(QWidget):
             options = [("Open", "open"), ("Closed", "closed")]
             if item["value"] == "unknown":
                 options.insert(0, ("Unknown", "unknown"))
+        elif key == "cpld_reset":
+            options = [("Auto" if mode == "AUTO" else f"Force {mode}", mode) for mode in CPLD_MODES]
         self.settings_section.set_body_widget_visible(self.choice, options is not None)
         self.settings_section.set_body_widget_visible(self.value, options is None)
         self.settings_section.set_body_widget_visible(self.choice_label, options is not None)
@@ -790,6 +833,8 @@ class DevicePanel(QWidget):
                  "restart": "Saved to CFG; restart Liveview to apply."}
         if key == "shutter":
             self.apply_hint.setText("Controls the shutter now. Read refreshes the reported GPIO state.")
+        elif key == "cpld_reset":
+            self._cpld_hint(item)
         else:
             hint = hints.get(item["apply"], str(item["apply"]))
             if item["apply"] == "immediate" and key in (
@@ -880,6 +925,7 @@ class DevicePanel(QWidget):
                 "TEST_PATTERN_FAILED": "The camera could not prepare the test pattern.",
                 "LIVEVIEW_REQUIRED": "Start Liveview before selecting a test pattern.",
                 "MIPI_FULL_RANGE_REQUIRED": "Load the updated NT35510 panel module and check full_range=Y.",
+                "CPLD_RESET_FAILED": "Check L_GPIO(3) access and the CPLD reset timer on the device.",
                 "MIPI_OSD_INIT_FAILED": "Check that nvt_fb.ko is loaded and FB0 is available.",
                 "MIPI_OSD_ENABLE_FAILED": "Could not enable the FB0 video mask. Check nvt_fb.ko.",
                 "MIPI_OSD_DISABLE_FAILED": "Could not disable the FB0 mask for RAW. Check nvt_fb.ko.",
@@ -969,6 +1015,9 @@ class DevicePanel(QWidget):
             self._replace_schema({**self.schema, "test_pattern": item})
 
     def update_output_status(self, status, *, explicit=False):
+        if "cpld_mode" in status:
+            self.cpld_reply(dict(mode=status["cpld_mode"], level=status.get("cpld_level"),
+                                 pending=status.get("cpld_pending")), background=True)
         # A failed panel start can leave the active route different from the CFG.
         before = self._active_route, self._mipi_active, self._pattern_id
         route = status.get("output_route_active")

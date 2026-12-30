@@ -56,6 +56,16 @@ python main.py
 
 **Device Settings → Liveview → Video Output** 可在 Liveview 運行時切換輸出。韌體回報 `output_route` 時才會顯示此選項。
 
+**Device Settings → Liveview → CPLD Reset** 控制 NT533 的 `L_GPIO(3)`。當裝置提供 `cpld_reset` 時才會出現。選擇後按 **Write**，按 **Read** 可更新裝置最後回報的電位及計時狀態。UART **1. Liveview → 8. CPLD Reset control** 與 Virtual COM 共用此設定。
+
+| Choice | Serial Terminal 指令 | 行為 |
+|---|---|---|
+| Auto | `SET cpld reset AUTO` | APP 啟動時的預設值。DSI 首幀提交成功後 100 ms 拉 High，DSI 關閉時拉 Low |
+| Force LOW | `SET cpld reset LOW` | 立即將 CPLD 保持在重置狀態 |
+| Force HIGH | `SET cpld reset HIGH` | 立即解除 CPLD 重置 |
+
+手動控制可在 DSI 停止時使用。切換影像來源、重啟 Liveview、斷線後重新連接都會保留手動電位。切回 Auto 時沿用本輪首幀的時間，已滿 100 ms 會直接輸出 High。此設定不寫入 CFG。若曾從 UART 操作，按 **Read** 或送 `GET cpld reset` 查看最新狀態。電位顯示來自韌體紀錄，實際電壓需另行量測。
+
 | Choice | 輸出 |
 |---|---|
 | UVC Only | 電腦開啟 UVC 預覽後送出 MJPEG，預設模式 |
