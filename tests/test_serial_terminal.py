@@ -145,11 +145,11 @@ class SerialTerminalTests(unittest.TestCase):
         p.device.apply.click()
         self.assertEqual(p.port.writes[-1], b"@5 SET weighted_mapping clip_limit 2.5\r\n")
         reply(5, dict(ok=True, key=clip["key"], value="2.5", apply="frame"))
-        self.assertEqual(p.port.writes[-1], b"@6 LIST system settings\r\n")
-        reply(6, dict(ok=True, settings=[dict(clip, value="2.5"), *retired]))
+        self.assertFalse(p._pending)
+        self.assertEqual(p.device.saved_cfg_settings(), {clip["key"]: "2.5"})
         p.device.read.click()
-        self.assertEqual(p.port.writes[-1], b"@7 GET weighted_mapping clip_limit\r\n")
-        reply(7, dict(ok=True, key=clip["key"], value="2.5", apply="frame"))
+        self.assertEqual(p.port.writes[-1], b"@6 GET weighted_mapping clip_limit\r\n")
+        reply(6, dict(ok=True, key=clip["key"], value="2.5", apply="frame"))
         self.assertEqual(p.device.value.value(), 2.5)
 
     def test_calibration_button_order_and_distinct_styles(self):
@@ -379,6 +379,65 @@ class SerialTerminalTests(unittest.TestCase):
         self.assertEqual(p.message_edit.text(), "keep")
         self.assertIn("queue is full", p.console.toPlainText())
 
+    def console_highlights(self):
+        self.app.processEvents()
+        block = self.page.console.document().begin()
+        results = []
+        while block.isValid():
+            for span in block.layout().formats():
+                text = block.text()[span.start:span.start + span.length]
+                color = span.format.foreground().color()
+                results.append((text, color.name()))
+            block = block.next()
+        return results
+
+    def test_console_highlights_virtual_com_reply_and_rejection(self):
+        p = self.page
+        self.connect_calibration(p)
+        p.clear_console()
+        self.assertTrue(p.send_command("GET liveview status"))
+        p.port.feed(encode_frame(RESPONSE, 5, 0, 0, b'{"ok":true,"liveview":true,"dsi_error":0}'))
+        self.assertEqual(self.console_highlights(), [('"ok": true', "#45f58b")])
+        self.assertTrue(p.send_command("SET liveview mipi_source 5"))
+        p.port.feed(encode_frame(RESPONSE, 6, 0, 0, b'{"ok":false,"error":"SETTING_REJECTED"}'))
+        self.assertEqual(self.console_highlights()[-1],
+                         ("ERROR  SET liveview mipi_source 5: SETTING_REJECTED", "#ff6868"))
+
+    def test_console_colors_follow_split_replies_and_preserve_plain_text(self):
+        p = self.page
+        self.connect()
+        p.clear_console()
+        c = p.console_widget
+        c.tabs.setCurrentIndex(c.VIDEO)
+        for data in (b"<test> O", b"K\r\nPASS book OKAY\r\n", b'{"ok": f', b'alse}\r\n', b"FA", b"IL\r\n"):
+            p.port.feed(data)
+        self.assertIn("RX  <test> OK\n", p.console.toPlainText())
+        self.assertEqual(self.console_highlights(), [
+            ("OK", "#45f58b"), ("PASS", "#45f58b"), ('"ok": false', "#ff6868"), ("FAIL", "#ff6868")
+        ])
+        self.assertEqual(c.tabs.tabText(c.CONSOLE), "Console (!)")
+        self.assertIn("#ff6868", c.latest.styleSheet())
+        p.clear_console()
+        p.append_record("EVENT", '{"ok":true, "ffc_calibration_ok":false, "dsi_error":-1}')
+        p.append_received("ERR timeout read_failed No reply\nok\n")
+        self.assertEqual(self.console_highlights(), [
+            ('"ok":true', "#45f58b"), ('"ffc_calibration_ok":false', "#ff6868"), ('"dsi_error":-1', "#ff6868"),
+            ("ERR", "#ff6868"), ("timeout", "#ff6868"), ("read_failed", "#ff6868"),
+            ("No reply", "#ff6868"), ("ok", "#45f58b")
+        ])
+        self.assertIn("#45f58b", c.latest.styleSheet())
+
+    def test_preview_warns_about_errors_beyond_the_visible_console_excerpt(self):
+        p = self.page
+        c = p.console_widget
+        c.tabs.setCurrentIndex(c.VIDEO)
+        p.append_record("RX", json.dumps({"ok": True, "detail": "x" * 600, "dsi_error": -1}))
+        self.assertEqual(len(c.latest.text()), 512)
+        self.assertNotIn("dsi_error", c.latest.text())
+        self.assertIn('"dsi_error": -1', p.console.toPlainText())
+        self.assertIn("#ff6868", c.latest.styleSheet())
+        self.assertEqual(c.tabs.tabText(c.CONSOLE), "Console (!)")
+
     def test_fragmented_echo_crlf_utf8_and_plain_text(self):
         p = self.page
         self.connect()
@@ -431,20 +490,21 @@ class SerialTerminalTests(unittest.TestCase):
         self.assertTrue(p.port_refresh_timer.isActive())
         self.assertEqual(p.port_refresh_timer.interval(), 1000)
         p.port_refresh_timer.setInterval(10)
+        refreshed = QSignalSpy(p.port_refresh_timer.timeout)
         with patch.object(terminal.QSerialPortInfo, "availablePorts") as ports:
             ports.return_value = [PortInfo("COM2"), PortInfo()]
-            QTest.qWait(50)
+            self.assertTrue(refreshed.wait(2000))
             self.assertEqual(p.port_combo.count(), 2)
             self.assertEqual(p.port_combo.currentData(), "COM7")
             ports.return_value = [PortInfo("COM2")]
-            QTest.qWait(50)
+            self.assertTrue(refreshed.wait(2000))
             self.assertEqual(p.port_combo.currentData(), "COM2")
             ports.return_value = []
-            QTest.qWait(50)
+            self.assertTrue(refreshed.wait(2000))
             self.assertEqual(p.port_combo.count(), 0)
             self.assertFalse(p.connect_btn.isEnabled())
             ports.return_value = [PortInfo()]
-            QTest.qWait(50)
+            self.assertTrue(refreshed.wait(2000))
             self.assertEqual(p.port_combo.currentData(), "COM7")
             self.assertTrue(p.connect_btn.isEnabled())
             self.assertNotIn("No COM ports", p.status_label.text())
@@ -666,6 +726,38 @@ class SerialTerminalTests(unittest.TestCase):
                     dialog.open_calibration()
                     self.assertEqual(field.value(), 11)
                     self.assertEqual(load_toolkit_settings()["terminal_nuc_calibration"], {"average_frames": 11})
+                finally:
+                    window.close()
+
+    def test_appearance_applies_saved_log_size_to_console_and_existing_text(self):
+        from thermal_toolkit.ui.main_window import ThermalRawToolkit
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "toolkit_settings.json"
+            path.write_text('{"log_font_size": 19}', encoding="utf-8")
+            with patch("thermal_toolkit.core.settings.toolkit_settings_path", return_value=path), patch.object(
+                ThermalRawToolkit, "refresh_camera_devices"
+            ):
+                window = ThermalRawToolkit()
+                try:
+                    window.camera_refresh_timer.stop()
+                    window.show()
+                    panel = window.serial_terminal.console_widget
+                    window.serial_terminal.append_record("RX", "OK")
+                    document = panel.console.document()
+                    self.assertEqual(document.defaultFont().pixelSize(), 19)
+                    history = panel.console.toPlainText()
+                    window.show_toolkit_settings()
+                    dialog = window.settings_dialog
+                    dialog.log_font_spin.setValue(24)
+                    dialog.apply_button.click()
+                    self.app.processEvents()
+                    self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["log_font_size"], 24)
+                    for widget in (window.log, window.bpr_coordinate_info, panel.console, panel.latest):
+                        self.assertEqual(widget.font().pixelSize(), 24)
+                    self.assertEqual(document.defaultFont().pixelSize(), 24)
+                    self.assertEqual(panel.console.toPlainText(), history)
+                    self.assertEqual(document.begin().layout().formats()[0].format.foreground().color().name(), "#45f58b")
                 finally:
                     window.close()
 

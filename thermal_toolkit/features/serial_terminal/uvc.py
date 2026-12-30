@@ -2,6 +2,8 @@
 
 import time
 
+from .raw_points import HEIGHT, WIDTH, RawPointMarkers
+
 
 class SerialUvcMixin:
     def bind_serial_uvc(self):
@@ -110,11 +112,16 @@ class SerialUvcMixin:
 
     def prepare_serial_popout(self, window):
         self.serial_uvc.attached = True
+        if not hasattr(window, "raw_markers"):
+            window.raw_markers = RawPointMarkers(window.image_label, self.serial_uvc.raw_points)
         window.double_click_to_close = True
         self.set_serial_detached(True)
 
     def sync_serial_uvc(self, running, reconnecting, ready, recording):
         panel = self.serial_uvc
+        matching = (ready and panel.attached and not panel.pause_reason and self.viewer_uvc_frame is not None
+                    and self.viewer_uvc_frame.shape[:2] == (HEIGHT, WIDTH))
+        panel.raw_points.set_preview(bool(self.app_settings["camera_mirror"]["camera_a"]) if matching else None)
         finishing = self.viewer_uvc_recording_stop_reason is not None
         if panel.set_stream_state(running, reconnecting, ready, recording, finishing):
             self.update_serial_layout()

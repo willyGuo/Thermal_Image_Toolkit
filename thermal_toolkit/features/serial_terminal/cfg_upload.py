@@ -217,6 +217,9 @@ class FileUploadClient:
             self.failure = str(value.get("error", "Device rejected file upload"))
             if self.failure == "CFG_INVALID_SENSOR":
                 self.failure = "Check the sensor register values against the ranges reported by the device."
+            elif self.failure == "CFG_INVALID_SETTING":
+                self.failure = ("Invalid Application CFG. Check the file format, setting values and low/high limits. "
+                                "The saved CFG was preserved.")
             if ((self.phase == "end" and self.failure == "UPLOAD_LENGTH_OR_CRC"
                     or self.phase == "data" and self.failure in ("UPLOAD_SEQUENCE_OR_SIZE", "UPLOAD_BAD_HEX"))
                     and self._retry_upload()):

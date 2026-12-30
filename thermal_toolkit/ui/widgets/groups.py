@@ -4,6 +4,7 @@ from thermal_toolkit.core.qt import (
     QCheckBox,
     QColor,
     QFont,
+    QFrame,
     QGroupBox,
     QLabel,
     QPainter,
@@ -15,6 +16,13 @@ from thermal_toolkit.core.qt import (
     Qt,
     pyqtSignal,
 )
+
+
+def section_divider():
+    line = QFrame()
+    line.setFixedHeight(1)
+    line.setStyleSheet("background-color: #424850;")
+    return line
 
 
 class QualityHelpTitle(QLabel):

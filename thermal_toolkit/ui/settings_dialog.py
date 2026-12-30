@@ -163,7 +163,7 @@ class ToolkitSettingsDialog(QDialog):
         self.log_font_spin = FocusWheelSpinBox()
         self.log_font_spin.setRange(10, 28)
         self.log_font_spin.setSuffix(" px")
-        appearance_form.addRow("Log Font Size", self.log_font_spin)
+        appearance_form.addRow("Log / Console Font Size", self.log_font_spin)
         self.tabs.addTab(appearance_page, "Appearance")
 
         self.raw_histogram_cdf_check = QCheckBox("Show CDF line")

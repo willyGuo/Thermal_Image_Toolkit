@@ -99,7 +99,6 @@ class GrayStatsBar(QFrame):
         self.details = QScrollArea()
         self.details.setWidgetResizable(True)
         self.details.setFrameShape(QFrame.NoFrame)
-        self.details.setMinimumHeight(96)
         panel = QWidget()
         panel.setStyleSheet("background:#22272d;")
         grid = QGridLayout(panel)
@@ -130,6 +129,8 @@ class GrayStatsBar(QFrame):
         stacked = event.size().width() < 600
         self.summary.setDirection(QHBoxLayout.TopToBottom if stacked else QHBoxLayout.LeftToRight)
         self.summary.setSpacing(5 if stacked else 14)
+        # Leave room for the preview when the summary wraps at 1024 x 768.
+        self.details.setMinimumHeight(76 if stacked else 96)
 
     def _show_details(self, expanded):
         self.details.setVisible(expanded)

@@ -138,7 +138,11 @@ class ThemeMixin:
             QWidget#virtualComControls QLineEdit,
             QWidget#virtualComControls QGroupBox,
             QWidget#virtualComControls QProgressBar,
-            QWidget#virtualComConsole QWidget {
+            QWidget#virtualComConsole QLabel,
+            QWidget#virtualComConsole QAbstractButton,
+            QWidget#virtualComConsole QLineEdit,
+            QWidget#virtualComConsole QTabBar,
+            QWidget#virtualComConsole QTextEdit {
                 font-family: "Segoe UI";
                 font-size: 15px;
             }

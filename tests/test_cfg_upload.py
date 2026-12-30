@@ -228,6 +228,21 @@ class CfgQtTests(unittest.TestCase):
         self.assertFalse(any(b"EXEC liveview RESTART" in write for write in self.page.port.writes))
         self.assertFalse((Path(self.tmp.name) / "virtual_com").exists())
 
+    def test_invalid_application_settings_preserve_saved_cfg(self):
+        self.handshake()
+        payload = b"fps=60\nnuc_correction=2\n"
+        panel, _ = self.select("app_cfg", payload)
+        panel.send_btn.click()
+        self.begin("app_cfg", payload)
+        rid = self.transfer_until_end(payload)
+        self.response(rid, dict(ok=False, error="CFG_INVALID_SETTING"))
+        rid, command = self.pending_file()
+        self.assertEqual(command, "FILE ABORT 89")
+        self.response(rid, dict(ok=True, completed="upload_abort"))
+        self.assertIn("saved CFG was preserved", panel.transfer_status.text())
+        self.assertFalse(self.page.uploader.active)
+        self.assertEqual(self.page.device.schema["fps"]["value"], "30")
+
     def test_isp_multichunk_uses_isp_target_and_keeps_console_free_of_hex(self):
         self.handshake()
         payload = b"\xef\xbb\xbf[INFO]\r\nsensor=atto640\r\n[GAMMA]\r\nenable=0\r\n#" + b"x" * 900 + b"\r\n"

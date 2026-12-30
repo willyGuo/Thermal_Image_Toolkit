@@ -33,6 +33,11 @@ python main.py
 右側的 **Console** 和 **UVC Preview** 共用指令輸入欄及 UVC 工具列。選擇相機後按 **Start Camera** 即可預覽，無須先開啟 COM。多台相機時，請確認選取的 UVC 相機與要調整的 COM 裝置相符。
 
 - 切回 **Console** 可看完整收發紀錄。預覽時下方顯示最新一行，兩個分頁都可以送指令，切換不中斷錄影。
+- 連上支援 `GET raw points` 的韌體後，在左側 **Sensor & Lens** 底部可找到 **DN Points**。板端 Liveview 要啟動，電腦不開預覽也能讀取。按 **Read** 讀一次，或在指令欄輸入 `GET raw points` 查看回覆。按 **Live** 以 1、5 或 10 Hz 更新，預設 5 Hz。收合 Sensor & Lens 時仍會持續更新，更新頻率不會改動 Liveview 的 FPS 設定。校正或檔案傳輸期間暫停更新，離開 Serial Terminal 或中斷連線後停止。
+- 按 **Pause** 暫停三點讀取，保留最後一筆 DN、座標及預覽標記，UVC 畫面仍會繼續播放。按 **Read** 更新一次，或按 **Live** 恢復連續讀取。**Show DN** 與 **Clear** 之間只在讀取異常時顯示紅色提示。按 **Clear** 會停止三點更新並清除讀值和標記，不會清除 Console 或中斷錄影。
+- **Min、Max、Center** 取自同一張 RAW，在 FFC、BPR 階段之後，降噪與 AGC 之前。畫面顯示 `value / counts_per_dn` 換算的 DN，保留三位小數，尚未換算物溫。座標從原始影像左上角 `(0, 0)` 起算，中心固定在 `(320, 240)`。極值相同時取逐列從左到右、由上到下遇到的第一點。
+- 選擇與 COM 對應的 **640×480** UVC 相機預覽一般影像時，藍、紅、綠十字分別代表 Min、Max、Center。左側 **Show DN** 預設勾選，十字旁會顯示同色的 DN 數值。取消勾選可隱藏數字，保留十字。此選項同時套用於主畫面和獨立預覽視窗。十字跟隨裝置與電腦端的鏡像設定，欄位仍顯示原始座標。兩路各自更新，移動物體的位置可能有時間差。十字和數字只用於預覽，不會寫入擷取圖片或錄影。使用 Test Pattern 時隱藏標記。
+- 在 **Setting → Appearance → Log / Console Font Size** 選擇 10～28 px，按 **Apply** 可同步調整 Log、Console 與預覽下方最新一行的字體。Console 以亮綠色標示 `OK`、`PASS` 和 `"ok": true`，以紅色標示 `FAIL`、`"ok": false`、逾時與 `ERROR` 訊息。若看到 `ERROR  SET liveview mipi_source 5: SETTING_REJECTED`，紅字會包含裝置拒絕的指令與原因。
 - **Live Gray Statistics (8-bit)** 每 0.5 秒分析整張 UVC 灰階影像，排除 FPS 疊字。預設顯示 Min、Max、Mean、Std Dev、P1、P99。按 **All 17** 展開其他數值。完整直方圖在 **Single UVC Statistic**。
 - 上方狀態列的 **RX** 是電腦收到並解碼的幀率，**Preview** 是預覽介面取用的幀率。若 RX 約 60 而 Preview 約 35，代表部分影格未進入預覽。若兩者都約 35，需再比對板端處理時間、UVC 傳輸及電腦解碼效能。
 - **Keep Preview on Top** 旁的 **Show FPS** 與 **Single UVC Statistic** 同步，預設開啟。取消勾選會移除預覽、子視窗、擷取圖片及錄影畫面左上角的 FPS 疊字。灰階統計仍使用沒有疊字的影像。
@@ -59,9 +64,13 @@ python main.py
 
 Serial Terminal 以裝置回報的 `output_route_active` 判定當前輸出。切到 **MIPI DSI Only** 時，會結束進行中的 UVC 錄影、清除預覽並把統計顯示為 `--`。切回有 UVC 的輸出後，若能辨識原相機，會等收到新影格再恢復預覽。若無法辨認相機或已按 **Stop Camera**，請重新選擇相機並按 **Start Camera**。錄影需另外按 **Record UVC** 重新開始。
 
-先選 **UVC + MIPI DSI** 並按 **Write**，確認面板正常後再視需要切至 **MIPI DSI Only**。按 **Read** 可核對已保存的選項和下方的 **Active output**。若顯示 DSI error，請確認面板驅動與連接，再按 **Write**。若 UVC 播放器已因逾時退出，切回 UVC 後重新開啟預覽。Console 可用 `GET liveview output_route` 查保存值、`GET liveview status` 查運行路徑與 DSI 送幀計數。
+先選 **UVC + MIPI DSI** 並按 **Write**，確認面板正常後再視需要切至 **MIPI DSI Only**。按 **Read** 可核對已保存的選項和下方的 **Active output**。Console 可用 `GET liveview output_route` 查保存值、`GET liveview status` 查運行路徑與 DSI 送幀計數。
 
-**Device Settings → Liveview → Image Source** 集中選擇影像來源。下拉選單的分隔線將選項分成三組。選好後按 **Write**，按 **Read** 核對目前的輸出。UVC Only 只列一般影像與測試圖。使用 MIPI 請先更新 NT533 APP 並載入支援影像與 RAW 共用 1280×480 的 `disp_ifdsi_lcd1_nt35510.ko`，再將 **Video Output** 設為 **UVC + MIPI DSI** 或 **MIPI DSI Only**。
+新版 NT533 韌體切換 **Image Source** 時保持 LCD0 開啟。USB 傳輸逾時只暫停 UVC 送幀，板子持續供電時 MIPI 會繼續運作。接回 USB 後重新開啟 UVC 預覽，等裝置完成上一筆傳輸的清理即可收到新影格。
+
+**Video Output** 的 `dropped` 包含佇列已滿的次數 `dsi_overruns`。例如 `dropped 4 (3 due to a full queue)` 代表四張失敗中有三張是佇列已滿。偶發 `-55` 只略過當幀。佇列連續滿 2 秒時，新版韌體會在背景重啟 MIPI，**DSI restarts** 顯示成功重啟次數。再按 **Read** 確認 `submitted` 持續增加，並核對接收端畫面。若復原失敗或因其他 DSI 錯誤退回 **UVC Only**，請檢查面板驅動與連接後再按 **Write**。
+
+**Device Settings → Liveview → Image Source** 集中選擇影像來源。下拉選單的分隔線將選項分成三組。選好後按 **Write**，按 **Read** 核對目前的輸出。UVC Only 只列一般影像與測試圖。使用 MIPI 請先更新 NT533 APP 和支援完整數值範圍的 `disp_ifdsi_lcd1_nt35510.ko`。一般影像與測試圖還需載入 `nvt_fb.ko`。將 **Video Output** 設為 **UVC + MIPI DSI** 或 **MIPI DSI Only** 即可啟用 MIPI。
 
 | Image Source | UVC 有啟用時 | MIPI 有啟用時 |
 |---|---|---|
@@ -69,13 +78,17 @@ Serial Terminal 以裝置回報的 `output_route_active` 判定當前輸出。�
 | Sensor、TDC、NUC、FFC、BPR RAW | 640×480 熱影像 | 1280×480 灰階 RGB888，從第 1 列起每個 RAW16 像素先送低位元組，再送高位元組 |
 | Test Pattern 1～10 | 640×480 測試圖 | 1280×480 RGB888 測試圖 |
 
-Normal Video 和測試圖的 MIPI 畫面從第 1 列開始，每個像素水平重複一次，順序為 `P1 P1 P2 P2 … P640 P640`。RAW 的每列為 `P1_L P1_H P2_L P2_H … P640_L P640_H`。例如前兩個像素為 `0x1234` 和 `0xABCD`，有效位元組依序為 `34 12 CD AB`。NT533 啟用 YCbCr → RGB，RAW 的 Cb、Cr 固定為 `0x80`，因此預期接收到 `34 34 34 | 12 12 12 | CD CD CD | AB AB AB`。所有來源都沒有自訂 Header。
+**Normal Video 和 Test Pattern** 每列依序送出 `0 P1 0 P2 … 0 P640`。從 1 開始編號，位置 1、3、5… 的 RGB 都是 `00 00 00`。接收端取每對的第二個像素，也就是位置 2、4、6…，即可還原 640×480 的原圖。
+
+**RAW** 每列依序送出 `P1_L P1_H P2_L P2_H … P640_L P640_H`，每對的兩個位置都要保留。例如前兩個像素為 `0x1234` 和 `0xABCD`，有效位元組依序為 `34 12 CD AB`。NT533 啟用 YCbCr → RGB，RAW 的 Cb、Cr 固定為 `0x80`，因此預期接收到 `34 34 34 | 12 12 12 | CD CD CD | AB AB AB`。所有來源都從第 1 列開始傳送，沒有自訂 Header。
 
 例如從 **NUC RAW** 直接選 **Test Pattern 7**，雙輸出會一起顯示第 7 張測試圖。此時裝置將 MIPI 來源存為 Normal Video，重啟 Liveview 後回到熱影像。選回任一 RAW 會立即清除測試圖，之後切到 **Normal Video** 不會再次出現舊圖。
 
 UVC 和 MIPI 共用 **Liveview → FPS**（30 或 60 FPS）。變更 FPS 請重啟 Liveview。
 
-按 **Write** 後，選單會依照裝置回覆顯示實際來源，**Active output** 顯示目前的輸出路徑。雙輸出選 BPR RAW 成功時會看到 `MIPI: BPR RAW`。若顯示 `BPR RAW rejected`，請依下方原因檢查。`MIPI_PANEL_MISSING` 表示裝置找不到 `raw_mode`，需確認板端已載入支援 RAW 的 `disp_ifdsi_lcd1_nt35510.ko`。舊 APP 只會回報 `SETTING_REJECTED`。
+按 **Write** 後，選單會依照裝置回覆顯示實際來源，**Active output** 顯示目前的輸出路徑。雙輸出選 BPR RAW 成功時會看到 `MIPI: BPR RAW`，對應 `GET liveview status` 的 `output_route_active=2`、`mipi_source_active=5`。來源為 0 時，`test_pattern` 會顯示一般影像（0）或測試圖編號（1～10）。
+
+若切換遭拒，請依提示檢查。`MIPI_FULL_RANGE_REQUIRED` 表示裝置無法確認完整數值範圍，請確認已載入新版面板模組，且 LCD0 開啟時 `/sys/module/disp_ifdsi_lcd1_nt35510/parameters/full_range` 為 `Y`。`MIPI_OSD_INIT_FAILED` 表示遮罩初始化失敗，請檢查 `nvt_fb.ko` 和 FB0 是否可用。
 
 解碼 RAW 時，接收端直接保存 DSI 的 RGB888 有效像素，去掉傳輸協定封包和列尾填充，從第一列開始連續保存。接收端請停用額外的色彩轉換、縮放和濾波。請分開擷取不同來源。從 Toolkit 根目錄執行下列指令即可離線解碼。
 
@@ -117,6 +130,7 @@ python -m thermal_toolkit.mipi_raw capture.bin decoded --format rgb888
 
 - **Connection** 位於左側功能區頂端。未連線時每秒自動更新 COM 清單，裝置插拔後會更新並保留仍存在的選擇，也可按 **Refresh** 立即更新。選擇埠後按 **Connect**；連線期間維持目前使用的埠。握手後顯示韌體版號，**Read Status** 會在右側 Console 顯示狀態。**Information / Log** 位於 Console 下方。點選左側區塊標題可收合或展開，拖曳分隔線可調整面板大小。展開 **Connection Details** 可查看串列設定，預設 115200／8N1／無流量控制。
 - **Device Settings** 用來選擇群組、設定與數值，並執行 **Read**、**Write** 或 **Read All**。**Gamma** 群組可即時預覽並寫入 ISP CFG。舊韌體未提供曲線控制時只顯示原本的即時開關。**Shutter → Position** 控制快門，**Read** 更新 GPIO 狀態。**Maintenance** 提供 **Restart Liveview** 與 **Firmware Update**。USB 重新列舉後，按 **Refresh** 再連線。
+- 寫入 **NUC** 或 **Static BPR** 遭拒或逾時時，Toolkit 自動重讀裝置保存值並提示原因。NUC 開啟失敗請檢查校正表，Static BPR 寫入失敗請確認 RAW 擷取是否已結束。上傳 Application CFG 若出現 `CFG_INVALID_SETTING`，請檢查檔案格式、設定值及上下限。裝置保留原檔。
 - **Serial Terminal → Device Settings → BPR** 提供 **Static BPR** 與 **Runtime BPR**。選好一項後按 **Read** 讀取，選擇 **On** 或 **Off** 後按 **Write** 即時套用並保存至裝置 CFG。每個開關分別寫入。
   - **Static BPR** 只切換 `dpc_table.bin` 的補點，保留已建立的動態表。
   - **Runtime BPR** 開啟後，下一次成功的 FFC 或 FFC Shading 會建立動態表並開始修補，即使 Static BPR 關閉也有效。關閉 Runtime BPR 會立即清除動態表，單獨關閉 FFC 補償則保留動態表。
@@ -177,6 +191,8 @@ BPR 報告的 `Static mask` 工作表列出正式座標與觸發條件。`Legacy
 在 **Device Settings → TDC**，可分別調整 Sensor／Lens 的補償開關和參考溫度。切換開關或參考溫度後，背景更新完成時會在影格間套用。
 
 在 BPR 或 NUC 子視窗按 **Cancel** 或 **Close** 關閉時，Toolkit 也會保存已修改的有效參數。下次開啟會帶入這些值。
+
+按 **Write** 寫入單一 CFG 設定後，Toolkit 會用裝置回覆的值更新該欄位。切換 **Video Output** 或 **Image Source** 時，會再查詢 `GET liveview status` 確認目前輸出。啟用 Weighted Mapping 或 Percentile Linear 時，韌體會關閉另一種 AGC 模式，Toolkit 會重新讀取整份設定以同步兩個開關。
 
 手動按 **Read All** 或在 Console 送出 `LIST system settings` 會刷新 **Device Settings**，並在 Console 逐行顯示 CFG 項目與儲存值。`LIST <module> settings` 只在 Console 顯示指定模組。Gamma 的預覽與儲存值會顯示於 Gamma 群組，也可用 `GET gamma value` 查詢。
 

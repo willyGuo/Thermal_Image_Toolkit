@@ -24,11 +24,12 @@ from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.features.serial_terminal.file_transfer import TableTransferPanel
 from .console import TerminalConsole
+from .raw_points import decode_points
 from .device_panel import DevicePanel, FFC_RAW_COMMAND
 from .commands import (
-    OUTPUT_SETTINGS,
-    RAW_STAGES, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
-    decode_command,
+    CORRECTION_SETTINGS, OUTPUT_SETTINGS,
+    RAW_POINTS_COMMAND, RAW_STAGES, SENSOR_COMMAND_LIST, TEMPERATURE_COMMANDS,
+    decode_command, setting_command,
 )
 from .nuc_dialog import NucCalibrationDialog
 from .tdc_dialog import TdcCalibrationDialog
@@ -225,7 +226,9 @@ class SerialTerminalPage(QWidget):
             folder=firmware_folder, save_folder=save_firmware_folder,
         )
 
-        self.console_widget = TerminalConsole()
+        self.raw_points = self.device.raw_points
+        self.console_widget = TerminalConsole(self.raw_points)
+        self.raw_points.requested.connect(self._request_points)
         self.console = self.console_widget.console
         self.clear_btn = self.console_widget.clear_btn
         self.message_edit = _ConsoleInput()
@@ -284,6 +287,18 @@ class SerialTerminalPage(QWidget):
         self.port_refresh_timer.timeout.connect(self.refresh_ports)
         self.port_refresh_timer.start()
         self.update_controls()
+
+    def showEvent(self, event):
+        # Fit all four columns even when the CINT label includes the capacitance.
+        self.setMinimumWidth(350)
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        # Only leaving Serial Terminal stops polling. Collapsing Sensor & Lens
+        # should leave both the inline and detached preview markers live.
+        self.raw_points.reset()
+        self.setMinimumWidth(0)
+        super().hideEvent(event)
 
     def refresh_ports(self):
         if self._connected:
@@ -383,6 +398,7 @@ class SerialTerminalPage(QWidget):
         self._firmware_version = None
         self._recording = False
         self._pending.clear()
+        self.raw_points.configure(False)
         self._gamma_restore_request = None
         self._active_transfer = self._discard_transfer = 0
         self._record_crc_retry = False
@@ -469,12 +485,49 @@ class SerialTerminalPage(QWidget):
         self.append_record("TX", text)
         self.message_edit.finish_send(text)
 
+    def _request_points(self, quiet):
+        if not self._protocol_ready or self.raw_points.blocked or not self.raw_points.supported:
+            return
+        if quiet and self._pending:
+            return
+        self.send_command(RAW_POINTS_COMMAND, quiet=quiet)
+
+    def _points_reply(self, item, quiet):
+        # A late reply after Pause, Clear, a calibration or a page switch is obsolete.
+        if item.request_id != self.raw_points.request_id:
+            return
+        self.raw_points.request_id = None
+        try:
+            if isinstance(item, ProtocolFault):
+                raise ValueError("Invalid RAW points packet")
+            reply = item.json()
+            if reply.get("ok") is not True:
+                raise ValueError(reply.get("error") or "No RAW data")
+            points = decode_points(reply)
+        except ValueError as error:
+            self.raw_points.show_points({}, str(error).replace("_", " ").capitalize())
+            if not quiet:
+                self.append_record("ERROR", f"{RAW_POINTS_COMMAND}: {error}")
+            return
+        self.raw_points.show_points(points)
+        if not quiet:
+            self.append_record("RX", json.dumps(reply))
+
     def read_received(self):
         data = bytes(self.port.readAll())
+        refresh_controls = False
         for item in self.parser.feed(data):
             if isinstance(item, bytes):
                 self.append_received(self._decoder.decode(item))
                 continue
+            if item.kind == RESPONSE:
+                pending = self._pending.get(item.request_id)
+                if pending and pending[0] == RAW_POINTS_COMMAND:
+                    self._pending.pop(item.request_id)
+                    self._points_reply(item, pending[2])
+                    continue
+            # Point polling does not change any device or calibration controls.
+            refresh_controls = True
             if isinstance(item, ProtocolFault):
                 if item.kind == RESPONSE and self.tdc_dialog.temperature_reply(item.request_id, {}):
                     self._pending.pop(item.request_id, None)
@@ -573,7 +626,8 @@ class SerialTerminalPage(QWidget):
                     self.disconnect_port()
                     break
                 self._raw_failed(str(exc))
-        self._sync_control_pending()
+        if refresh_controls:
+            self._sync_control_pending()
 
     def _restore_gamma(self, command="GET gamma value"):
         # Only the Read button may turn a query into an ISP preview.
@@ -617,6 +671,9 @@ class SerialTerminalPage(QWidget):
             return False
         if cmd.kind == "ffc_raw" and self._ffc_raw_request is not None:
             return False
+        # Pause and Clear retire the old ID. A new Read need not wait for its reply.
+        if cmd.kind == "raw_points" and self.raw_points.request_id is not None:
+            return False
         if cmd.kind == "stop":
             # User intent also suppresses a queued retry when TX cannot accept STOP.
             self._record_stop_requested = True
@@ -638,6 +695,8 @@ class SerialTerminalPage(QWidget):
             return False
         sent = time.monotonic()
         self._pending[self._request_id] = (command, sent, quiet)
+        if cmd.kind == "raw_points":
+            self.raw_points.request_id = self._request_id
         if command in TEMPERATURE_COMMANDS and not quiet:
             self.device.temperature_notice("Reading...", cmd.text)
         elif cmd.is_sensor_register:
@@ -656,7 +715,8 @@ class SerialTerminalPage(QWidget):
             self.device.progress.setValue(0)
             self.device.set_capture_active(True)
             self._last_capture_rx = time.monotonic()
-        self._sync_control_pending()
+        if cmd.kind != "raw_points":
+            self._sync_control_pending()
         if not quiet and not command.startswith(("FILE DATA ", "FILE READ ")):
             self.append_record("TX", f"@{self._request_id} {command}")
         return True
@@ -724,6 +784,9 @@ class SerialTerminalPage(QWidget):
             if cmd.kind == "cfg_set" and cmd.parameter in OUTPUT_SETTINGS:
                 self.device.output_write_result(cmd, value)
                 self.send_command(f"GET liveview {cmd.parameter}", quiet=True)
+            elif cmd.kind == "cfg_set" and cmd.key in CORRECTION_SETTINGS:
+                self.device.correction_write_result(cmd.key, error)
+                self.send_command(setting_command("GET", cmd.key), quiet=True)
             if cmd.kind == "test_pattern":
                 self.device.output_write_result(cmd, value)
                 self.send_command("GET liveview status", quiet=True)
@@ -808,6 +871,7 @@ class SerialTerminalPage(QWidget):
             self._firmware_version = version if isinstance(version, str) and version else None
             self._protocol_ready = True
             self._system_status_received = False
+            self.raw_points.configure(value.get("raw_points") is True)
             self._record_crc_retry = value.get("record_crc_retry") is True
             self._snapshot_crc_retry = value.get("snapshot_crc_retry") is True
             self._bpr_crc_retry = value.get("bpr_crc_retry") is True
@@ -872,9 +936,14 @@ class SerialTerminalPage(QWidget):
         elif cmd.kind in ("cfg_get", "cfg_set"):
             if cmd.kind == "cfg_set" and cmd.parameter in OUTPUT_SETTINGS:
                 self.device.output_write_result(cmd, value)
-            self.device.update_value(value["key"], value["value"])
-            if cmd.kind == "cfg_set":
-                self.send_command("LIST system settings", quiet=True)  # Related settings can change together.
+            else:
+                if cmd.kind == "cfg_set" and cmd.key in CORRECTION_SETTINGS:
+                    self.device.correction_write_result(cmd.key, None)
+                self.device.update_value(value["key"], value["value"])
+            # Enabling either AGC mode also disables the other one.
+            if (cmd.kind == "cfg_set" and cmd.key in ("agc_weighted_enable", "agc_histogram_p1_p99_enable")
+                    and str(value["value"]) == "1"):
+                self.send_command("LIST system settings", quiet=True)
             if value["key"] in OUTPUT_SETTINGS:
                 self.send_command("GET liveview status", quiet=True)
         elif cmd.kind in ("gamma_read", "gamma_write", "gamma_preview"):
@@ -912,6 +981,7 @@ class SerialTerminalPage(QWidget):
             if cmd.module == "system" and self._protocol_ready:
                 self._system_status_received = True
                 self.device.update_output_status(value)
+                self.raw_points.set_device_status(value)
             self.device.update_gamma(value.get("gamma"))
             self.device.update_shutter(value.get("shutter"))
             if "nuc_phase" in value:
@@ -948,6 +1018,7 @@ class SerialTerminalPage(QWidget):
         elif cmd.kind == "status":
             if cmd.module == "liveview":
                 self.device.update_output_status(value, explicit=not quiet)
+                self.raw_points.set_device_status(value)
             if "nuc_phase" in value:
                 self.nuc_dialog.update_status(value)
         elif cmd.kind == "ffc_raw":
@@ -1159,6 +1230,13 @@ class SerialTerminalPage(QWidget):
             limit = cmd.timeout
             if now - sent > limit:
                 self._pending.pop(request, None)
+                if cmd.kind == "raw_points":
+                    if request == self.raw_points.request_id:
+                        self.raw_points.request_id = None
+                        self.raw_points.show_points({}, "No reply")
+                        if not quiet:
+                            self.append_record("ERROR", f"No reply: {command}")
+                    continue
                 if request == self._gamma_restore_request:
                     self._gamma_restore_request = None
                 if self.tdc_dialog.temperature_reply(request, {}):
@@ -1208,6 +1286,9 @@ class SerialTerminalPage(QWidget):
                         self.send_command(f"GET liveview {key}", quiet=True)
                     else:
                         self.send_command("GET liveview status", quiet=True)
+                elif cmd.kind == "cfg_set" and cmd.key in CORRECTION_SETTINGS:
+                    self.device.correction_write_result(cmd.key, "TIMEOUT")
+                    self.send_command(setting_command("GET", cmd.key), quiet=True)
                 elif cmd.kind in ("gamma_set", "shutter_set"):
                     self.send_command("GET system status", quiet=True)
                 elif cmd.text in TEMPERATURE_COMMANDS:
@@ -1242,6 +1323,7 @@ class SerialTerminalPage(QWidget):
         self.device.firmware_update.setEnabled(self.firmware_dialog.available and not self.firmware_dialog.active)
         self.firmware_dialog.refresh()
         blocked = blocked or self.firmware_dialog.active
+        self.raw_points.set_blocked(blocked or self.device.capture_active)
         self.device.set_control_pending(blocked)
         if self._ffc_raw_request is not None:
             self.device.stop.setEnabled(False)

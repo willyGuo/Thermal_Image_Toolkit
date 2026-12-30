@@ -304,12 +304,13 @@ class QtProtocolTests(unittest.TestCase):
         p.device.apply.click()
         self.assertEqual(p.port.writes[-1], b"@5 SET weighted_mapping clip_limit 2.3\r\n")
         self.response(5, {"ok": True, "key": "agc_weighted_clip_limit", "value": "2.3", "apply": "frame"})
-        p.device.snapshot.click()  # request 6 (SET triggers LIST 5)
-        self.assertEqual(p.port.writes[-1], b"@7 EXEC raw SNAPSHOT all\r\n")
-        self.response(7, {"ok": True, "accepted": "snapshot"})
+        self.assertFalse(self.page._pending)
+        p.device.snapshot.click()
+        self.assertEqual(p.port.writes[-1], b"@6 EXEC raw SNAPSHOT all\r\n")
+        self.response(6, {"ok": True, "accepted": "snapshot"})
         directories = []
         p.result_saved.connect(directories.append)
-        data, frames = raw_frames(request=7)
+        data, frames = raw_frames(request=6)
         for frame in frames:
             wire = encode_frame(frame.kind, frame.request_id, frame.transfer_id, frame.sequence, frame.payload)
             for offset in range(0, len(wire), 11):
@@ -319,9 +320,29 @@ class QtProtocolTests(unittest.TestCase):
         files = list(Path(directories[0]).glob("*.raw"))
         self.assertEqual(files[0].read_bytes(), data)
         self.assertNotIn("\ufffd", p.console.toPlainText())
-        p.port.feed(encode_frame(EVENT, 7, 0, 0, js({"event": "snapshot_complete", "session_id": 1, "link_session": 5, "ok": True})))
+        p.port.feed(encode_frame(EVENT, 6, 0, 0, js({"event": "snapshot_complete", "session_id": 1, "link_session": 5, "ok": True})))
         self.assertFalse(p.device.capture_active)
         self.assertIn("Snapshot saved", p.device.capture_status.text())
+
+    def finish_snapshot(self, **status):
+        # Windows can lock manifest.json while the writer atomically replaces it.
+        # Wait for the real completion handler to finish before opening the file.
+        finished = threading.Event()
+        handle = RawReceiver.event
+
+        def complete(receiver, event):
+            directory = handle(receiver, event)
+            if event.get("event") == "snapshot_complete":
+                finished.set()
+            return directory
+
+        event = dict(event="snapshot_complete", session_id=1, link_session=5, **status)
+        with patch.object(RawReceiver, "event", complete):
+            self.page.port.feed(encode_frame(EVENT, 5, 0, 0, js(event)))
+            self.pump_until(finished.is_set)
+        manifest = next(Path(self.tmp.name).rglob("manifest.json"))
+        self.assertEqual(json.loads(manifest.read_text())["state"], "complete" if status["ok"] else "failed")
+        return manifest
 
     def test_ffc_reference_button_saves_four_pairs_in_one_snapshot(self):
         p = self.page
@@ -348,14 +369,10 @@ class QtProtocolTests(unittest.TestCase):
                 self.pump_until(lambda: f"@0 ACK {transfer} OK\r\n".encode() in p.port.writes)
                 expected[name] = data
                 transfer += 1
-        p.port.feed(encode_frame(EVENT, 5, 0, 0, js(dict(
-            event="snapshot_complete", session_id=1, link_session=5, ok=True,
-            ffc_calibration_ok=False, saved=8, target=8))))
+        manifest = self.finish_snapshot(ok=True, ffc_calibration_ok=False, saved=8, target=8)
         self.assertFalse(p.device.capture_active)
         self.assertTrue(button.isEnabled())
         self.assertIn("FFC calibration reported a failure", p.device.capture_status.text())
-        manifest = next(Path(self.tmp.name).rglob("manifest.json"))
-        self.pump_until(lambda: json.loads(manifest.read_text())["state"] == "complete")
         self.assertEqual({f.name: f.read_bytes() for f in manifest.parent.glob("*.raw")}, expected)
 
     def test_ffc_reference_crc_failure_cleans_partial_and_reports_failure(self):
@@ -368,13 +385,8 @@ class QtProtocolTests(unittest.TestCase):
         p.port.feed(self._wire(frames[0]) + self._wire(frames[1], True))
         self.assertIn(b"@0 ACK 7 ERROR\r\n", p.port.writes)
         self.assertFalse(any(b"EXEC raw STOP" in command for command in p.port.writes))
-        p.port.feed(encode_frame(EVENT, 5, 0, 0, js(dict(
-            event="snapshot_complete", session_id=1, link_session=5, ok=False,
-            ffc_calibration_ok=True, saved=0, target=8))))
-        root = Path(self.tmp.name)
-        self.pump_until(lambda: any(
-            json.loads(path.read_text())["state"] == "failed" for path in root.rglob("manifest.json")))
-        self.assertFalse(list(root.rglob("*.part")))
+        self.finish_snapshot(ok=False, ffc_calibration_ok=True, saved=0, target=8)
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.part")))
         self.assertIn("CRC mismatch", p.device.capture_status.text())
         self.assertTrue(p.device.action_buttons["EXEC ffc RUN RAW"].isEnabled())
 
@@ -463,27 +475,33 @@ class QtProtocolTests(unittest.TestCase):
         self.assert_last_command(6, "SET liveview output_route 2")
         self.assertFalse(device.apply.isEnabled())
         self.response(6, {"ok": True, "key": "output_route", "value": "2", "apply": "frame"})
-        self.assert_last_command(8, "GET liveview status")
-        self.response(7, {"ok": True, "settings": [dict(route, value="2")]})
-        self.response(8, {"ok": True, "liveview": True, "output_route_active": 2, "dsi_error": 0,
+        self.assert_last_command(7, "GET liveview status")
+        self.response(7, {"ok": True, "liveview": True, "output_route_active": 2, "dsi_error": 0,
                           "dsi_submitted": 60, "dsi_dropped": 1})
         self.assertIn("DSI submitted 60, dropped 1", device.apply_hint.text())
+        self.assertNotIn("full queue", device.apply_hint.text())
+        device.update_output_status(dict(liveview=True, output_route_active=2, dsi_submitted=65,
+                                         dsi_dropped=4, dsi_overruns=3, dsi_restarts=1, dsi_error=-55))
+        self.assertIn("DSI submitted 65, dropped 4 (3 due to a full queue)", device.apply_hint.text())
+        self.assertIn("DSI restarts: 1", device.apply_hint.text())
+        self.assertIn("submitted keeps increasing", device.apply_hint.text())
+        self.assertNotIn("Check the panel", device.apply_hint.text())
         self.assertIn("Active output: UVC + MIPI DSI", device.apply_hint.text())
         device.choice.setCurrentText("MIPI DSI Only")
         device.apply.click()
-        self.assert_last_command(9, "SET liveview output_route 1")
-        self.response(9, {"ok": False, "error": "SETTING_REJECTED"})
-        self.assert_last_command(10, "GET liveview output_route")
-        self.response(10, {"ok": True, "key": "output_route", "value": "2"})
-        self.assert_last_command(11, "GET liveview status")
-        self.response(11, {"ok": True, "liveview": True, "output_route_active": 0, "dsi_error": -12})
+        self.assert_last_command(8, "SET liveview output_route 1")
+        self.response(8, {"ok": False, "error": "SETTING_REJECTED"})
+        self.assert_last_command(9, "GET liveview output_route")
+        self.response(9, {"ok": True, "key": "output_route", "value": "2"})
+        self.assert_last_command(10, "GET liveview status")
+        self.response(10, {"ok": True, "liveview": True, "output_route_active": 0, "dsi_error": -12})
         self.assertIn("Active output: UVC Only", device.apply_hint.text())
         self.assertIn("DSI error -12", device.apply_hint.text())
         self.assertEqual(device.choice.currentText(), "UVC + MIPI DSI")
         self.assertEqual(device.saved_cfg_settings(), {"output_route": "2"})
         device.choice.setCurrentText("UVC Only")
         device.apply.click()
-        self.assert_last_command(12, "SET liveview output_route 0")
+        self.assert_last_command(11, "SET liveview output_route 0")
 
     def test_mipi_raw_settings_status_with_normal_uvc_and_rejection(self):
         self.handshake(initial_status={"output_route_active": 2, "mipi_source_active": 0, "test_pattern": 0})
@@ -513,22 +531,23 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assert_last_command(7, "SET liveview mipi_source 3")
         self.response(7, {"ok": True, "key": "mipi_source", "value": "3", "apply": "frame"})
-        self.assert_last_command(9, "GET liveview status")
-        self.response(8, {"ok": True, "settings": [dict(source, value="3"), fps]})
-        self.response(9, {"ok": True, "liveview": True, "output_route_active": 2,
+        self.assert_last_command(8, "GET liveview status")
+        self.response(8, {"ok": True, "liveview": True, "output_route_active": 2,
                           "mipi_source_active": 3, "mipi_raw_skipped": 7, "test_pattern": 0})
         self.assertIn("MIPI: NUC RAW", device.apply_hint.text())
         self.assertIn("RAW skipped: 7", device.apply_hint.text())
-        device.choice.setCurrentText("Test Pattern 5")
-        self.assertIn("1280×480", device.apply_hint.text())
-        device.choice.setCurrentText("Normal Video")
-        self.assertIn("1280×480", device.apply_hint.text())
+        self.assertNotIn("0 P1 0 P2", device.apply_hint.text())
+        for label in ("Test Pattern 5", "Normal Video"):
+            device.choice.setCurrentText(label)
+            self.assertIn("1280×480", device.apply_hint.text())
+            self.assertIn("0 P1 0 P2", device.apply_hint.text())
+            self.assertIn("second pixel", device.apply_hint.text())
         device.apply.click()
-        self.assert_last_command(10, "SET liveview mipi_source 0")
-        self.response(10, {"ok": False, "error": "SETTING_REJECTED"})
-        self.assert_last_command(11, "GET liveview mipi_source")
-        self.response(11, {"ok": True, "key": "mipi_source", "value": "3"})
-        self.response(12, {"ok": True, "liveview": True, "output_route_active": 2,
+        self.assert_last_command(9, "SET liveview mipi_source 0")
+        self.response(9, {"ok": False, "error": "SETTING_REJECTED"})
+        self.assert_last_command(10, "GET liveview mipi_source")
+        self.response(10, {"ok": True, "key": "mipi_source", "value": "3"})
+        self.response(11, {"ok": True, "liveview": True, "output_route_active": 2,
                            "mipi_source_active": 3, "test_pattern": 0})
         self.assertEqual(device.choice.currentText(), "NUC RAW")
         self.assertTrue(device.apply.isEnabled())
@@ -551,10 +570,12 @@ class QtProtocolTests(unittest.TestCase):
         device.key.setCurrentText("Image Source")
         for request, error, expected in (
             (7, dict(error="SETTING_REJECTED"), "did not report the cause"),
-            (10, dict(error="MIPI_PANEL_MISSING", result=-1), "raw_mode support"),
+            (10, dict(error="MIPI_FULL_RANGE_REQUIRED", result=-1), "full_range=Y"),
             (13, dict(error="MIPI_OUTPUT_SIZE_MISMATCH", result=-1, width=640, height=480), "640×480"),
             (16, dict(error="OUTPUT_CFG_RESTART_REQUIRED", result=0), "Restart Liveview"),
             (19, dict(error="MIPI_CAPS_FAILED", result=-24), "panel size. (result -24)"),
+            (22, dict(error="MIPI_OSD_DISABLE_FAILED", result=-40), "disable the FB0 mask for RAW"),
+            (25, dict(error="MIPI_VIDEO_RELEASE_FAILED", result=-9), "Retry the source change. (result -9)"),
         ):
             device.choice.setCurrentText("BPR RAW")
             device.apply.click()
@@ -572,16 +593,16 @@ class QtProtocolTests(unittest.TestCase):
             self.assertIn("MIPI: Normal Video", device.apply_hint.text())
         device.choice.setCurrentText("BPR RAW")
         device.apply.click()
-        self.assert_last_command(22, "SET liveview mipi_source 5")
-        self.response(22, dict(ok=True, key="mipi_source", value="5"))
-        self.response(23, dict(ok=True, settings=[dict(source, value="5")]))
-        self.response(24, dict(status, mipi_source_active=5, mipi_raw_mode=1))
+        self.assert_last_command(28, "SET liveview mipi_source 5")
+        self.response(28, dict(ok=True, key="mipi_source", value="5"))
+        self.response(29, dict(ok=True, settings=[dict(source, value="5")]))
+        self.response(30, dict(status, mipi_source_active=5))
         self.assertEqual(device.choice.currentText(), "BPR RAW")
         self.assertIn("MIPI: BPR RAW", device.apply_hint.text())
         self.assertNotIn("rejected", device.apply_hint.text())
-        device.update_output_status(dict(status, output_route_active=0, mipi_raw_mode=-1))
+        device.update_output_status(dict(status, output_route_active=0))
         self.assertIn("MIPI inactive", device.apply_hint.text())
-        self.assertIn("raw_mode is missing", device.apply_hint.text())
+        self.assertNotIn("0 P1 0 P2", device.apply_hint.text())
         self.assertEqual(device.choice.currentText(), "Normal Video")
         self.assertEqual(device.choice.findText("BPR RAW"), -1)
         self.assertEqual(device.saved_cfg_settings()["mipi_source"], "5")
@@ -605,6 +626,7 @@ class QtProtocolTests(unittest.TestCase):
         status = dict(ok=True, liveview=True, output_route_active=0, test_pattern=7)
         self.response(6, status)
         self.assertIn("Active source: Test Pattern 7", device.apply_hint.text())
+        self.assertNotIn("0 P1 0 P2", device.apply_hint.text())
 
         device.refresh.click()
         self.response(7, {"ok": True, "settings": runtime_settings()})
@@ -669,29 +691,31 @@ class QtProtocolTests(unittest.TestCase):
         device.choice.setCurrentText("BPR RAW")
         device.apply.click()
         self.assert_last_command(11, "SET liveview mipi_source 5")
-        self.response(11, dict(ok=False, error="MIPI_PANEL_MISSING"))
+        self.response(11, dict(ok=False, error="MIPI_FULL_RANGE_REQUIRED"))
         self.response(12, dict(ok=True, key="mipi_source", value="0"))
         self.response(13, pattern)
         self.assertEqual(device.choice.currentText(), "Test Pattern 10")
         self.assertIn("BPR RAW rejected", device.apply_hint.text())
+        self.assertIn("full_range=Y", device.apply_hint.text())
 
         device.choice.setCurrentText("BPR RAW")
         device.apply.click()
         self.assert_last_command(14, "SET liveview mipi_source 5")
         self.response(14, dict(ok=True, key="mipi_source", value="5"))
-        self.response(15, dict(ok=True, settings=[route, fps, dict(source, value="5")]))
-        self.response(16, dict(status, mipi_source_active=5))
+        self.assert_last_command(15, "GET liveview status")
+        self.response(15, dict(status, mipi_source_active=5))
         self.assertEqual(device.choice.currentText(), "BPR RAW")
         device.choice.setCurrentText("Normal Video")
         device.apply.click()
-        self.assert_last_command(17, "SET liveview mipi_source 0")
-        self.response(17, dict(ok=True, key="mipi_source", value="0"))
-        self.response(18, dict(ok=True, settings=[route, fps, dict(source, value="0")]))
-        self.response(19, dict(status, mipi_source_active=0))
+        self.assert_last_command(16, "SET liveview mipi_source 0")
+        self.response(16, dict(ok=True, key="mipi_source", value="0"))
+        self.assert_last_command(17, "GET liveview status")
+        self.response(17, dict(status, mipi_source_active=0))
         self.assertEqual(device.choice.currentText(), "Normal Video")
         for mode, count in ((0, 12), (1, 18), (2, 18)):
             device.update_output_status(dict(status, output_route_active=mode, mipi_source_active=0))
             self.assertEqual(device.choice.count(), count)
+            self.assertEqual("0 P1 0 P2" in device.apply_hint.text(), mode != 0)
             self.assertEqual(device.choice.findText("Sensor RAW") >= 0, mode != 0)
             self.assertTrue(device.choice.findText("Test Pattern 10") >= 0)
 
@@ -713,14 +737,14 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assertEqual(p.port.writes[-1], b"@6 SET liveview fps 60\r\n")
         self.response(6, {"ok": True, "key": "fps", "value": "60", "apply": "restart"})
-        self.response(7, {"ok": True, "settings": [{**fps, "value": "60"}]})
+        self.assertFalse(self.page._pending)
         self.assertEqual(device.choice.currentData(), "60")
 
         self.assertEqual(device.key.findData("sensor_fps"), -1)
         device.key.setCurrentIndex(device.key.findData("fps"))
         device.choice.setCurrentIndex(device.choice.findData("30"))
         device.apply.click()
-        self.assertEqual(p.port.writes[-1], b"@8 SET liveview fps 30\r\n")
+        self.assertEqual(p.port.writes[-1], b"@7 SET liveview fps 30\r\n")
 
     def test_liveview_fps_preserves_legacy_value_and_respects_firmware_limit(self):
         self.handshake()
@@ -1001,6 +1025,54 @@ class QtProtocolTests(unittest.TestCase):
         device.read.click()
         self.assertEqual(self.page.port.writes[-1], b"@6 GET bpr enable\r\n")
 
+    def test_rejected_correction_writes_refresh_saved_values(self):
+        self.handshake()
+        device = self.page.device
+        nuc = dict(key="nuc_correction", group="NUC", value="0", min=0, max=1, step=1, apply="immediate")
+        bpr = dict(nuc, key="bpr_correction", group="BPR", scope="static")
+        device.refresh.click()
+        self.response(5, dict(ok=True, settings=[nuc, bpr]))
+        for request, item, error, reason in (
+                (6, nuc, "NUC_APPLY_FAILED", "NUC table"),
+                (8, bpr, "BPR_APPLY_FAILED", "RAW capture")):
+            device.group.setCurrentText(item["group"])
+            device.choice.setCurrentText("On")
+            device.apply.click()
+            module = item["group"].lower()
+            self.assert_last_command(request, f"SET {module} enable 1")
+            self.response(request, dict(ok=False, error=error))
+            self.assert_last_command(request + 1, f"GET {module} enable")
+            self.assertEqual(device.choice.currentText(), "Off")
+            self.response(request + 1, dict(ok=True, key=item["key"], value="0"))
+            self.assertIn(reason, device.apply_hint.text())
+            self.assertNotIn("applied immediately", device.apply_hint.text())
+        device.group.setCurrentText("NUC")
+        self.assertIn("NUC table", device.apply_hint.text())
+        device.choice.setCurrentText("On")
+        device.apply.click()
+        self.response(10, dict(ok=True, key=nuc["key"], value="1"))
+        self.assertFalse(self.page._pending)
+        self.assertNotIn("NUC table", device.apply_hint.text())
+        self.assertEqual(device.choice.currentText(), "On")
+
+    def test_correction_timeout_reads_back_actual_saved_value(self):
+        self.handshake()
+        device = self.page.device
+        nuc = dict(key="nuc_correction", group="NUC", value="0", min=0, max=1, step=1, apply="immediate")
+        device.refresh.click()
+        self.response(5, dict(ok=True, settings=[nuc]))
+        device.group.setCurrentText("NUC")
+        device.choice.setCurrentText("On")
+        device.apply.click()
+        command, sent, quiet = self.page._pending[6]
+        self.page._pending[6] = (command, sent - 11, quiet)
+        self.page._check_timeouts()
+        self.assert_last_command(7, "GET nuc enable")
+        self.response(7, dict(ok=True, key=nuc["key"], value="1"))
+        self.assertEqual(device.choice.currentText(), "On")
+        self.assertIn("timed out", device.apply_hint.text())
+        self.assertIn("CFG value is On", device.apply_hint.text())
+
     def test_independent_static_bpr_off_preserves_runtime_and_refreshes(self):
         self.handshake()
         device = self.page.device
@@ -1017,8 +1089,7 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assert_last_command(6, "SET bpr enable 0")
         self.response(6, {"ok": True, "key": "bpr_correction", "value": "0", "apply": "immediate"})
-        self.assert_last_command(7, "LIST system settings")
-        self.response(7, {"ok": True, "settings": [dict(static, value="0"), dynamic]})
+        self.assertFalse(self.page._pending)
         self.assertEqual(device.saved_cfg_settings(), {"bpr_correction": "0", "runtime_bpr_enable": "1"})
         device.key.setCurrentIndex(device.key.findData("runtime_bpr_enable"))
         self.assertEqual(device.choice.currentText(), "On")
@@ -1027,9 +1098,9 @@ class QtProtocolTests(unittest.TestCase):
         self.assertTrue(device.apply.isEnabled())
         device.choice.setCurrentIndex(device.choice.findData("0"))
         device.apply.click()
-        self.assert_last_command(8, "SET bpr runtime_enable 0")
-        self.response(8, {"ok": True, "key": "runtime_bpr_enable", "value": "0", "apply": "immediate"})
-        self.response(9, {"ok": True, "settings": [dict(static, value="0"), dict(dynamic, value="0")]})
+        self.assert_last_command(7, "SET bpr runtime_enable 0")
+        self.response(7, {"ok": True, "key": "runtime_bpr_enable", "value": "0", "apply": "immediate"})
+        self.assertFalse(self.page._pending)
         self.assertEqual(device.saved_cfg_settings(), {"bpr_correction": "0", "runtime_bpr_enable": "0"})
 
     def test_temporal_nr_switch_and_presets_share_one_frame_setting(self):
@@ -1067,7 +1138,7 @@ class QtProtocolTests(unittest.TestCase):
         self.assertFalse(device.key.isEnabled())
         self.assertFalse(device.choice.isEnabled())
         self.response(6, {"ok": True, "key": key, "value": "0", "apply": "frame"})
-        self.response(7, {"ok": True, "settings": [color, dict(nr, value="0")]})
+        self.assertFalse(self.page._pending)
         self.assertEqual(device.key.currentText(), "Enable")
         self.assertEqual(device.choice.currentText(), "Off")
         self.assertEqual(device.saved_cfg_settings()[key], "0")
@@ -1076,14 +1147,14 @@ class QtProtocolTests(unittest.TestCase):
         self.assertEqual(device.choice.currentText(), "Low")
         device.choice.setCurrentText("Medium")
         device.apply.click()
-        self.assert_last_command(8, "SET liveview temporal_nr_strength 2")
-        self.response(8, {"ok": True, "key": key, "value": "2", "apply": "frame"})
-        self.response(9, {"ok": True, "settings": [color, dict(nr, value="2")]})
+        self.assert_last_command(7, "SET liveview temporal_nr_strength 2")
+        self.response(7, {"ok": True, "key": key, "value": "2", "apply": "frame"})
+        self.assertFalse(self.page._pending)
         self.assertEqual(device.key.currentText(), "Strength")
         self.assertEqual(device.choice.currentText(), "Medium")
         device.read.click()
-        self.assert_last_command(10, "GET liveview temporal_nr_strength")
-        self.response(10, {"ok": True, "key": key, "value": "1", "apply": "frame"})
+        self.assert_last_command(8, "GET liveview temporal_nr_strength")
+        self.response(8, {"ok": True, "key": key, "value": "1", "apply": "frame"})
         self.assertEqual(device.choice.currentText(), "Low")
         device.key.setCurrentText("Enable")
         self.assertEqual(device.choice.currentText(), "On")
@@ -1095,8 +1166,8 @@ class QtProtocolTests(unittest.TestCase):
         device.key.setCurrentText("Enable")
         self.assertEqual(device.choice.currentText(), "Off")
         device.read.click()
-        self.assert_last_command(11, "GET liveview temporal_nr_strength")
-        self.response(11, {"ok": True, "key": key, "value": "3", "apply": "frame"})
+        self.assert_last_command(9, "GET liveview temporal_nr_strength")
+        self.response(9, {"ok": True, "key": key, "value": "3", "apply": "frame"})
         self.assertEqual(device.choice.currentText(), "On")
         self.assertIn("High", device.apply_hint.text())
         device.set_capture_active(True)
@@ -1129,12 +1200,14 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assert_last_command(6, "SET liveview mesh_filter_strength 3")
         self.response(6, {"ok": True, "key": old["key"], "value": "3", "apply": "frame"})
-        self.response(7, {"ok": True, "settings": [current, old]})
+        self.assertFalse(self.page._pending)
+        self.assertEqual(device.saved_cfg_settings(), {"spatial_nr_strength": "3"})
+        device.load_schema([current, old])
         self.assertEqual(device.saved_cfg_settings(), {"spatial_nr_strength": "3"})
         self.assertEqual(device.key.count(), 2)
         device.read.click()
-        self.assert_last_command(8, "GET liveview spatial_nr_strength")
-        self.response(8, {"ok": True, "key": current["key"], "value": "3", "apply": "frame"})
+        self.assert_last_command(7, "GET liveview spatial_nr_strength")
+        self.response(7, {"ok": True, "key": current["key"], "value": "3", "apply": "frame"})
 
     def test_spatial_nr_levels_are_independent_and_only_shown_when_supported(self):
         self.handshake()
@@ -1161,20 +1234,20 @@ class QtProtocolTests(unittest.TestCase):
         self.assert_last_command(6, "SET liveview spatial_nr_strength 2")
         self.assertFalse(device.choice.isEnabled())
         self.response(6, {"ok": True, "key": key, "value": "2", "apply": "frame"})
-        self.response(7, {"ok": True, "settings": [dict(spatial, value="2"), temporal]})
+        self.assertFalse(self.page._pending)
         self.assertEqual(device.group.currentText(), "Spatial NR")
         self.assertEqual(device.key.currentText(), "Strength")
         self.assertEqual(device.choice.currentText(), "Medium")
         self.assertEqual(device.saved_cfg_settings(), {key: "2", "temporal_nr_strength": "0"})
         device.read.click()
-        self.assert_last_command(8, "GET liveview spatial_nr_strength")
-        self.response(8, {"ok": True, "key": key, "value": "2", "apply": "frame"})
+        self.assert_last_command(7, "GET liveview spatial_nr_strength")
+        self.response(7, {"ok": True, "key": key, "value": "2", "apply": "frame"})
         device.key.setCurrentText("Enable")
         device.choice.setCurrentText("Off")
         device.apply.click()
-        self.assert_last_command(9, "SET liveview spatial_nr_strength 0")
-        self.response(9, {"ok": True, "key": key, "value": "0", "apply": "frame"})
-        self.response(10, {"ok": True, "settings": [temporal, spatial]})
+        self.assert_last_command(8, "SET liveview spatial_nr_strength 0")
+        self.response(8, {"ok": True, "key": key, "value": "0", "apply": "frame"})
+        self.assertFalse(self.page._pending)
         device.group.setCurrentText("Temporal_NR")
         device.choice.setCurrentText("On")
         device.key.setCurrentText("Strength")
@@ -1244,19 +1317,21 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assert_last_command(5, "SET liveview temporal_nr_strength 3")
         self.response(5, {"ok": True, "key": key, "value": "3", "apply": "frame"})
-        self.response(6, {"ok": True, "settings": [dict(nr, value="3")]})
+        self.assertFalse(self.page._pending)
         device.key.setCurrentText("Strength")
         device.choice.setCurrentText("Medium")
         device.key.setCurrentText("Enable")
         device.choice.setCurrentText("Off")
         device.choice.setCurrentText("On")
         device.apply.click()
-        self.assert_last_command(7, "SET liveview temporal_nr_strength 2")
-        self.response(7, {"ok": True, "key": key, "value": "2", "apply": "frame"})
-        self.response(8, {"ok": True, "settings": [dict(nr, value="2")]})
+        self.assert_last_command(6, "SET liveview temporal_nr_strength 2")
+        self.response(6, {"ok": True, "key": key, "value": "2", "apply": "frame"})
+        self.assertFalse(self.page._pending)
+        self.assertEqual(device.saved_cfg_settings()[key], "2")
         device.set_ready(False)
         device.set_ready(True)
-        device.load_schema([nr])
+        device.load_schema([dict(nr, value="0")])
+        self.assertEqual(device.choice.currentText(), "Off")
         device.choice.setCurrentText("On")
         device.key.setCurrentText("Strength")
         self.assertEqual(device.choice.currentText(), "High")
@@ -1282,12 +1357,12 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assert_last_command(7, "SET bpr runtime_enable 0")
         self.response(7, {"ok": True, "key": key, "value": "0", "apply": "immediate"})
-        self.response(8, {"ok": True, "settings": [settings[0], dict(settings[1], value="0")]})
+        self.assertFalse(self.page._pending)
         self.assertEqual(device.choice.currentText(), "Off")
         self.assertEqual(device.saved_cfg_settings(), {"bpr_correction": "1", key: "0"})
         device.choice.setCurrentIndex(device.choice.findData("1"))
         device.apply.click()
-        self.assert_last_command(9, "SET bpr runtime_enable 1")
+        self.assert_last_command(8, "SET bpr runtime_enable 1")
 
     def test_schema_refresh_does_not_recreate_omitted_runtime_settings(self):
         self.handshake()
@@ -1298,6 +1373,26 @@ class QtProtocolTests(unittest.TestCase):
         device.update_gamma(True)
         device.update_shutter("open")
         self.assertEqual(list(device.schema), ["agc_weighted_clip_limit"])
+
+    def test_enabling_one_agc_mode_refreshes_the_other_mode(self):
+        self.handshake()
+        page = self.page
+        weighted = dict(key="agc_weighted_enable", group="Weighted", value="0",
+                        min=0, max=1, step=1, apply="frame")
+        percentile = dict(weighted, key="agc_histogram_p1_p99_enable", group="Histogram", value="1")
+        page.device.load_schema([weighted, percentile])
+        for request, module, enabled, disabled in (
+                (5, "weighted_mapping", weighted, percentile),
+                (7, "percentile_linear", percentile, weighted)):
+            page.send_command(f"SET {module} enable 1")
+            self.response(request, dict(ok=True, key=enabled["key"], value="1"))
+            self.assert_last_command(request + 1, "LIST system settings")
+            self.response(request + 1, dict(ok=True, settings=[dict(enabled, value="1"), dict(disabled, value="0")]))
+            self.assertEqual(page.device.saved_cfg_settings(), {enabled["key"]: "1", disabled["key"]: "0"})
+        page.send_command("SET percentile_linear enable 0")
+        self.response(9, dict(ok=True, key=percentile["key"], value="0"))
+        self.assertFalse(page._pending)
+        self.assertEqual(page.device.saved_cfg_settings(), {weighted["key"]: "0", percentile["key"]: "0"})
 
     def test_legacy_agc_schema_skips_retired_options(self):
         self.handshake()
@@ -1332,10 +1427,10 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping hot_memory_enable 0\r\n")
         self.response(6, dict(ok=True, key=key, value="0", apply="frame"))
-        self.response(7, dict(ok=True, settings=[dict(item, value="0")]))
+        self.assertFalse(self.page._pending)
         device.read.click()
-        self.assertEqual(self.page.port.writes[-1], b"@8 GET weighted_mapping hot_memory_enable\r\n")
-        self.response(8, dict(ok=True, key=key, value="0", apply="frame"))
+        self.assertEqual(self.page.port.writes[-1], b"@7 GET weighted_mapping hot_memory_enable\r\n")
+        self.response(7, dict(ok=True, key=key, value="0", apply="frame"))
         self.assertEqual(device.saved_cfg_settings()[key], "0")
 
     def test_adaptive_gain_target_span(self):
@@ -1354,10 +1449,10 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assertEqual(self.page.port.writes[-1], b"@6 SET weighted_mapping adaptive_gain_target_span 140\r\n")
         self.response(6, dict(ok=True, key=key, value="140", apply="frame"))
-        self.response(7, dict(ok=True, settings=[dict(item, value="140")]))
+        self.assertFalse(self.page._pending)
         device.read.click()
-        self.assertEqual(self.page.port.writes[-1], b"@8 GET weighted_mapping adaptive_gain_target_span\r\n")
-        self.response(8, dict(ok=True, key=key, value="140", apply="frame"))
+        self.assertEqual(self.page.port.writes[-1], b"@7 GET weighted_mapping adaptive_gain_target_span\r\n")
+        self.response(7, dict(ok=True, key=key, value="140", apply="frame"))
         self.assertEqual(device.saved_cfg_settings()[key], "140")
 
     def test_adaptive_gain_controls(self):
@@ -1403,16 +1498,14 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assertEqual(self.page.port.writes[-1], b"@6 SET tdc sensor_reference_temperature_c -10.5\r\n")
         self.response(6, {"ok": True, "key": sensor_key, "value": "-10.5", "apply": "immediate", "persistent": True})
-        self.assertEqual(self.page.port.writes[-1], b"@7 LIST system settings\r\n")
-        settings[0]["value"] = "-10.5"
-        self.response(7, {"ok": True, "settings": settings})
+        self.assertFalse(self.page._pending)
         device.key.setCurrentIndex(device.key.findData(lens_key))
         self.assertEqual(device.key.currentText(), "Lens Reference Temperature (°C)")
         self.assertEqual(device.value.value(), 32.5)
         device.value.setValue(30.5)
         device.apply.click()
-        self.assertEqual(self.page.port.writes[-1], b"@8 SET tdc lens_reference_temperature_c 30.5\r\n")
-        self.response(8, {"ok": True, "key": lens_key, "value": "30.5", "apply": "immediate", "persistent": True})
+        self.assertEqual(self.page.port.writes[-1], b"@7 SET tdc lens_reference_temperature_c 30.5\r\n")
+        self.response(7, {"ok": True, "key": lens_key, "value": "30.5", "apply": "immediate", "persistent": True})
         self.assertEqual(device.saved_cfg_settings(), {sensor_key: "-10.5", lens_key: "30.5"})
 
     def test_tdc_component_switches_send_independent_commands(self):
@@ -1428,14 +1521,13 @@ class QtProtocolTests(unittest.TestCase):
         device.apply.click()
         self.assertEqual(self.page.port.writes[-1], b"@6 SET tdc sensor_enable 0\r\n")
         self.response(6, dict(ok=True, key=sensor_key, value="0", apply="immediate"))
-        settings[0]["value"] = "0"
-        self.response(7, {"ok": True, "settings": settings})
+        self.assertFalse(self.page._pending)
         device.key.setCurrentIndex(device.key.findData(lens_key))
         self.assertEqual(device.key.currentText(), "Lens TDC")
         self.assertEqual(device.choice.currentData(), "1")
         device.choice.setCurrentIndex(device.choice.findData("0"))
         device.apply.click()
-        self.assertEqual(self.page.port.writes[-1], b"@8 SET tdc lens_enable 0\r\n")
+        self.assertEqual(self.page.port.writes[-1], b"@7 SET tdc lens_enable 0\r\n")
 
     def test_bad_crc_nacks_and_stale_worker_ack_after_disconnect_ignored(self):
         self.handshake()
@@ -1548,11 +1640,7 @@ class QtProtocolTests(unittest.TestCase):
         agc[0] = Frame(RAW_BEGIN, 5, 9, 0, js(dict(agc[0].json(), stage="agc")))
         p.port.feed(b"".join(map(self._wire, agc)))
         self.pump_until(lambda: b"@0 ACK 9 OK\r\n" in p.port.writes)
-        p.port.feed(encode_frame(EVENT, 5, 0, 0, js(dict(
-            event="snapshot_complete", link_session=5, session_id=1, ok=True))))
-
-        manifest = next(Path(self.tmp.name).rglob("manifest.json"))
-        self.pump_until(lambda: json.loads(manifest.read_text())["state"] == "complete")
+        manifest = self.finish_snapshot(ok=True)
         self.assertEqual({f.name: f.read_bytes() for f in manifest.parent.glob("*.raw")},
                          {frames[0].json()["filename"]: data for frames in (original, corrected, agc)})
         rows = [json.loads(line) for line in manifest.with_name("frames.jsonl").read_text().splitlines()]
@@ -1992,6 +2080,8 @@ class QtProtocolTests(unittest.TestCase):
         p.send_message()
         self.assertEqual(p.port.writes[-1], b"@6 SET weighted_mapping clip_limit 3.0\r\n")
         self.response(6, dict(ok=True, key="agc_weighted_clip_limit", value="3.0", apply="frame"))
+        self.assertFalse(self.page._pending)
+        p.device.refresh.click()
         self.assertEqual(p.port.writes[-1], b"@7 LIST system settings\r\n")
         descriptors = [dict(item) for item in p.device.schema.values()]
         for item in descriptors:

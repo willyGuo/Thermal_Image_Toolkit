@@ -2,10 +2,12 @@
 
 import time
 
+from PyQt5.QtCore import QRegularExpression
+from PyQt5.QtGui import QSyntaxHighlighter, QTextCharFormat
 from PyQt5.QtWidgets import QTabBar
 
 from thermal_toolkit.core.qt import (
-    QHBoxLayout, QLabel, QPushButton, QSizePolicy, QStackedWidget,
+    QColor, QFont, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QStackedWidget,
     QTextEdit, QVBoxLayout, QWidget, Qt,
 )
 from thermal_toolkit.features.single_uvc.gray_stats import GrayStatsBar
@@ -13,12 +15,49 @@ from thermal_toolkit.ui.widgets.groups import QualityScoreCheckBox
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox
 from thermal_toolkit.ui.widgets.preview import PreviewLabel
 from thermal_toolkit.uvc.fps import PreviewFpsCounter
+from .raw_points import RawPointMarkers
+
+
+class ConsoleHighlighter(QSyntaxHighlighter):
+    """Highlight results on the displayed line, including replies split across reads."""
+
+    _OK_FIELD = r'(?:"(?:\w+_)?ok"|\bok)\s*[:=]\s*'
+    SUCCESS = QRegularExpression(
+        _OK_FIELD + r'true\b|\b(?:OK|PASS)\b(?!["\s]*[:=])',
+        QRegularExpression.CaseInsensitiveOption,
+    )
+    FAILURE = QRegularExpression(
+        # Toolkit ERROR records include the command and the device's exact reason.
+        _OK_FIELD + r'false\b|\bERROR  .*|"(?:pc_)?error"\s*:\s*"[^"]+"'
+        r'|"dsi_error"\s*:\s*-?[1-9]\d*\b|\bERR(?:OR)?\b(?!"\s*:)'
+        r'|\b(?:(?:\w+_)?(?:FAIL(?:ED|URE)?|REJECTED|TIMEOUT)|timed out|no reply)\b',
+        QRegularExpression.CaseInsensitiveOption,
+    )
+    GREEN = "#45f58b"
+    RED = "#ff6868"
+
+    def __init__(self, document):
+        super().__init__(document)
+        self.rules = []
+        for pattern, color in ((self.SUCCESS, self.GREEN), (self.FAILURE, self.RED)):
+            style = QTextCharFormat()
+            style.setForeground(QColor(color))
+            style.setFontWeight(QFont.Bold)
+            self.rules.append((pattern, style))
+
+    def highlightBlock(self, text):
+        for pattern, style in self.rules:
+            matches = pattern.globalMatch(text)
+            while matches.hasNext():
+                match = matches.next()
+                self.setFormat(match.capturedStart(), match.capturedLength(), style)
 
 
 class TerminalConsole(QWidget):
     CONSOLE, VIDEO = range(2)
+    LATEST_COLOR = "#a8d7fa"
 
-    def __init__(self):
+    def __init__(self, raw_points):
         super().__init__()
         self.setObjectName("virtualComConsole")
         self.attached = False
@@ -46,8 +85,9 @@ class TerminalConsole(QWidget):
         self.header.addWidget(self.tabs)
         self.header.addStretch()
         self.status = QLabel("Camera stopped")
-        self.status.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        self.header.addWidget(self.status)
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.header.addWidget(self.status, 1)
         self.show_fps = QualityScoreCheckBox("Show FPS")
         self.show_fps.setFixedSize(110, 34)
         self.header.addWidget(self.show_fps)
@@ -79,7 +119,7 @@ class TerminalConsole(QWidget):
         self.console.setReadOnly(True)
         self.console.setAcceptRichText(False)
         self.console.document().setMaximumBlockCount(2000)
-        self.console.setStyleSheet("font-family: Consolas, monospace; font-size: 14px;")
+        self._highlighter = ConsoleHighlighter(self.console.document())
         self.views.addWidget(self.console)
         self.preview = PreviewLabel("Serial Terminal - UVC Preview")
         self.preview.setMinimumSize(300, 120)
@@ -87,16 +127,44 @@ class TerminalConsole(QWidget):
         self.preview.setToolTip("Double-click to open a resizable preview and return to Console.")
         self.views.addWidget(self.preview)
         layout.addWidget(self.views, 1)
+        self.raw_points = raw_points
+        self.markers = RawPointMarkers(self.preview, self.raw_points)
         self.stats = GrayStatsBar()
         layout.addWidget(self.stats)
         self.latest = QLabel()
         self.latest.setTextFormat(Qt.PlainText)
         self.latest.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.latest.setStyleSheet("background:#181c21; padding:4px 8px; color:#a8d7fa; font:14px Consolas;")
+        self._console_font = "font-family: Consolas, monospace;"
+        self._latest_color = self.LATEST_COLOR
         layout.addWidget(self.latest)
         self.tabs.currentChanged.connect(self._show_tab)
         self._show_tab(self.CONSOLE)
         self.set_stream_state(False, False, False, False, False)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Keep the sidebar and both tabs readable when the FPS text gets long.
+        rate_width = self.status.fontMetrics().horizontalAdvance("3840×2160   RX 120.0   Preview 120.0 FPS")
+        reserved = self.header.minimumSize().width() + rate_width
+        if self.clear_btn.isHidden():
+            reserved += self.clear_btn.sizeHint().width()
+        narrow = event.size().width() < reserved
+        if narrow and self.header.indexOf(self.status) >= 0:
+            self.header.removeWidget(self.status)
+            self.layout().insertWidget(2, self.status)
+        elif not narrow and self.layout().indexOf(self.status) >= 0:
+            self.layout().removeWidget(self.status)
+            self.header.insertWidget(2, self.status, 1)
+
+    def set_console_font_size(self, size):
+        self._console_font = f"font-family: Consolas, monospace; font-size: {size}px;"
+        self.console.setStyleSheet(self._console_font)
+        self._style_latest()
+
+    def _style_latest(self):
+        self.latest.setStyleSheet(
+            f"background:#181c21; padding:4px 8px; color:{self._latest_color}; {self._console_font}"
+        )
 
     def _show_tab(self, index):
         self.views.setCurrentIndex(index)
@@ -108,9 +176,18 @@ class TerminalConsole(QWidget):
         self.stats.setVisible(index == self.VIDEO or bool(self._state and self._state[0]))
 
     def show_latest(self, text):
-        # A status or CFG reply can be very long. The full text stays in Console.
+        # Truncate only the preview. A device error may be near the end of a long reply.
         self.latest.setText(text[:512])
-        if "ERROR" in text and self.tabs.currentIndex() == self.VIDEO:
+        failed = ConsoleHighlighter.FAILURE.match(text).hasMatch()
+        color = self.LATEST_COLOR
+        if failed:
+            color = ConsoleHighlighter.RED
+        elif ConsoleHighlighter.SUCCESS.match(text).hasMatch():
+            color = ConsoleHighlighter.GREEN
+        if color != self._latest_color:
+            self._latest_color = color
+            self._style_latest()
+        if failed and self.tabs.currentIndex() == self.VIDEO:
             self.tabs.setTabText(self.CONSOLE, "Console (!)")
 
     def set_statistics(self, values):

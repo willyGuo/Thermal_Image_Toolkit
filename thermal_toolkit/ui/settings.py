@@ -19,6 +19,8 @@ class SettingsMixin:
             self.bpr_coordinate_info.setStyleSheet(
                 f'font-family:"Consolas"; font-size:{size}px;'
             )
+        if hasattr(self, "serial_terminal"):
+            self.serial_terminal.console_widget.set_console_font_size(size)
 
     def show_toolkit_settings(self):
         if self.settings_dialog is None:
@@ -107,7 +109,7 @@ class SettingsMixin:
                 )
         if announce:
             self.log.append(
-                f"Setting applied: log {settings['log_font_size']} px; "
+                f"Setting applied: log and console {settings['log_font_size']} px; "
                 f"RAW {self.width} × {self.height}, "
                 f"{self.bit_depth}-bit"
             )

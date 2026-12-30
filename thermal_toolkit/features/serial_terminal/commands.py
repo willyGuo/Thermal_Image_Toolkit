@@ -8,6 +8,7 @@ from dataclasses import dataclass
 # Earlier boards advertise a different parameter for the same Spatial NR setting.
 LEGACY_SPATIAL_NR_KEY = "mesh_filter_strength"
 OUTPUT_SETTINGS = {"output_route", "mipi_source"}
+CORRECTION_SETTINGS = {"nuc_correction", "bpr_correction"}
 CFG_PATHS = {
     "liveview": {
         "fps": "fps",
@@ -57,6 +58,7 @@ RAW_STAGE_LABELS = {
     "agc": "AGC Output RAW",
 }
 RAW_STAGES = tuple(RAW_STAGE_LABELS)
+RAW_POINTS_COMMAND = "GET raw points"
 SENSOR_TEMPERATURE_COMMAND = "GET sensor temperature"
 LENS_TEMPERATURE_COMMAND = "GET lens temperature"
 VTEMP_COMMAND = "GET sensor vtemp"
@@ -106,6 +108,8 @@ class Command:
 
     @property
     def timeout(self):
+        if self.kind == "raw_points":
+            return 1
         if self.kind == "tdc_capture":
             return 45
         if self.kind == "nuc_capture":
@@ -169,6 +173,8 @@ def decode_command(text):
                 return Command(clean, "tdc_diagnostic", module, parameter)
             if action == "GET" and (module, parameter) == ("liveview", "tone_curve"):
                 return Command(clean, "tone_curve", module, parameter)
+            if clean == RAW_POINTS_COMMAND:
+                return Command(clean, "raw_points", module, parameter)
             if action == "GET" and parameter == "status" and module in ("system", "liveview", "nuc", "tdc", "ffc", "raw"):
                 return Command(clean, "status", module, parameter)
             if clean in TEMPERATURE_COMMANDS:

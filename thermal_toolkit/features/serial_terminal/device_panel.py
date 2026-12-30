@@ -6,20 +6,22 @@ from PyQt5.QtGui import QColor, QRegularExpressionValidator
 from PyQt5.QtWidgets import QMessageBox, QProgressBar, QStyledItemDelegate
 from thermal_toolkit.core.constants import UVC_FPS_OPTIONS
 from thermal_toolkit.core.qt import (
-    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget, Qt,
 )
-from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox
+from thermal_toolkit.ui.widgets.groups import CollapsibleGroupBox, section_divider
 from thermal_toolkit.ui.widgets.inputs import FocusWheelComboBox, FocusWheelDoubleSpinBox, FocusWheelSpinBox
 from .gamma_editor import GammaEditor, validate_curve
+from .raw_points import RawPointsPanel
 from .commands import (
-    CFG_KEYS, GROUP_LABELS, LEGACY_SPATIAL_NR_KEY, SENSOR_REGISTERS, RAW_STAGE_LABELS, OUTPUT_SETTINGS,
+    CFG_KEYS, CORRECTION_SETTINGS, GROUP_LABELS, LEGACY_SPATIAL_NR_KEY, SENSOR_REGISTERS, RAW_STAGE_LABELS, OUTPUT_SETTINGS,
     LENS_TEMPERATURE_COMMAND, SENSOR_TEMPERATURE_COMMAND, TEMPERATURE_COMMANDS, TEST_PATTERN_OPERATION,
     VTEMP_COMMAND, setting_command,
 )
 
 
 FFC_RAW_COMMAND = "EXEC ffc RUN RAW"
+SENSOR_INPUT_WIDTH = 88
 
 
 SETTING_LABELS = {
@@ -105,7 +107,7 @@ class SensorRegisterRow:
         self.input = QLineEdit()
         self.input.setAccessibleName(f"{name.upper()} hexadecimal value")
         self.input.setPlaceholderText("----")
-        self.input.setFixedWidth(88)
+        self.input.setFixedWidth(SENSOR_INPUT_WIDTH)
         self.input.setValidator(QRegularExpressionValidator(
             QRegularExpression("[0-9A-Fa-f]{1,4}"), self.input
         ))
@@ -218,6 +220,7 @@ class DevicePanel(QWidget):
         self.schema = {}
         self._output_status = {}
         self._output_notice = ""
+        self._correction_notices = {}
         self.ready = False
         self.capture_active = False
         self.control_pending = False
@@ -356,15 +359,22 @@ class DevicePanel(QWidget):
             grid.addWidget(label, row, 1)
             grid.addWidget(self._action_button("Read", command), row, 2)
 
-        self.sensor_divider = QFrame()
-        self.sensor_divider.setFixedHeight(1)
-        self.sensor_divider.setStyleSheet("background-color: #424850;")
+        self.sensor_divider = section_divider()
         divider_row = len(self.temperature_rows)
-        grid.addWidget(self.sensor_divider, divider_row, 0, 1, 4)
+        grid.addWidget(self.sensor_divider, divider_row, 0, 1, 3)
+        # Register inputs have four columns and must not squeeze temperature labels.
+        registers = QGridLayout()
+        registers.setHorizontalSpacing(5)
+        registers.setVerticalSpacing(grid.verticalSpacing())
+        registers.setColumnStretch(1, 1)
+        grid.addLayout(registers, divider_row + 1, 0, 1, 3)
         self.sensor_rows = {
-            name: SensorRegisterRow(name, self.sensors_section, grid, divider_row + 1 + 2 * i, self.command.emit)
+            name: SensorRegisterRow(name, self.sensors_section, registers, 2 * i, self.command.emit)
             for i, name in enumerate(SENSOR_REGISTERS)
         }
+        self.raw_points = RawPointsPanel(self.sensors_section, registers)
+        self.raw_points.rate.setFixedWidth(SENSOR_INPUT_WIDTH)
+        grid.addWidget(self.raw_points, divider_row + 2, 0, 1, 3)
 
         sections = QVBoxLayout(self)
         sections.setContentsMargins(0, 0, 4, 0)
@@ -409,6 +419,7 @@ class DevicePanel(QWidget):
             self._nr_value = "0"
             self._output_status = {}
             self._output_notice = ""
+            self._correction_notices.clear()
             self.uvc_pause_changed.emit(None)
             self.gamma.timer.stop()
             self.settings_section.set_body_widget_visible(self.gamma, False)
@@ -807,6 +818,11 @@ class DevicePanel(QWidget):
                 else:
                     hint = ("Saved to CFG. On detects points at the next FFC. "
                             "Enable BPR Correction to repair them. Off clears dynamic points.")
+            if key in CORRECTION_SETTINGS:
+                hint = self._correction_notices.get(key, "Write saves the setting and applies it when Liveview is running.")
+                if key in self._correction_notices:
+                    saved = "On" if str(item["value"]) == "1" else "Off"
+                    hint += f" Last known CFG value is {saved}."
             if key == "bpr_correction":
                 hint += (" Repairs points from dpc_table.bin. Runtime BPR works independently."
                          if self._independent_bpr() else " Controls all repairs.")
@@ -817,12 +833,29 @@ class DevicePanel(QWidget):
             self.apply_hint.setText(hint)
         self._update_apply_enabled()
 
+    def correction_write_result(self, key, error):
+        if error is None:
+            self._correction_notices.pop(key, None)
+            return
+        self._correction_notices[key] = {
+            "NUC_APPLY_FAILED": "NUC is off. Check that the NUC table is loaded.",
+            "BPR_APPLY_FAILED": "Static BPR write rejected. Check for an active RAW capture.",
+            "CORRECTION_CFG_SAVE_FAILED": "CFG save failed. The previous correction state was retained.",
+            "CORRECTION_RESTORE_FAILED": "CFG save and rollback failed. Restart Liveview to reload the saved setting.",
+            "CFG_RESTART_REQUIRED": "Restart Liveview to load the uploaded CFG.",
+            "TIMEOUT": "Write timed out. Use Read to confirm the setting.",
+        }.get(str(error), f"Write rejected ({error}).")
+        if self._device_key() == key:
+            self._key_changed()
+
     def output_write_result(self, cmd, reply):
         # Keep a rejection visible across the automatic CFG and status readbacks.
         # dsi_error can already be back to zero after a successful rollback.
         self._output_notice = ""
         key = "test_pattern" if cmd.kind == "test_pattern" else cmd.parameter
         if reply.get("ok"):
+            if key in OUTPUT_SETTINGS and key in self.schema:
+                self.schema[key]["value"] = reply["value"]
             if key == "test_pattern":
                 pattern = reply.get("test_pattern")
                 if type(pattern) is int and 0 <= pattern < len(TEST_PATTERNS):
@@ -846,10 +879,13 @@ class DevicePanel(QWidget):
             detail = {
                 "TEST_PATTERN_FAILED": "The camera could not prepare the test pattern.",
                 "LIVEVIEW_REQUIRED": "Start Liveview before selecting a test pattern.",
-                "MIPI_PANEL_MISSING": "Install the NT35510 panel module with raw_mode support.",
-                "MIPI_PANEL_UNREADABLE": "Check read access to the panel's raw_mode parameter.",
-                "MIPI_PANEL_WRITE_FAILED": "Check write access to the panel's raw_mode parameter.",
-                "MIPI_PANEL_VERIFY_FAILED": "The panel did not accept the requested mode.",
+                "MIPI_FULL_RANGE_REQUIRED": "Load the updated NT35510 panel module and check full_range=Y.",
+                "MIPI_OSD_INIT_FAILED": "Check that nvt_fb.ko is loaded and FB0 is available.",
+                "MIPI_OSD_ENABLE_FAILED": "Could not enable the FB0 video mask. Check nvt_fb.ko.",
+                "MIPI_OSD_DISABLE_FAILED": "Could not disable the FB0 mask for RAW. Check nvt_fb.ko.",
+                "MIPI_OSD_ALLOC_FAILED": "Check available memory for the 1280×480 MIPI mask.",
+                "MIPI_OSD_LAYOUT_MISMATCH": "FB0 requires 1280×480 ARGB4444 at (0, 0) without scaling.",
+                "MIPI_VIDEO_RELEASE_FAILED": "Could not release the previous video buffer. Retry the source change.",
                 "MIPI_CAPS_FAILED": "VideoOut could not read the panel size.",
                 "MIPI_INPUT_READ_FAILED": "VideoOut could not read the input format.",
                 "MIPI_INPUT_FORMAT_MISMATCH": "VideoOut did not accept unrotated NV12.",
@@ -857,13 +893,18 @@ class DevicePanel(QWidget):
                 "OUTPUT_CFG_RESTART_REQUIRED": "Restart Liveview to load the uploaded CFG.",
                 "OUTPUT_CFG_SAVE_FAILED": "The device could not save the CFG.",
                 "OUTPUT_CFG_RESTORE_FAILED": "CFG save and output restore failed. Check the active output.",
+                "DSI_STOP_FAILED": "MIPI stop failed. Check the active output before retrying.",
+                "DSI_STOP_RESTORE_FAILED": "MIPI stopped and could not restart. Check the active output and retry.",
                 "SETTING_REJECTED": "The device did not report the cause. Check the panel module and CFG.",
             }.get(error, str(error))
             if error in ("MIPI_OUTPUT_SIZE_MISMATCH", "MIPI_INPUT_SIZE_MISMATCH"):
                 side = "output" if error == "MIPI_OUTPUT_SIZE_MISMATCH" else "input"
                 detail = (f"VideoOut {side} is {reply.get('width')}×{reply.get('height')}. "
                           "All MIPI sources require 1280×480.")
-            elif reply.get("result") and (detail == error or error in ("MIPI_CAPS_FAILED", "MIPI_INPUT_READ_FAILED")):
+            elif reply.get("result") and (
+                detail == error or str(error).startswith("MIPI_OSD_")
+                or error in ("MIPI_CAPS_FAILED", "MIPI_INPUT_READ_FAILED", "MIPI_VIDEO_RELEASE_FAILED")
+            ):
                 detail += f" (result {reply['result']})"
             if error == "OUTPUT_TIMEOUT":
                 self._output_notice = f"{target} write timed out. Checking the active output."
@@ -881,14 +922,15 @@ class DevicePanel(QWidget):
             if self._output_status.get("liveview") is False:
                 return summary + "Start Liveview to use test patterns."
             choice = self.choice.currentData()
-            if choice and choice.startswith("p"):
-                return summary + ("MIPI shows each pixel twice at 1280×480. Restart clears the pattern."
-                                  if self._active_route else "All active outputs show this pattern until Liveview restarts.")
-            if choice and choice != "0":
+            pattern = choice and choice.startswith("p")
+            if choice and not pattern and choice != "0":
                 return summary + ("MIPI sends 1280×480 RAW. UVC keeps normal video." if self._active_route == 2
                                   else "Write selects the RAW source for 1280×480 MIPI output.")
-            return summary + ("MIPI shows the camera image at 1280×480 with each pixel shown twice."
-                              if self._active_route else "Normal Video restores the camera image on all active outputs.")
+            if self._active_route:
+                hint = "MIPI 1280×480 sends 0 P1 0 P2 … (0 = black). Keep the second pixel of each pair."
+                return summary + hint + (" Restart clears the pattern." if pattern else "")
+            return summary + ("All active outputs show this pattern until Liveview restarts." if pattern
+                              else "Normal Video restores the camera image on all active outputs.")
         return (summary + "Write saves and switches the output. MIPI DSI Only pauses UVC video. "
                 "Virtual COM stays connected. Read checks the active output.")
 
@@ -904,15 +946,16 @@ class DevicePanel(QWidget):
             summary += f"MIPI: {MIPI_SOURCES[self._mipi_active]}. "
         elif route == 0 and "mipi_source_active" in status:
             summary += "MIPI inactive. "
-        if status.get("mipi_raw_mode") == -1:
-            summary += "Panel raw_mode is missing. "
-        elif status.get("mipi_raw_mode") == -2:
-            summary += "Panel raw_mode is unreadable. "
         if self._device_key() == "output_route" and route and "dsi_submitted" in status and "dsi_dropped" in status:
-            summary += f"DSI submitted {status['dsi_submitted']}, dropped {status['dsi_dropped']}. "
+            overruns = f" ({status['dsi_overruns']} due to a full queue)" if "dsi_overruns" in status else ""
+            summary += f"DSI submitted {status['dsi_submitted']}, dropped {status['dsi_dropped']}{overruns}. "
+        if status.get("dsi_restarts"):
+            summary += f"DSI restarts: {status['dsi_restarts']}. "
         if self._mipi_active:
             summary += f"RAW skipped: {status.get('mipi_raw_skipped', 0)}. "
-        if status.get("dsi_error"):
+        if status.get("dsi_error") == -55 and route and status.get("dsi_overruns"):
+            summary += "DSI queue full (-55). Check that submitted keeps increasing. "
+        elif status.get("dsi_error"):
             summary += f"DSI error {status['dsi_error']}. Check the panel and retry. "
         return summary
 
